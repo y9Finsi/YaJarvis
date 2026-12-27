@@ -1316,7 +1316,8 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   background: var(--q-accent-strong);
   border: 0;
   color: #fff;
-  box-shadow: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  animation: none;
 }
 .qview .q-native-widget .rb.primary:hover:not(:disabled),
 .qview .q-native-widget .cbtn.big:hover:not(:disabled) {

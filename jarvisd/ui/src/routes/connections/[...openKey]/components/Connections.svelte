@@ -5,6 +5,7 @@
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import { bindConnections, closeConnectionDialog, connNetTest, connOpen } from "#state/connections.js";
+  import { uiView } from "#components/QuasarView/viewMode.js";
   import { icon } from "#helpers/core.js";
   import { plIcon } from "#state/plugins.js";
   import PluginSettings from "./ConnectionDialog/PluginSettings.svelte";
@@ -34,7 +35,7 @@
   });
 </script>
 
-<header class="ph"><h1>Голос и ИИ</h1><p class="sub">Чем Джарвис говорит и думает. Хватит одного сервиса.</p></header>
+<header class="ph"><h1>{$uiView === "quasar" ? "Провайдеры" : "Голос и ИИ"}</h1><p class="sub">Чем Джарвис говорит и думает. Хватит одного сервиса.</p></header>
 
 {#if catalog}
   <section class="sec" id="conns">

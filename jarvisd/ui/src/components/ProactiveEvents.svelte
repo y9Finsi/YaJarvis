@@ -1,7 +1,7 @@
 <script>
   import { api, toast } from "#helpers/core.js";
   import { acceptProactiveEvents, speaker } from "#state/panelState.js";
-  let { compact = false } = $props();
+  let { compact = false, inBar = false } = $props();
   let state = $derived($speaker);
   let cap = $derived(state?.capabilities?.proactive_events);
   let supported = $derived(cap?.version === "1.0" && cap.available === true && cap.uses_microphone === false);
@@ -54,19 +54,21 @@
   }
 </script>
 
-{#if supported && (!compact || active)}
-  <section class="proactive-events" aria-label="События без фонового микрофона">
+{#if (supported && (!compact || active)) || (inBar && active)}
+  <section class="proactive-events" class:proactive-bar={inBar} aria-label="События без фонового микрофона">
     {#if !compact}<h2>События без фонового микрофона</h2>{/if}
     {#if !compact}
       <p>Показывает сбои и восстановление голоса, а также доступность локального голосового плагина текущего профиля. Ничего не прослушивает, не отправляет дополнительных запросов. По умолчанию без звука. Можно отдельно выбрать точные готовые фразы для колонки. Хранит только последний нейтральный статус до остановки или истечения срока.</p>
     {/if}
     {#if active}
-      <p><b>События включены.</b> {line || "Новых изменений пока нет."} {snapshot?.audible ? "Локальные голосовые уведомления включены." : "Без звука."}</p>
+      {#if !inBar}
+        <p><b>События включены.</b> {line || "Новых изменений пока нет."} {snapshot?.audible ? "Локальные голосовые уведомления включены." : "Без звука."}</p>
+      {/if}
       {#if snapshot?.expires_at_ms && !compact}<small>До {new Date(snapshot.expires_at_ms).toLocaleString("ru-RU")}</small>{/if}
       {#if snapshot?.audible && !compact && Array.isArray(snapshot.approved_phrases)}
         <small>Разрешено: {fixedPhrases.filter(p => snapshot.approved_phrases.includes(p.id)).map(p => `«${p.text}»`).join(" ")}</small>
       {/if}
-      <button type="button" class="btn" disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
+      <button type="button" class={inBar ? "q-btn" : "btn"} title={inBar ? line || "Фоновые события без микрофона" : undefined} disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
     {:else if !compact}
       <label class="period"><span>Срок</span>
         <select bind:value={minutes} disabled={busy}>
@@ -93,6 +95,7 @@
 
 <style>
   .proactive-events {display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;padding:12px;border:1px solid var(--q-border,var(--soft-line));border-radius:var(--q-radius-ctl,12px);margin-block:8px}
+  .proactive-bar {flex-direction:row;align-items:center;flex-wrap:wrap;margin:0;padding:0;border:0}
   h2 {font-size:15px;line-height:20px;margin:0} p {margin:0;font-size:13px;overflow-wrap:anywhere} small {opacity:.75}
   label {display:flex;align-items:center;gap:8px} .period > span {flex-shrink:0;white-space:nowrap} select {min-width:0}
   fieldset {margin:0;min-width:0;max-width:100%;padding:6px 8px;border:1px solid var(--q-border,var(--soft-line));border-radius:8px}

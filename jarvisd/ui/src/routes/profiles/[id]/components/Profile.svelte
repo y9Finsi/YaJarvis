@@ -3,6 +3,7 @@
   import { goto } from "$app/navigation";
   import { api, setDirty, toast } from "#helpers/core.js";
   import { profileWakeWords, reload, S, speaker } from "#state/panelState.js";
+  import { uiView } from "#components/QuasarView/viewMode.js";
   import { profilePath } from "#helpers/paths.js";
   import { createProfile, profilePayload } from "./profileDraft.js";
   import { availableEngines } from "./ProfileBrain/options.js";
@@ -142,9 +143,9 @@
 </script>
 
 {#snippet tabs()}
-  <nav class="section-pills profile-tabs" aria-label="Настройки ассистента">
+  <nav class="profile-tabs" class:section-pills={$uiView !== "quasar"} class:q-segmented={$uiView === "quasar"} aria-label="Настройки ассистента">
     {#each [["main","Профиль"],["brain","Модель"],["voice","Голос"]] as [key,title]}
-      <button type="button" class:on={tab===key} aria-pressed={tab===key} onclick={()=>tab=key}>{title}</button>
+      <button type="button" class:on={tab===key} class:active={$uiView === "quasar" && tab===key} aria-pressed={tab===key} onclick={()=>tab=key}>{title}</button>
     {/each}
   </nav>
 {/snippet}
@@ -173,3 +174,9 @@
   {/if}
   <span class="dirty" class:hidden={!dirty} id="dirty">Не сохранено</span>
 </div>
+
+
+<style>
+  .profile-tabs.q-segmented { width: fit-content; max-width: 100%; margin-bottom: 16px; }
+  .profile-tabs.q-segmented button { white-space: normal; }
+</style>

@@ -52,40 +52,55 @@
   unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
 }
 
-.qview, .q-settings-overlay {
-  /* Shared Quasar palette: inline view and sibling native modal. */
-  --q-bg: #0C0C0C;
-  --q-card: #0E0E10;
-  --q-surface: transparent;
-  --q-elevated: transparent;
-  --q-hover: rgba(255, 255, 255, 0.04);
-  --q-input: transparent;
-  --q-border: rgba(238, 240, 245, 0.10);
-  --q-border-strong: rgba(238, 240, 245, 0.18);
-  --q-text: #EEF0F5;
-  --q-text-2: #B0B6C4;
-  --q-muted: #8C93A6;
-  --q-accent: #6AA9FF;
-  --q-accent-strong: #2F6FDA;
-  --q-accent-hover: #3B79E5;
-  --q-accent-soft: rgba(106, 169, 255, 0.10);
-  --q-ok: #4CC38A;
-  --q-warn: #D3A64F;
-  --q-bad: #E5484D;
+.qview,
+.settings-frame.overlay.q-settings-overlay,
+body:has(.qview) :is(.sm-host, .call-banner, #toast, .panel-tip, dialog.quick-find) {
+  /* Quasar chrome supplies the palette; Jarvis controls share these roles. */
+  --q-bg: #0c0c0c;
+  --q-card: #141414;
+  --q-surface: #1b1b1b;
+  --q-elevated: #202020;
+  --q-hover: #292a2d;
+  --q-input: #1c1c1e;
+  --q-border: rgb(238 240 245 / .10);
+  --q-border-strong: rgb(238 240 245 / .18);
+  --q-field-border: #64666d;
+  --q-text: #eef0f5;
+  --q-text-2: #b0b6c4;
+  --q-muted: #9aa1b1;
+  --q-accent: #8dbaff;
+  --q-accent-strong: #285bbb;
+  --q-accent-hover: #3269cc;
+  --q-accent-pressed: #214b9b;
+  --q-accent-soft: rgb(106 169 255 / .14);
+  --q-selected-bg: #274566;
+  --q-selected-fg: #c4deff;
+  --q-btn-bg: #252528;
+  --q-btn-hover: #323338;
+  --q-btn-pressed: #3c3d43;
+  --q-focus: #8dbaff;
+  --q-ok: #6bd69f;
+  --q-warn: #e6ba63;
+  --q-bad: #ff9fa2;
+  --q-danger-bg: #42272a;
+  --q-danger-hover: #593338;
+
+  --q-ctl-h: 44px;
+  --q-compact-h: 36px;
+  --q-ctl-pad: 12px;
+  --q-control-gap: 8px;
+  --q-field-font: 14px;
+  --q-control-font: 14px;
   --q-radius-card: 16px;
   --q-radius-ctl: 12px;
   --q-radius-inner: 8px;
   --q-radius-pill: 999px;
-  --radius: 16px;
-  --panel-edge: none;
-  --pref-h: 40px;
-  --pref-r: 12px;
   --q-sticky-h: 58px;
   --q-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --q-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-  --q-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --q-ease: cubic-bezier(.22, 1, .36, 1);
 
-  /* Map stock YaJarvis variables via var(...) so reused components match seamlessly */
+  /* Native Jarvis components also read their existing theme variables. */
   --bg0: var(--q-bg);
   --bg: var(--q-bg);
   --card: var(--q-card);
@@ -93,23 +108,35 @@
   --raise2: var(--q-hover);
   --line: var(--q-border);
   --line2: var(--q-border-strong);
-  --line3: rgba(238, 240, 245, 0.22);
+  --line3: var(--q-field-border);
   --soft-line: var(--q-border);
   --fg: var(--q-text);
   --fg2: var(--q-text-2);
   --fg3: var(--q-muted);
-  --ink2: #D4D8E2;
+  --ink2: #d4d8e2;
   --acc: var(--q-accent-strong);
   --acc-ink: var(--q-accent);
   --acc-soft: var(--q-accent-soft);
   --on-acc: #fff;
   --ok: var(--q-ok);
-  --ok-soft: rgba(76, 195, 138, 0.14);
+  --ok-soft: rgb(76 195 138 / .14);
   --warn: var(--q-warn);
   --bad: var(--q-bad);
-  --bad-soft: rgba(229, 72, 77, 0.14);
+  --bad-soft: var(--q-danger-bg);
   --sans: var(--q-sans);
   --mono: var(--q-mono);
+  --radius: var(--q-radius-card);
+  --panel-edge: none;
+  --pref-h: var(--q-ctl-h);
+  --pref-r: var(--q-radius-ctl);
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .qview,
+  .settings-frame.overlay.q-settings-overlay,
+  body:has(.qview) :is(.sm-host, dialog.quick-find) {
+    --q-compact-h: 44px;
+    --q-field-font: 16px;
+  }
 }
 
 .qview {
@@ -131,38 +158,31 @@
   --q-sticky-h: 100px;
 }
 
-/* Safe styling for portaled overlays rendered outside .qview (SelectMenu, QuickFind, HouseCall, toast, tooltip). */
-body:has(.qview) {
-  background: #0C0C0C;
+/* Only known portals receive the Quasar theme. Stock's root tokens are unchanged. */
+body:has(.qview) { background: #0c0c0c; }
+body:has(.qview)::before { display: none; }
+body:has(.qview) :is(.sm-host, .call-banner, #toast, .panel-tip, dialog.quick-find) {
+  font-family: var(--q-sans);
 }
-body:has(.qview)::before {
-  display: none;
+body:has(.qview) dialog.quick-find {
+  background: var(--q-card);
+  border-color: var(--q-border-strong);
+  border-radius: var(--q-radius-card);
 }
-body:has(.qview) :is(.sm-host, .call-banner, #toast, .panel-tip, dialog[aria-label="Поиск по панели"]) {
-  --bg0: #0C0C0C;
-  --bg: #0C0C0C;
-  --card: #141414;
-  --raise: #1B1B1B;
-  --raise2: #242424;
-  --line: rgba(238, 240, 245, 0.08);
-  --line2: rgba(238, 240, 245, 0.14);
-  --line3: rgba(238, 240, 245, 0.22);
-  --fg: #EEF0F5;
-  --fg2: #B0B6C4;
-  --fg3: #8C93A6;
-  --acc: #6AA9FF;
-  --acc-ink: #6AA9FF;
-  --acc-soft: rgba(106, 169, 255, 0.12);
-  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+body:has(.qview) dialog.quick-find .find-top { gap: var(--q-control-gap); padding: 12px; }
+body:has(.qview) dialog.quick-find .find-top > button {
+  flex: none;
+  width: var(--q-ctl-h);
+  height: var(--q-ctl-h);
+  border-radius: var(--q-radius-ctl);
+  color: var(--q-text-2);
 }
-body:has(.qview) dialog[aria-label="Поиск по панели"] {
-  background: #141414;
-  border-color: rgba(238, 240, 245, 0.14);
-  border-radius: 16px;
-}
+body:has(.qview) dialog.quick-find .find-top > button:hover { background: var(--q-btn-hover); color: var(--q-text); }
 
-.qview :focus-visible {
-  outline: 2px solid var(--q-accent);
+.qview :focus-visible,
+.q-settings-overlay :focus-visible,
+body:has(.qview) dialog.quick-find :focus-visible {
+  outline: 2px solid var(--q-focus);
   outline-offset: 2px;
 }
 
@@ -278,11 +298,14 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .q-nav-ambient {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
+  gap: 6px 12px;
   min-width: 0;
 }
 .q-nav-ambient:empty,
-.q-nav-ambient:not(:has(.ambient-control)) {
+.q-nav-ambient:not(:has(.ambient-control, .proactive-bar)) {
   display: none;
 }
 .q-nav {
@@ -459,28 +482,40 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   flex-wrap: wrap;
 }
 
-/* Typography hierarchy inside .qview */
-.qview h1,
-.qview .ph h1 {
-  font-size: 22px;
-  line-height: 1.3;
+/* Typography hierarchy shared by inline Quasar pages and the native settings panel. */
+:is(.qview, .q-settings-overlay) :is(h1, .ph h1) {
+  font-size: 24px;
+  line-height: 30px;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -.02em;
   color: var(--q-text);
 }
-.qview .sec-h h2,
-.qview .pref-title {
+:is(.qview, .q-settings-overlay) :is(.sec-h h2, .pref-title, .card-head h2, .q-section-title) {
   font-size: 16px;
-  line-height: 1.35;
-  font-weight: 500;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: 0;
   color: var(--q-text);
 }
-.qview .sec-h p,
-.qview .ph .sub {
+:is(.qview, .q-settings-overlay) :is(.sec-h p, .ph .sub) {
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 19px;
   font-weight: 400;
   color: var(--q-text-2);
+}
+:is(.qview, .q-settings-overlay) #view.settings-list {
+  --pref-h: var(--q-ctl-h);
+  --pref-r: var(--q-radius-ctl);
+}
+:is(.qview, .q-settings-overlay) #view.settings-list h1 {
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+}
+:is(.qview, .q-settings-overlay) #view.settings-list :is(.sec-h h2, .pref-title, .cn-gh h2) {
+  font: 600 16px/22px var(--q-sans);
+  letter-spacing: 0;
 }
 
 /* ---------- Stat grid (4 in a row, 2x2 mobile) ---------- */
@@ -528,7 +563,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   flex-direction: column;
   gap: 12px;
   padding: 16px;
-  background: transparent;
+  background: var(--q-card);
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-card);
 }
@@ -536,7 +571,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .q-small { font-size: 13px; line-height: 1.45; color: var(--q-text-2); margin: 0; }
 .q-note {
   padding: 12px 16px;
-  background: transparent;
+  background: var(--q-surface);
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-ctl);
   color: var(--q-text-2);
@@ -544,110 +579,175 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   line-height: 1.45;
 }
 
-.q-btn {
-  min-height: 36px;
+/* Control roles, not one border treatment for everything. The native classes
+ * participate only inside Jarvis content reused by Quasar or its settings panel. */
+.qview :is(.q-btn, .q-pill-btn),
+:is(.qview #view .q-reused, .q-settings-overlay #view, .q-settings-overlay .pref-quasar-foot) .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border: 1px solid var(--q-border-strong);
+  gap: var(--q-control-gap);
+  min-height: var(--q-ctl-h);
+  height: auto;
+  max-width: 100%;
+  padding: 6px var(--q-ctl-pad);
+  border: 1px solid transparent;
   border-radius: var(--q-radius-ctl);
-  background: transparent;
+  background: var(--q-btn-bg);
   color: var(--q-text);
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  white-space: nowrap;
+  font: 500 var(--q-control-font)/20px var(--q-sans);
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
   cursor: pointer;
   text-decoration: none;
-  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease), transform 140ms var(--q-ease);
+  box-shadow: none;
+  transition: color 140ms var(--q-ease), background-color 140ms var(--q-ease), transform 140ms var(--q-ease);
 }
-.qview .q-pill-btn:active:not(:disabled) { transform: scale(0.98); }
-.q-btn:hover { background: rgba(255, 255, 255, 0.04); border-color: rgba(238, 240, 245, 0.24); }
-.q-btn.primary { background: transparent; border-color: rgba(106, 169, 255, 0.55); color: var(--q-accent); }
-.q-btn.primary:hover { background: rgba(106, 169, 255, 0.10); border-color: var(--q-accent); color: #fff; }
-.q-btn.danger { color: #ff8c90; background: transparent; border-color: rgba(229, 72, 77, 0.45); }
-.q-btn.danger:hover { color: #fff; background: rgba(229, 72, 77, 0.18); border-color: #ff6b70; }
-.q-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.q-btn .ic, .q-btn svg { width: 16px; height: 16px; flex: none; }
+.qview .q-pill-btn,
+:is(.qview #view .q-reused, .q-settings-overlay #view, .q-settings-overlay .pref-quasar-foot) .btn.sm {
+  min-height: var(--q-compact-h);
+  font-size: 13px;
+}
+.qview .q-pill-btn { border-radius: var(--q-radius-pill); }
+.qview :is(.q-btn, .q-pill-btn):hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view, .q-settings-overlay .pref-quasar-foot) .btn:hover:not(:disabled) {
+  background: var(--q-btn-hover);
+  color: var(--q-text);
+}
+.qview :is(.q-btn, .q-pill-btn):active:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view, .q-settings-overlay .pref-quasar-foot) .btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.ghost {
+  background: transparent;
+  color: var(--q-text-2);
+}
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.ghost:hover:not(:disabled) {
+  background: var(--q-btn-bg);
+  color: var(--q-text);
+}
+.qview :is(.q-btn.primary, .q-pill-accent),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.primary {
+  background: var(--q-accent-strong);
+  color: var(--on-acc);
+}
+.qview :is(.q-btn.primary, .q-pill-accent):hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.primary:hover:not(:disabled) {
+  background: var(--q-accent-hover);
+  color: var(--on-acc);
+}
+.qview :is(.q-btn.primary, .q-pill-accent):active:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.primary:active:not(:disabled) {
+  background: var(--q-accent-pressed);
+  color: var(--on-acc);
+}
+.qview :is(.q-btn.danger, .q-pill-danger),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.danger {
+  background: var(--q-danger-bg);
+  color: var(--q-bad);
+}
+.qview :is(.q-btn.danger, .q-pill-danger):hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn.danger:hover:not(:disabled) {
+  background: var(--q-danger-hover);
+  color: var(--q-bad);
+}
+.qview :is(.q-btn, .q-pill-btn):is(.active, [aria-pressed=true], [aria-expanded=true]),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .btn:is([aria-pressed=true], [aria-expanded=true]) {
+  background: var(--q-selected-bg);
+  color: var(--q-selected-fg);
+}
+.qview :is(.q-btn, .q-pill-btn, .q-icon-btn, .q-icon-btn-sm):disabled,
+:is(.qview #view .q-reused, .q-settings-overlay #view, .q-settings-overlay .pref-quasar-foot) :is(.btn, .ib):disabled {
+  opacity: .48;
+  cursor: not-allowed;
+  transform: none;
+}
+.qview :is(.q-btn, .q-pill-btn, .q-icon-btn, .q-icon-btn-sm) :is(.ic, svg) { width: 16px; height: 16px; flex: none; }
 
-.q-icon-btn {
-  width: 44px;
-  height: 36px;
+.qview :is(.q-icon-btn, .q-icon-btn-sm),
+:is(.qview #view .q-reused, .q-settings-overlay) .ib {
+  width: var(--q-compact-h);
+  height: var(--q-compact-h);
   flex: none;
-  display: grid;
+  display: inline-grid;
   place-items: center;
   padding: 0;
-  color: var(--q-accent);
-  background: transparent;
-  border: 1px solid rgba(106, 169, 255, 0.35);
+  color: var(--q-text-2);
+  background: var(--q-btn-bg);
+  border: 1px solid transparent;
   border-radius: var(--q-radius-ctl);
-  font-size: 19px;
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  text-decoration: none;
 }
-.q-icon-btn:hover { background: rgba(106, 169, 255, 0.10); border-color: var(--q-accent); }
-.q-icon-btn-sm {
-  width: 36px;
-  height: 36px;
-  flex: none;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  color: var(--q-text-2);
-  background: transparent;
-  border: 0;
-  border-radius: var(--q-radius-ctl);
-  cursor: pointer;
+.qview .q-icon-btn-sm { background: transparent; }
+.qview :is(.q-icon-btn, .q-icon-btn-sm):hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay) .ib:hover:not(:disabled) {
+  color: var(--q-text);
+  background: var(--q-btn-hover);
 }
-.q-icon-btn-sm:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.05); }
-.q-icon-btn-sm svg { width: 16px; height: 16px; }
+.qview :is(.q-icon-btn, .q-icon-btn-sm):is(.active, [aria-pressed=true], [aria-expanded=true]),
+:is(.qview #view .q-reused, .q-settings-overlay) .ib:is(.on, [aria-pressed=true], [aria-expanded=true]) {
+  background: var(--q-selected-bg);
+  color: var(--q-selected-fg);
+}
 
-.q-segmented {
-  display: flex;
+.qview :is(.q-segmented, .q-editor-seg),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .seg {
+  display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  width: 100%;
   padding: 4px;
-  background: transparent;
-  border: 1px solid var(--q-border);
+  max-width: 100%;
   border-radius: var(--q-radius-ctl);
+  border: 1px solid var(--q-border);
+  background: var(--q-surface);
+  box-shadow: none;
 }
-.q-segmented button {
-  flex: 1;
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 6px 12px;
-  color: var(--q-text-2);
-  background: transparent;
+.qview .q-segmented { width: 100%; }
+.qview .q-segmented button { flex: 1 1 auto; }
+.qview :is(.q-segmented, .q-editor-seg) button,
+:is(.qview #view .q-reused, .q-settings-overlay #view) .seg button {
+  min-height: var(--q-compact-h);
+  height: auto;
+  padding: 4px var(--q-ctl-pad);
   border: 1px solid transparent;
   border-radius: var(--q-radius-inner);
-  font-size: 14px;
-  font-weight: 500;
+  background: transparent;
+  color: var(--q-text-2);
+  font: 500 13px/18px var(--q-sans);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: none;
   cursor: pointer;
-  transition: background-color 160ms var(--q-ease), color 160ms var(--q-ease), border-color 160ms var(--q-ease);
+  transition: color 140ms var(--q-ease), background-color 140ms var(--q-ease);
 }
-.q-segmented button.active { background: transparent; border-color: rgba(106, 169, 255, 0.45); color: var(--q-accent); }
-.q-segmented button:hover { color: var(--q-text); }
+.qview :is(.q-segmented, .q-editor-seg) button:hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .seg button:hover:not(:disabled) {
+  background: var(--q-btn-hover);
+  color: var(--q-text);
+}
+.qview :is(.q-segmented, .q-editor-seg) button:is(.active, [aria-pressed=true], [aria-selected=true]),
+:is(.qview #view .q-reused, .q-settings-overlay #view) .seg button:is(.on, .active, [aria-pressed=true], [aria-selected=true]) {
+  background: var(--q-selected-bg);
+  color: var(--q-selected-fg);
+  font-weight: 600;
+}
+.qview :is(.q-segmented, .q-editor-seg) button:disabled,
+:is(.qview #view .q-reused, .q-settings-overlay #view) .seg button:disabled {
+  opacity: .48;
+  cursor: not-allowed;
+}
 
-/* ---------- Horizontal scenarios carousel ---------- */
+/* ---------- Scenarios ---------- */
 .q-scenario-grid {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
   gap: 12px;
-  overflow-x: auto;
-  scroll-snap-type: x mandatory;
-  scrollbar-width: none;
-  overscroll-behavior-x: contain;
-  padding-bottom: 4px;
 }
-.q-scenario-grid::-webkit-scrollbar { display: none; }
 .q-scenario-card {
-  flex: 0 0 272px;
   min-width: 0;
   min-height: 128px;
   display: flex;
@@ -657,10 +757,8 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   background: transparent;
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-card);
-  scroll-snap-align: start;
 }
-.q-scenario-card.off { opacity: 0.6; }
-.q-scenario-card h4 { margin: 0; font-size: 14px; font-weight: 500; color: var(--q-text); overflow-wrap: anywhere; }
+.q-scenario-card h3 { margin: 0; font-size: 16px; font-weight: 600; color: var(--q-text); overflow-wrap: anywhere; }
 .q-scenario-card p { margin: 0; font-size: 13px; color: var(--q-text-2); overflow-wrap: anywhere; }
 .q-scenario-foot {
   margin-top: auto;
@@ -669,6 +767,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -742,23 +841,38 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   gap: 8px;
   flex-wrap: wrap;
 }
-.q-chip {
-  min-height: 36px;
+/* A chip is either a selectable filter or a passive status label. */
+.qview .q-chip {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border: 1px solid var(--q-border-strong);
-  border-radius: 999px;
-  background: transparent;
+  gap: var(--q-control-gap);
+  min-height: 28px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--q-radius-pill);
+  background: var(--q-btn-bg);
   color: var(--q-text-2);
-  font-size: 13px;
-  cursor: pointer;
+  font: 500 13px/18px var(--q-sans);
+  overflow-wrap: anywhere;
   text-decoration: none;
-  white-space: nowrap;
 }
-.q-chip:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.04); }
-.q-chip.active { color: var(--q-accent); background: transparent; border-color: rgba(106, 169, 255, 0.55); }
+.qview :is(button, a).q-chip {
+  min-height: var(--q-compact-h);
+  padding-inline: var(--q-ctl-pad);
+  cursor: pointer;
+  transition: color 140ms var(--q-ease), background-color 140ms var(--q-ease);
+}
+.qview :is(button, a).q-chip:hover:not(:disabled) {
+  background: var(--q-btn-hover);
+  color: var(--q-text);
+}
+.qview .q-chip:is(.active, [aria-pressed=true], [aria-current=page]) {
+  background: var(--q-selected-bg);
+  color: var(--q-selected-fg);
+  font-weight: 600;
+}
+.qview button.q-chip:disabled { opacity: .48; cursor: not-allowed; }
 .q-swatch {
   width: 12px;
   height: 12px;
@@ -799,6 +913,17 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   gap: 16px;
   min-width: 0;
 }
+.q-inner-content {
+  scroll-margin-top: calc(var(--q-sticky-h, 58px) + 16px);
+}
+@media (min-width: 900px) {
+  .q-pane-inner.q-inner-columns {
+    display: grid;
+    grid-template-columns: minmax(164px, 190px) minmax(0, 1fr);
+    gap: clamp(20px, 3vw, 36px);
+    align-items: start;
+  }
+}
 .q-reused {
   min-width: 0;
   display: flow-root;
@@ -824,153 +949,147 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   padding: 12px 16px;
 }
 
-/* Unify native cards, buttons, fields and error text inside .q-reused — true transparent outline */
+/* Reused settings retain Jarvis's rows and custom content; only their chrome
+ * adopts Quasar tokens. Do not blanket-theme widgets embedded by a plugin. */
 .qview #view .q-reused .card:not([data-surface]):not(dialog *) {
-  background: transparent;
+  background: var(--q-card);
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-card);
 }
-.qview #view .q-reused .sec > .sec-b:not(:has(.sec)):not(dialog *) {
-  background: transparent;
+:is(.qview #view .q-reused, .q-settings-overlay #view) .sec > .sec-b:not(:has(.sec)):not(dialog *) {
+  background: var(--q-card);
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-card);
-  padding: 4px 16px;
+  padding-inline: 16px;
 }
-.qview #view .q-reused .btn {
-  background: transparent;
-  border-color: var(--q-border-strong);
-  box-shadow: none;
-  font-weight: 500;
-}
-.qview #view .q-reused .btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(238, 240, 245, 0.28);
-}
-.qview #view .q-reused .btn:not(.sm) {
-  min-height: 40px;
+
+/* The field owns its height, border and focus, including when search adds an
+ * icon wrapper. The nested search input does not draw a second frame. */
+.qview .q-input,
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(input:not([type]), input:is([type=text], [type=search], [type=password], [type=number], [type=url], [type=email], [type=tel], [type=date], [type=time], [type=datetime-local]), select, textarea),
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field),
+.q-settings-overlay .preferences .pref-search,
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field {
+  min-width: 0;
+  min-height: var(--q-ctl-h);
   border-radius: var(--q-radius-ctl);
-  border-color: var(--q-border-strong);
-}
-.qview #view .q-reused .btn.sm {
-  border-radius: var(--q-radius-inner);
-}
-.qview #view .q-reused :is(.seg, .section-pills) {
-  background: transparent;
-  border: 1px solid var(--q-border);
-  border-radius: var(--q-radius-ctl);
-  padding: 3px;
+  border: 1px solid var(--q-field-border);
+  background-color: var(--q-input);
+  color: var(--q-text);
+  font-size: var(--q-field-font);
+  line-height: 20px;
+  font-weight: 400;
   box-shadow: none;
+  transition: background-color 140ms var(--q-ease), border-color 140ms var(--q-ease), box-shadow 140ms var(--q-ease);
 }
-.qview #view .q-reused :is(.seg, .section-pills) button {
-  border-radius: var(--q-radius-inner);
-  color: var(--q-text-2);
-  background: transparent;
-  border: 1px solid transparent;
-  font-weight: 500;
-  box-shadow: none;
+.qview input.q-input,
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(input:not([type]), input:is([type=text], [type=search], [type=password], [type=number], [type=url], [type=email], [type=tel], [type=date], [type=time], [type=datetime-local]), select:not([multiple]):is(:not([size]), [size="1"])) {
+  height: var(--q-ctl-h);
+  padding-inline: var(--q-ctl-pad);
 }
-.qview #view .q-reused :is(.seg, .section-pills) button.on {
-  background: transparent;
-  border-color: rgba(106, 169, 255, 0.58);
-  color: var(--q-accent);
-  box-shadow: none;
-}
-.qview #view .q-reused .btn.primary {
-  background: transparent;
-  border: 1px solid rgba(106, 169, 255, 0.58);
-  color: var(--q-accent);
-}
-.qview #view .q-reused .btn.primary:hover {
-  background: rgba(106, 169, 255, 0.10);
-  border-color: var(--q-accent);
-  color: #fff;
-}
-.qview #view .q-reused .btn.danger {
-  color: #ff8c90;
-  border-color: rgba(229, 72, 77, 0.45);
-}
-.qview #view .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select) {
-  height: 40px;
-  min-height: 40px;
-  border-radius: var(--q-radius-ctl);
-  background-color: transparent;
-  border-color: var(--q-border-strong);
-  box-shadow: none;
-}
-.qview #view .q-reused select {
+.qview .q-input { width: 100%; }
+:is(.qview select.q-input, .qview #view .q-reused select, .q-settings-overlay #view select):not([multiple]):is(:not([size]), [size="1"]) {
+  height: var(--q-ctl-h);
   -webkit-appearance: none;
   appearance: none;
-  height: 40px !important;
-  min-height: 40px !important;
-  line-height: 38px !important;
-  padding: 0 36px 0 12px !important;
-  background-position: right 12px center !important;
-  background-repeat: no-repeat !important;
-  background-size: 16px !important;
+  padding: 0 calc(var(--q-ctl-pad) * 2 + 16px) 0 var(--q-ctl-pad);
+  line-height: normal;
+  background-position: right var(--q-ctl-pad) center;
   vertical-align: middle;
 }
-.qview #view .q-reused :is(.cat-search, .service-search, .cx-search) input[type=search] {
-  min-height: 0;
+:is(.qview #view .q-reused, .q-settings-overlay #view) select:is([multiple], [size]:not([size="1"])) {
+  height: auto;
+  background-image: none;
+  padding: 6px var(--q-ctl-pad);
+}
+:is(.qview textarea.q-input, .qview #view .q-reused textarea, .q-settings-overlay #view textarea) {
+  min-height: 96px;
+  padding: 10px var(--q-ctl-pad);
+}
+.qview .q-input:hover:not(:disabled),
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(input:not([type]), input:is([type=text], [type=search], [type=password], [type=number], [type=url], [type=email], [type=tel], [type=date], [type=time], [type=datetime-local]), select, textarea):hover:not(:disabled),
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field):hover:not(:has(input:disabled)),
+.q-settings-overlay .preferences .pref-search:hover:not(:has(input:disabled)),
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field:hover:not(:has(input:disabled)) {
+  border-color: var(--q-muted);
+}
+.qview .q-input:focus,
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(input:not([type]), input:is([type=text], [type=search], [type=password], [type=number], [type=url], [type=email], [type=tel], [type=date], [type=time], [type=datetime-local]), select, textarea):focus,
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field):focus-within,
+.q-settings-overlay .preferences .pref-search:focus-within,
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field:focus-within {
+  outline: none;
+  border-color: var(--q-focus);
+  box-shadow: 0 0 0 2px var(--q-focus);
+}
+.qview .q-input:disabled,
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(input:not([type]), input:is([type=text], [type=search], [type=password], [type=number], [type=url], [type=email], [type=tel], [type=date], [type=time], [type=datetime-local]), select, textarea):disabled,
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field):has(input:disabled),
+.q-settings-overlay .preferences .pref-search:has(input:disabled),
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field:has(input:disabled) {
+  opacity: .55;
+  cursor: not-allowed;
+}
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field),
+.q-settings-overlay .preferences .pref-search,
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field {
+  display: flex;
+  align-items: center;
+  gap: var(--q-control-gap);
+  padding: 0 var(--q-ctl-pad);
+  height: var(--q-ctl-h);
+}
+:is(.qview #view, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field) > .ic,
+.q-settings-overlay .preferences .pref-search > .ic,
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field > .ic {
+  position: static;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--q-text-2);
+}
+:is(.qview #view .q-reused, .q-settings-overlay #view) :is(.cat-search, .service-search, .cx-search, .q-search-field) > input:is([type=search], [type=text]),
+.q-settings-overlay .preferences .pref-search > input[type=search],
+:is(.qview, .q-settings-overlay, body:has(.qview) dialog.quick-find) .q-search-field > input:is([type=search], [type=text]) {
+  position: static;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
   height: 100%;
+  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: 0;
-  background: transparent;
+  background: none;
   box-shadow: none;
+  outline: none;
+  font-size: inherit;
+  color: inherit;
+  opacity: 1;
 }
-.qview #view .q-reused :is(.cat-search, .service-search, .cx-search) input[type=search]:focus {
-  box-shadow: none;
-}
-.qview #view .q-reused textarea {
-  border-radius: var(--q-radius-ctl);
-  background-color: transparent;
-  border-color: var(--q-border-strong);
-}
-.qview #view .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select, textarea):focus {
-  border-color: var(--q-accent);
-  box-shadow: 0 0 0 3px var(--q-accent-soft);
-}
-.qview #view .q-reused .err,
-.qview #view .q-reused .note.bad {
-  color: #ff9fa2;
-}
+:is(.qview, .q-settings-overlay) :is(.err, .note.bad, .q-err-text) { color: var(--q-bad); }
 
 .q-badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--q-border-strong);
-  background: transparent;
+  border-radius: var(--q-radius-pill);
+  background: var(--q-btn-bg);
   color: var(--q-text-2);
   font-size: 12px;
   line-height: 16px;
-  font-family: var(--q-mono);
+  font-variant-numeric: tabular-nums;
 }
-.q-badge.ok { color: var(--q-ok); border-color: rgba(76, 195, 138, 0.45); background: transparent; }
-.q-badge.warn { color: var(--q-warn); border-color: rgba(211, 166, 79, 0.45); background: transparent; }
-.q-badge.bad { color: #ff8c90; border-color: rgba(229, 72, 77, 0.45); background: transparent; }
+.q-badge.ok { color: var(--q-ok); background: var(--ok-soft); }
+.q-badge.warn { color: var(--q-warn); background: rgb(230 186 99 / .12); }
+.q-badge.bad { color: var(--q-bad); background: var(--q-danger-bg); }
 
 /* ---------- UI-2 / UI-3 capability-gated cards ---------- */
-.q-pin-button[aria-pressed=true] { color: var(--q-accent); background: transparent; border-color: rgba(106, 169, 255, 0.58); }
 .q-pin-button[aria-pressed=true] svg { fill: currentColor; }
 .q-field-row { display: flex; flex-direction: column; gap: 6px; }
 .q-field-row label { color: var(--q-text-2); font-size: 13px; line-height: 18px; }
-.q-input {
-  width: 100%;
-  min-height: 40px;
-  padding: 8px 12px;
-  color: var(--q-text);
-  background: transparent;
-  border: 1px solid var(--q-border-strong);
-  border-radius: var(--q-radius-ctl);
-  font-size: 14px;
-  line-height: 20px;
-}
-.q-input:focus { outline: none; border-color: var(--q-accent); box-shadow: 0 0 0 3px var(--q-accent-soft); }
 .q-check { display: flex; align-items: flex-start; gap: 8px; color: var(--q-text-2); font-size: 13px; line-height: 18px; cursor: pointer; }
 .q-check input { margin-top: 2px; flex: none; accent-color: var(--q-accent-strong); }
-.q-err-text { color: #ff9fa2; }
 .q-fact-list { display: flex; flex-direction: column; gap: 8px; }
 .q-fact-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; background: transparent; border: 1px solid var(--q-border); border-radius: var(--q-radius-ctl); }
 .q-fact-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; font-size: 14px; }
@@ -1013,48 +1132,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .qview .choose .av { background: transparent; border: 1px solid var(--q-border-strong); width: 36px; height: 36px; display: grid; place-items: center; flex: none; border-radius: 50%; }
 .qview .assistant-sheet .create { font-weight: 500; justify-content: flex-start; padding-left: 4px; margin-top: 4px; }
 
-/* ---------- Quasar outlined pill buttons, grid editor & settings dialog ---------- */
-.qview .q-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 13px;
-  border-radius: 999px;
-  border: 1px solid var(--q-border-strong);
-  background: transparent;
-  color: var(--q-text-2);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  white-space: nowrap;
-  text-decoration: none;
-  cursor: pointer;
-  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease), transform 140ms var(--q-ease);
-}
-.qview .q-pill-btn:active:not(:disabled) { transform: scale(0.98); }
-.qview .q-pill-btn:hover:not(:disabled) {
-  color: var(--q-text);
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(238, 240, 245, 0.22);
-}
-.qview .q-pill-btn:disabled { opacity: 0.4; cursor: default; }
-.qview .q-pill-btn:is(.active, [aria-pressed="true"], .q-pill-accent) {
-  color: var(--q-accent);
-  background: transparent;
-  border-color: rgba(106, 169, 255, 0.58);
-}
-.qview .q-pill-btn.q-pill-danger {
-  color: #ff8c90;
-  border-color: rgba(229, 72, 77, 0.45);
-}
-.qview .q-pill-btn.q-pill-danger:hover {
-  background: rgba(229, 72, 77, 0.12);
-  border-color: rgba(229, 72, 77, 0.65);
-}
-.qview .q-pill-btn .ic { width: 14px; height: 14px; flex: none; }
+/* ---------- Grid editor and settings dialog ---------- */
 .qview .q-home-editor {
   background: transparent;
   border: 1px solid var(--q-border);
@@ -1062,35 +1140,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   padding: 16px;
   gap: 12px;
   margin-bottom: 16px;
-}
-.qview .q-editor-seg {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border-radius: var(--q-radius-ctl);
-  border: 1px solid var(--q-border);
-  background: transparent;
-  gap: 2px;
-}
-.qview .q-editor-seg button {
-  min-height: 32px;
-  padding: 0 12px;
-  border: 1px solid transparent;
-  border-radius: var(--q-radius-inner);
-  background: transparent;
-  color: var(--q-text-2);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: color 160ms var(--q-ease), border-color 160ms var(--q-ease);
-}
-.qview .q-editor-seg button:hover { color: var(--q-text); }
-.qview .q-editor-seg button:is(.active, [aria-pressed="true"]) {
-  color: var(--q-accent);
-  background: transparent;
-  border-color: rgba(106, 169, 255, 0.58);
 }
 .qview .q-widget-tools {
   display: flex;
@@ -1107,108 +1156,46 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview .q-wt-name { color: var(--q-text-2); font-weight: 500; }
 .qview .q-wt-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.qview .q-wt-arrow { width: 32px; min-width: 32px; padding: 0; }
-.qview :is(a, button):focus-visible {
-  outline: 1.5px solid rgba(106, 169, 255, 0.5);
-  outline-offset: 2px;
-}
-
+.qview .q-wt-arrow { width: var(--q-compact-h); min-width: var(--q-compact-h); padding: 0; }
 @keyframes q-dialog-in {
   from { opacity: 0; transform: translateY(8px) scale(0.99); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* Unified Quasar Outline tokens for the native YaJarvis Settings overlay dialog */
+/* Settings is a sibling of .qview, but consumes exactly the same controls. */
 .q-dim-settings {
   z-index: 60 !important;
-  background: rgba(3, 4, 6, 0.72) !important;
+  background: rgb(3 4 6 / .72) !important;
   backdrop-filter: blur(6px);
 }
-.q-settings-overlay {
+.settings-frame.overlay.q-settings-overlay {
   z-index: 61 !important;
-  background: #0C0C0C !important;
-  border-color: rgba(238, 240, 245, 0.14) !important;
-  border-radius: var(--q-radius-card) !important;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72) !important;
-  color: #EEF0F5;
-  font-family: var(--sans);
-  --pref-h: 40px;
-  --pref-r: 12px;
-  --radius: 16px;
-  --panel-edge: none;
+  background: var(--q-bg);
+  border-color: var(--q-border-strong);
+  border-radius: var(--q-radius-card);
+  box-shadow: 0 24px 64px rgb(0 0 0 / .72);
+  color: var(--q-text);
+  font-family: var(--q-sans);
 }
 .q-settings-overlay .preferences {
-  background: #0E0E10 !important;
-  border-right-color: rgba(238, 240, 245, 0.10) !important;
+  background: var(--q-card);
+  border-right-color: var(--q-border);
 }
-.q-settings-overlay .pref-search {
-  background: transparent !important;
-  border-color: rgba(238, 240, 245, 0.18) !important;
-  border-radius: var(--q-radius-ctl) !important;
-  box-shadow: 0 0 0 11px #0E0E10, 0 -6px 0 10px #0E0E10 !important;
+.q-settings-overlay .preferences .pref-search {
+  /* The sticky sidebar search masks rows behind it but keeps the same focus ring. */
+  --q-search-cover: 0 0 0 8px var(--q-card);
+  box-shadow: var(--q-search-cover);
 }
-.q-settings-overlay .pref-row {
-  border-radius: var(--q-radius-ctl);
-  border: 1px solid transparent;
+.q-settings-overlay .preferences .pref-search:focus-within {
+  box-shadow: 0 0 0 2px var(--q-focus), var(--q-search-cover);
 }
-.q-settings-overlay .pref-row:hover {
-  background: transparent;
-  border-color: rgba(238, 240, 245, 0.14);
-}
-.q-settings-overlay .pref-row.chosen {
-  background: transparent !important;
-  border-color: rgba(106, 169, 255, 0.58) !important;
-}
-.q-settings-overlay .pref-row a.on {
-  color: #6AA9FF !important;
-  font-weight: 500;
-}
+.q-settings-overlay .pref-row { border-radius: var(--q-radius-inner); }
+.q-settings-overlay .pref-row:is(:hover, :focus-within) { background: var(--q-btn-bg); }
+.q-settings-overlay .pref-row.chosen { background: var(--q-selected-bg); }
+.q-settings-overlay .pref-row a.on { color: var(--q-selected-fg); font-weight: 600; }
 .q-settings-overlay .preferences-head {
-  background: #0C0C0C;
-  border-bottom-color: rgba(238, 240, 245, 0.10) !important;
-}
-.q-settings-overlay .btn {
-  background: transparent !important;
-  border-color: rgba(238, 240, 245, 0.18) !important;
-  border-radius: var(--q-radius-ctl) !important;
-  min-height: 40px;
-  font-weight: 500 !important;
-  box-shadow: none !important;
-}
-.q-settings-overlay .btn.sm {
-  min-height: 32px;
-  border-radius: var(--q-radius-inner) !important;
-}
-.q-settings-overlay .btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.04) !important;
-}
-.q-settings-overlay .btn.primary {
-  background: transparent !important;
-  border: 1px solid rgba(106, 169, 255, 0.58) !important;
-  color: #6AA9FF !important;
-}
-.q-settings-overlay .view .sec > .sec-b:not(:has(.sec)):not(dialog *) {
-  background: transparent;
-  border-color: rgba(238, 240, 245, 0.10);
-  border-radius: var(--q-radius-card);
-  box-shadow: none;
-}
-.q-settings-overlay .view :is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea) {
-  background-color: transparent;
-  border-color: rgba(238, 240, 245, 0.18);
-  border-radius: var(--q-radius-ctl);
-  box-shadow: none;
-}
-.q-settings-overlay .view select {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 40px !important;
-  min-height: 40px !important;
-  line-height: 38px !important;
-  padding: 0 36px 0 12px !important;
-  background-position: right 12px center !important;
-  background-repeat: no-repeat !important;
-  background-size: 16px !important;
+  background: var(--q-bg);
+  border-bottom-color: var(--q-border);
 }
 .q-flat-title {
   margin: 0;
@@ -1217,25 +1204,31 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   line-height: 22px;
   font-weight: 400;
 }
-.q-settings-overlay .view :is(h1, h2, h3, .ph h1, .sec-h h2),
-.qview :is(h1, h2, h3, .ph h1, .sec-h h2, .agenda-h, .np-title, .tg-who b) {
-  font-weight: 600 !important;
-}
-.qview :is(.q-stats-title, .q-flat-title) {
-  font-weight: 400 !important;
-}
-.qview :is(.card, .sec, .kpi, .tg, .agenda, .np, .tile, .notice, .device-status),
-.q-settings-overlay .view :is(.card, .sec, .kpi, .tile, .notice) {
-  box-shadow: none !important;
-}
-.qview .sw .tr,
-.q-settings-overlay .sw .tr {
-  background: rgba(238, 240, 245, 0.16);
+.qview .q-flat-title { font-weight: 400; }
+:is(.qview, .q-settings-overlay) :is(.card, .sec, .kpi, .tg, .agenda, .np, .tile, .notice, .device-status) {
   box-shadow: none;
 }
-.qview .sw input:checked + .tr,
-.q-settings-overlay .sw input:checked + .tr {
+:is(.qview, .q-settings-overlay) .sw .tr {
+  background: var(--q-btn-hover);
+  box-shadow: inset 0 0 0 1px var(--q-field-border);
+}
+:is(.qview, .q-settings-overlay) .sw input:checked + .tr {
   background: var(--q-accent-strong);
+  box-shadow: none;
+}
+:is(.qview, .q-settings-overlay) .sw input:checked + .tr::after {
+  background: var(--on-acc);
+}
+:is(.qview, .q-settings-overlay) .sw input:focus-visible + .tr {
+  outline: 2px solid var(--q-focus);
+  outline-offset: 2px;
+}
+:is(.qview, .q-settings-overlay) .sw:has(input:disabled) {
+  opacity: .55;
+  cursor: not-allowed;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  :is(.qview, .q-settings-overlay) #view.settings-list .sw { min-height: var(--q-compact-h); }
 }
 .qview .music-panel :is(.j-track, .progress .j-track),
 .q-settings-overlay .view :is(.j-track) {
@@ -1246,26 +1239,8 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   background: var(--q-accent);
   box-shadow: none;
 }
-.qview .q-native-widget .music-panel .np :is(.np-form, .controls) .cbtn.big,
-.qview .q-native-widget .music-panel .np .cbtn.big,
 .qview #view .q-reused .btn.quasar-create {
-  background: transparent;
   box-shadow: none;
-}
-.qview .q-native-widget .music-panel .np :is(.np-form, .controls) .cbtn.big,
-.qview .q-native-widget .music-panel .np .cbtn.big {
-  width: 44px;
-  height: 44px;
-  border-radius: 999px;
-  border: 1px solid rgba(106, 169, 255, 0.58);
-  color: var(--q-accent);
-}
-.qview .q-native-widget .music-panel .np :is(.np-form, .controls) .cbtn.big:hover:not(:disabled),
-.qview .q-native-widget .music-panel .np .cbtn.big:hover:not(:disabled) {
-  background: rgba(106, 169, 255, 0.10);
-  border-color: var(--q-accent);
-  color: #fff;
-  filter: none;
 }
 .qview #view .q-reused .btn.quasar-create {
   border: 1px solid var(--q-border-strong);
@@ -1274,20 +1249,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .qview .q-native-widget .av.big {
   background: transparent;
   border: 1px solid var(--q-border-strong);
-}
-.q-settings-overlay .view .seg {
-  background: transparent;
-  border: 1px solid rgba(238, 240, 245, 0.08);
-  border-radius: 12px;
-  padding: 3px;
-}
-.q-settings-overlay .view .seg button {
-  border-radius: 8px;
-}
-.q-settings-overlay .view .ib {
-  background: transparent;
-  border-color: rgba(238, 240, 245, 0.14);
-  border-radius: 999px;
 }
 .q-bg-inert {
   filter: none;
@@ -1386,15 +1347,35 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-home-grid[data-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .q-home-grid[data-columns="2"] .q-home-widget:not(.full) .q-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.q-home-widget[data-widget="stats"] > .q-stats-section { flex: 1; }
+.qview .q-native-widget .agenda .events { max-height: min(350px, 48dvh); }
 
-/* Unified transparent outline surface, typography, fields & actions inside home widgets (Stock untouched) */
+/* Quasar dashboard widget layout; Stock widgets retain their own styling. */
 .qview .q-native-widget :is(.card, .kpi, .tg, .agenda, .np) {
-  background: transparent;
+  background: var(--q-card);
   background-image: none;
   border: 1px solid var(--q-border);
   border-radius: var(--q-radius-card);
   box-shadow: none;
 }
+.qview .q-native-widget .q-widget-heading {
+  width: 100%;
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.35;
+}
+.qview .q-native-widget .q-widget-heading a {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  color: var(--q-text);
+  text-decoration: none;
+}
+.qview .q-native-widget .q-widget-heading a:hover { color: var(--q-accent); }
+.qview .q-native-widget .q-widget-heading .ic { width: 16px; height: 16px; flex: none; color: var(--q-text-2); }
+.qview .q-native-widget .q-widget-track .q-visual-only { display: none; }
 .qview .q-native-widget .np {
   display: flex;
   flex-direction: column;
@@ -1441,14 +1422,14 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview .q-native-widget .np .np-form input[type=text],
 .qview .q-native-widget .tg-f input[type=text] {
-  height: 44px;
-  min-height: 44px;
-  padding: 0 18px;
-  border: 1px solid var(--q-border-strong);
-  border-radius: 999px;
-  background: transparent;
+  height: var(--q-ctl-h, 44px);
+  min-height: var(--q-ctl-h, 44px);
+  padding: 0 var(--q-ctl-pad, 12px);
+  border: 1px solid var(--q-field-border, var(--q-border-strong));
+  border-radius: var(--q-radius-ctl);
+  background: var(--q-input, var(--q-bg));
   color: var(--q-text);
-  font-size: 14px;
+  font-size: var(--q-field-font, 14px);
   line-height: 20px;
   font-weight: 400;
   box-shadow: none;
@@ -1464,8 +1445,10 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview .q-native-widget .tg-h {
   border-bottom: 1px solid var(--q-border);
-  padding: 0 136px 0 16px;
-  gap: 8px;
+  padding: 8px 12px;
+  min-height: 60px;
+  height: auto;
+  gap: 4px;
 }
 .qview .q-native-widget .tg-msg time,
 .qview .q-native-widget .agenda .summary b,
@@ -1485,11 +1468,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@media (max-width: 600px) {
-  .qview .q-native-widget .tg-h {
-    padding: 0 148px 0 12px;
-  }
-}
 .qview .q-native-widget .tg-who b {
   font-size: 16px;
   line-height: 22px;
@@ -1508,57 +1486,46 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   border-top: 1px solid var(--q-border);
   background: transparent;
 }
-.qview .q-native-widget .rb.primary,
-.qview .q-native-widget .cbtn.big {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 999px;
-  background: transparent;
-  border: 1px solid rgba(106, 169, 255, 0.55);
-  color: var(--q-accent);
+.qview .q-native-widget :is(.rb.primary, .music-panel .np .cbtn.big) {
+  width: var(--q-ctl-h, 44px);
+  height: var(--q-ctl-h, 44px);
+  min-width: var(--q-ctl-h, 44px);
+  min-height: var(--q-ctl-h, 44px);
+  border-radius: var(--q-radius-ctl);
+  background: var(--q-accent-strong);
+  border: 0;
+  color: #fff;
   box-shadow: none;
   animation: none;
+  flex: none;
 }
-.qview .q-native-widget .rb.primary:hover:not(:disabled),
-.qview .q-native-widget .cbtn.big:hover:not(:disabled) {
-  background: rgba(106, 169, 255, 0.08);
-  border-color: var(--q-accent);
+.qview .q-native-widget :is(.rb.primary, .music-panel .np .cbtn.big):hover:not(:disabled) {
+  background: var(--q-accent-hover, var(--q-accent-strong));
   color: #fff;
 }
-.qview .q-native-widget .tg-h .ib.lg {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
-  border-radius: 999px;
-  border: 1px solid var(--q-border-strong);
-  background: transparent;
+.qview .q-native-widget :is(.tg-h, .tg-f) .ib.lg {
+  width: var(--q-ctl-h, 44px);
+  height: var(--q-ctl-h, 44px);
+  min-width: var(--q-ctl-h, 44px);
+  min-height: var(--q-ctl-h, 44px);
+  border-radius: var(--q-radius-ctl);
+  border: 1px solid var(--q-field-border, var(--q-border-strong));
+  background: var(--q-btn-bg, var(--q-card));
   color: var(--q-text-2);
-  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
+  flex: none;
 }
-.qview .q-native-widget .tg-f .ib.lg {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 999px;
-  border: 1px solid var(--q-border-strong);
-  background: transparent;
-  color: var(--q-text-2);
-  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
-}
-.qview .q-native-widget .tg-h .ib.lg:hover,
-.qview .q-native-widget .tg-f .ib.lg:hover {
+.qview .q-native-widget :is(.tg-h, .tg-f) .ib.lg:hover {
   color: var(--q-text);
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(238, 240, 245, 0.26);
+  background: var(--q-btn-hover, var(--q-card));
 }
 .qview .q-native-widget .tg-f .ib.lg.on {
   color: var(--q-accent);
-  border-color: rgba(106, 169, 255, 0.45);
-  background: transparent;
+  background: var(--q-accent-soft);
+}
+@media (max-width: 600px) {
+  .qview .q-native-widget :is(.tg-h, .tg-f) { padding-inline: 8px; }
+  .qview .q-native-widget :is(.tg-h, .tg-f) .ic { flex: none; }
+  .qview .q-native-widget .tg-h .chat-profile { gap: 6px; }
 }
 .qview .q-native-widget .b.me {
   background: transparent;
@@ -1577,7 +1544,8 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   padding: 16px;
 }
 .qview .q-native-widget .agenda-top {
-  padding: 0 0 8px;
+  padding: 0 0 4px;
+  flex-wrap: wrap;
 }
 .qview .q-native-widget .agenda-h {
   font-size: 16px;
@@ -1625,22 +1593,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
     cursor: default;
     touch-action: pan-y;
   }
-  .q-btn,
-  .q-chip,
-  .q-icon-btn,
-  .q-icon-btn-sm,
-  .q-input,
-  .q-reused .btn,
-  .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select) {
-    min-height: 44px;
-  }
-  .qview #view .q-reused select,
-  .q-settings-overlay .view select {
-    height: 44px !important;
-    min-height: 44px !important;
-    line-height: 42px !important;
-    padding: 0 36px 0 12px !important;
-  }
 }
 
 @media (max-width: 760px) {
@@ -1656,26 +1608,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-stat-value { font-size: 13px; }
   .q-grid-2, .q-spec-grid { grid-template-columns: 1fr; }
   .q-section-head { gap: 8px; }
-  .qview #view .q-reused .btn:not(.sm),
-  .q-btn,
-  .q-chip,
-  .q-icon-btn,
-  .q-icon-btn-sm,
-  .q-input,
-  .q-reused .btn:not(.sm),
-  .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select) {
-    min-height: 44px;
-  }
-  .qview #view .q-reused select,
-  .q-settings-overlay .view select {
-    height: 44px !important;
-    min-height: 44px !important;
-    line-height: 42px !important;
-    padding: 0 36px 0 12px !important;
-  }
-  .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select, textarea) {
-    font-size: 16px;
-  }
 }
 
 /* Keep 4 equal stacked tabs until all 4 inline labels comfortably fit (<= 600px). */
@@ -1710,7 +1642,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .qview *, .qview *::before, .qview *::after {
+  :is(.qview, .q-settings-overlay) *, :is(.qview, .q-settings-overlay) *::before, :is(.qview, .q-settings-overlay) *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }

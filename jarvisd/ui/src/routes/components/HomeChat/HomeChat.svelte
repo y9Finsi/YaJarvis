@@ -11,7 +11,7 @@
 
   import HomeOverview from "../HomeOverview/HomeOverview.svelte";
 
-  let { poll, overview, compact = false } = $props();
+  let { poll, overview, compact = false, headerActions } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   let snapshot = $state.raw(readChat());
@@ -175,6 +175,7 @@
   {#if profile}
     <a class="ib lg" href={profilePath(profile.id)} aria-label="Настроить ассистента">{@html icon("tune")}</a>
   {/if}
+  {@render headerActions?.()}
 </header>
 
 <div class="tg-body" id="feed" bind:this={feed} onscroll={onScroll}>

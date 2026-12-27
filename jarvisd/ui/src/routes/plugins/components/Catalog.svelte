@@ -38,10 +38,22 @@
   let busy = $state("");
   let filePicker = $state();
   let filtersOpen = $state(false);
+  $effect(() => {
+    extensionSection;
+    filtersOpen = false;
+  });
+
+  function onFilterKey(event) {
+    if (event.key !== "Escape" || !filtersOpen) return;
+    event.preventDefault();
+    filtersOpen = false;
+    event.currentTarget.querySelector(".cat-filter-toggle")?.focus();
+  }
   let activeFilterCount = $derived(
     (filters.source !== "all" ? 1 : 0) +
     (filters.category ? 1 : 0) +
-    (filters.sort !== "popular" ? 1 : 0)
+    (filters.sort !== "popular" ? 1 : 0) +
+    ($uiView === "quasar" && extensionSection === "catalog" && filters.status === "all" ? 1 : 0)
   );
   let hasAnyFilter = $derived(Boolean(filters.query.trim()) || activeFilterCount > 0);
 
@@ -50,6 +62,7 @@
     filters.source = "all";
     filters.category = "";
     filters.sort = "popular";
+    if ($uiView === "quasar" && extensionSection === "catalog") filters.status = "available";
   }
 
   const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
@@ -131,7 +144,8 @@
 
 <div class="cat-bar">
   {#if $uiView === "quasar"}
-    <div class="cat-tools-q">
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape only closes the referenced filter group and restores focus) -->
+    <div class="cat-tools-q" role="group" aria-label="Поиск и фильтры" onkeydown={onFilterKey}>
       <div class="cat-search-row">
         <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={filters.query}></label>
         <button class="btn cat-filter-toggle" type="button" aria-expanded={filtersOpen} aria-controls="cat-filter-fields" onclick={() => filtersOpen = !filtersOpen}>
@@ -139,6 +153,11 @@
         </button>
       </div>
       <div id="cat-filter-fields" class="cat-filter-fields" class:open={filtersOpen}>
+        {#if statusOptions.length}
+          <select aria-label="Наличие" bind:value={filters.status}>
+            {#each statusOptions as [id, name] (id)}<option value={id}>{name === "Все" ? "Все плагины" : "Не установлены"}</option>{/each}
+          </select>
+        {/if}
         <select aria-label="Источник" bind:value={filters.source}>
           {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
         </select>
@@ -182,7 +201,7 @@
       </select>
     </div>
   {/if}
-  {#if statusOptions.length}
+  {#if $uiView !== "quasar" && statusOptions.length}
   <div class="seg cat-sources" role="group" aria-label="Статус плагинов">
     {#each statusOptions as [id, name] (id)}
       <button type="button" aria-pressed={selectedStatus === id} class:on={selectedStatus === id} onclick={() => filters.status = id}>
@@ -279,30 +298,23 @@
 
 <style>
   .cat-context {flex-wrap:wrap}
-  .cat-tools-q {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .cat-tools-q {display:grid;gap:8px;min-width:0}
   .cat-search-row {display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0}
   .cat-search-row .cat-search {flex:1 1 auto}
   .cat-filter-toggle {display:none;flex:none;align-items:center;gap:6px;white-space:nowrap}
   :global(.qview #view .q-reused .btn).cat-filter-toggle {display:none}
   .cat-filter-count {display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--q-accent-soft,var(--acc-soft));color:var(--q-accent,var(--acc-ink));font:600 11px/1 var(--q-mono,var(--mono))}
-  .cat-filter-fields {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-  .cat-filter-fields select {width:auto;min-width:0;min-height:var(--pref-h,36px);border-radius:var(--pref-r,10px);font-size:13.5px}
+  .cat-filter-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));align-items:center;gap:8px;min-width:0}
+  .cat-filter-fields select {width:100%;min-width:0}
   .cat-filter-reset {flex:none}
   .cat-third-party {line-height:1.45;overflow-wrap:anywhere}
-  :global(.qview) .ph h1 {font-size:22px;line-height:28px;font-weight:600}
   :global(.qview) .cat-ic {background:transparent;border:1px solid var(--q-border-strong);border-radius:var(--q-radius-inner);color:var(--q-text-2)}
   :global(.qview) .cat-ic.installed {color:var(--q-accent);background:transparent;border-color:rgba(106,169,255,0.45)}
   :global(.qview) .cat-t b {min-width:0;font-weight:500;overflow-wrap:anywhere}
   :global(.qview) .cat-t b a {min-width:0;overflow-wrap:anywhere}
   :global(.qview) .cat-badge {max-width:100%;overflow-wrap:anywhere;background:transparent;border-color:var(--q-border-strong);color:var(--q-text-2);font-weight:500;font-family:var(--q-mono)}
   :global(.qview) .cat-upd {background:transparent;border-color:rgba(106,169,255,0.55);color:var(--q-accent)}
-  :global(.qview) .cat-filter-count {background:transparent;border:1px solid rgba(106,169,255,0.45);color:var(--q-accent);font-weight:500}
-  :global(.qview) .cat-list {background:transparent;border:1px solid var(--q-border);border-radius:var(--q-radius-card);padding:0 16px}
-  :global(.qview) .cat-row .btn {border-radius:var(--q-radius-ctl);min-height:40px}
-  :global(.qview) .cat-context .btn {border-radius:var(--q-radius-ctl);min-height:40px}
-  :global(.qview) .cat-search {background:transparent;border-color:var(--q-border-strong);height:40px;min-height:40px;border-radius:var(--q-radius-ctl)}
-  :global(.qview) .cat-filter-fields select {height:40px;min-height:40px;border-radius:var(--q-radius-ctl)}
-  :global(.qview) .cat-sources button {height:32px;border-radius:var(--q-radius-inner)}
+  :global(.qview) .cat-list {background:var(--q-card);border:1px solid var(--q-border);border-radius:var(--q-radius-card);padding:0 16px}
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
   .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:8px}
   .cat-search {display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;background:var(--raise);color:var(--fg2)}
@@ -337,19 +349,19 @@
     :global(#view.pinned-page) .cat-tools {flex:1 1 400px;max-width:660px}
     :global(#view.pinned-page) .cat-row {padding:15px 0}
   }
+  @container (max-width: 680px) {
+    :global(.qview #view .q-reused .btn).cat-filter-toggle {display:inline-flex}
+    .cat-filter-fields {display:none}
+    .cat-filter-fields.open {display:grid}
+  }
+  @container (max-width: 520px) {
+    :global(.qview) .cat-row {grid-template-columns:36px minmax(0,1fr)}
+    :global(.qview) .cat-row .btn,:global(.qview) .cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}
+  }
   @media (max-width:650px) {
     .cat-tools {grid-template-columns:repeat(2,minmax(0,1fr))}
     .cat-search {min-width:0}
     .cat-tools select {width:100%}
-    .cat-tools-q {display:grid;gap:8px}
-    .cat-search-row {flex:none}
-    .cat-filter-toggle {display:inline-flex;min-height:44px}
-    :global(.qview #view .q-reused .btn).cat-filter-toggle {display:inline-flex;min-height:44px}
-    .cat-filter-fields {display:none;grid-template-columns:1fr;gap:8px}
-    .cat-filter-fields.open {display:grid}
-    .cat-filter-fields select,.cat-filter-reset {width:100%;min-height:44px}
-    :global(.qview) .cat-search {min-height:44px}
-    :global(.qview) .cat-row .btn,:global(.qview) .cat-context .btn {min-height:44px}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
     .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}
   }

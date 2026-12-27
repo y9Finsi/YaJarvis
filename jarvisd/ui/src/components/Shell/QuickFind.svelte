@@ -36,8 +36,11 @@
   }
 </script>
 <svelte:window onkeydown={key}/>
-<dialog bind:this={dialog} aria-label="Поиск по панели">
-  <div class="find-top">{@html icon("search")}<input type="search" placeholder="Например, яркость" aria-label="Поиск по панели" bind:this={field} bind:value={query}/><button type="button" aria-label="Закрыть" onclick={()=>dialog.close()}>{@html icon("x")}</button></div>
+<dialog bind:this={dialog} class="quick-find" aria-label="Поиск по панели">
+  <div class="find-top">
+    <label class="find-field q-search-field">{@html icon("search")}<input type="search" placeholder="Например, яркость" aria-label="Поиск по панели" bind:this={field} bind:value={query}/></label>
+    <button type="button" aria-label="Закрыть" onclick={()=>dialog.close()}>{@html icon("x")}</button>
+  </div>
   <div class="results">
     {#each found as item (item.url + item.label)}
       <a href={item.url} onclick={()=>{dialog.close();reveal(item.url,item.label,item.tab)}}>{@html icon("tune")}<span>{item.label}</span><small>{item.section}</small>{@html icon("right")}</a>
@@ -48,12 +51,13 @@
   </div>
 </dialog>
 <style>
-  .find-top,.results a{display:flex;align-items:center;gap:10px}
+  .find-top,.find-field,.results a{display:flex;align-items:center;gap:10px}
+  .find-field{flex:1;min-width:0}
   dialog{width:min(94vw,540px);margin:10dvh auto auto;border:1px solid var(--line2);border-radius:21px;padding:0;background:#1a1b21;color:var(--fg);box-shadow:0 25px 100px #0009}
   dialog::backdrop{background:#07080bbd;backdrop-filter:blur(8px)}
   .find-top{padding:10px 18px;border-bottom:1px solid var(--line)}
   .find-top input{flex:1;background:none;border:none;box-shadow:none;padding:0;min-width:0;font-size:16px}
-  .find-top button{display:grid;place-items:center;width:40px;height:40px;background:none;border:0;cursor:pointer}
+  .find-top button{flex:none;display:grid;place-items:center;width:40px;height:40px;background:none;border:0;cursor:pointer}
   .results{max-height:60dvh;overflow:auto;padding:10px}
   .results a{border-radius:12px;min-height:48px;padding:0 14px;cursor:pointer}
   .results a:is(:hover,:focus-visible){background:var(--raise);color:var(--acc-ink)}

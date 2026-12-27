@@ -35,8 +35,6 @@
 
 <style>
   .q-ambient-link {
-    background: transparent;
-    border-radius: 16px;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
@@ -45,12 +43,10 @@
   }
   .q-ambient-link-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 260px; }
   .q-ambient-link-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .q-ambient-link-head .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
   .q-ambient-link-info .q-muted { font-size: 13px; line-height: 19px; }
   .q-ambient-link-actions { flex: none; }
-  .q-ambient-link-actions .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
   @media (max-width: 650px) {
     .q-ambient-link-actions { width: 100%; }
-    .q-ambient-link-actions .q-btn { min-height: 44px; flex: 1 1 auto; }
+    .q-ambient-link-actions .q-btn { flex: 1 1 auto; }
   }
 </style>

@@ -1,5 +1,4 @@
 <script>
-  import { onMount } from "svelte";
   import { page } from "$app/state";
   import QuasarSubnav from "./QuasarSubnav.svelte";
   import { SETTINGS_SECTIONS, sectionTabs, selectedSection } from "./subcategories.js";
@@ -59,11 +58,13 @@
 
   const behaviorLinks = [
     ["Алиса и Джарвис", "/speaker#alice", "mic", "Автономный режим и таймеры"],
+    ["Режимы работы", "/speaker#modes", "moon", "Не беспокоить, ночной режим, кнопки"],
+    ["Свет и часы", "/speaker#light", "sun", "Экран и индикация"],
+  ];
+  const soundLinks = [
     ["Звук и эквалайзер", "/speaker#audio", "speaker", "Громкость, EQ, источник музыки"],
     ["Системные звуки", "/speaker#sounds", "speaker", "Мелодии и отклики"],
-    ["Режимы", "/speaker#modes", "moon", "DND, ночной режим, кнопки"],
     ["Микрофоны и биометрия", "/speaker#wake", "mic", "Активация, отклик, голоса"],
-    ["Свет и часы", "/speaker#light", "sun", "Существующие настройки экрана"],
   ];
 
   const networkLinks = [
@@ -122,7 +123,13 @@
     }
   }
 
-  onMount(() => { void fetchLogs(); });
+  let logsRequested = false;
+  $effect(() => {
+    if (category === "system" && !logsRequested) {
+      logsRequested = true;
+      void fetchLogs();
+    }
+  });
 </script>
 
 {#snippet preferenceRow(label, href, ic, desc)}
@@ -136,7 +143,11 @@
   <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
   <div class="q-inner-content">
   <div class="q-settings-head">
-    <span class="q-settings-title">{tabs.find((t) => t.id === category)?.label || "Настройки"}</span>
+    {#if inDialog}
+      <h2 class="q-settings-title">{tabs.find((t) => t.id === category)?.label || "Настройки"}</h2>
+    {:else}
+      <h1 class="q-settings-title">{tabs.find((t) => t.id === category)?.label || "Настройки"}</h1>
+    {/if}
     <button type="button" class="q-btn q-settings-search" onclick={openQuickFind} aria-label="Поиск по настройкам" title="Поиск (Ctrl/Cmd + K)">
       {@html icon("search")}
       <span>Поиск</span>
@@ -149,10 +160,10 @@
     </div>
     <div class="q-panel">
       <div class="q-segmented" role="group" aria-label="Выбор вида панели">
-        <button type="button" class:active={$uiView === "stock"} onclick={() => setUiView("stock")}>
+        <button type="button" class:active={$uiView === "stock"} aria-pressed={$uiView === "stock"} onclick={() => setUiView("stock")}>
           Штатный вид
         </button>
-        <button type="button" class:active={$uiView === "quasar"} onclick={() => setUiView("quasar")}>
+        <button type="button" class:active={$uiView === "quasar"} aria-pressed={$uiView === "quasar"} onclick={() => setUiView("quasar")}>
           Quasar Bridge
         </button>
       </div>
@@ -167,7 +178,7 @@
   <section class="q-section" aria-label="3D-модель">
     <div class="q-section-head">
       <h2 class="q-section-title">3D-модель</h2>
-      <span class="q-muted q-mono">YNDX-00025 · MIT</span>
+      <span class="q-muted q-mono">Станция Лайт</span>
     </div>
     <div class="q-panel">
       <div class="q-chip-row" role="group" aria-label="Цвет корпуса">
@@ -176,6 +187,7 @@
             type="button"
             class="q-chip"
             class:active={$quasarModel.color === c.id}
+            aria-pressed={$quasarModel.color === c.id}
             onclick={() => updateModelPrefs({ color: c.id })}
           >
             <span class={"q-swatch q-swatch-" + c.id} aria-hidden="true"></span>
@@ -202,7 +214,7 @@
         </button>
         <button type="button" class="q-btn" onclick={requestModelReset}>Сбросить ракурс</button>
       </div>
-      <p class="q-muted">Цвет, вращение и режим отображения сохраняются только в этом браузере.</p>
+
     </div>
   </section>
 
@@ -210,37 +222,38 @@
     <div class="q-section-head">
       <h2 class="q-section-title">Сеанс</h2>
     </div>
-    <div class="q-panel q-pref-card">
-      <div class="preferences">
-        <button type="button" class="q-card-link" onclick={logout}>
-          <span class="q-card-link-ic">{@html icon("x")}</span>
-          <span class="q-card-link-body">
-            <b>Выйти</b>
-            <small>Завершить сеанс панели</small>
-          </span>
-        </button>
+    <div class="q-panel">
+      <div class="q-session-row">
+        <p class="q-muted">Завершить сеанс панели в этом браузере</p>
+        <button type="button" class="q-btn" onclick={logout}>Выйти</button>
       </div>
     </div>
   </section>
 
   {:else if category === "device"}
-  <section class="q-section" aria-label="Поведение и звук">
+  <section class="q-section" aria-label="Работа колонки">
     <div class="q-section-head">
-      <h2 class="q-section-title">Поведение и звук</h2>
+      <h2 class="q-section-title">Работа колонки</h2>
     </div>
     <div class="q-panel q-pref-card">
       <div class="preferences">
         {#each behaviorLinks as [label, href, ic, desc] (href)}
           {@render preferenceRow(label, href, ic, desc)}
         {/each}
+      </div>
+    </div>
+  </section>
+  <section class="q-section" aria-label="Звук и голос">
+    <div class="q-section-head">
+      <h2 class="q-section-title">Звук и голос</h2>
+    </div>
+    <div class="q-panel q-pref-card">
+      <div class="preferences">
+        {#each soundLinks as [label, href, ic, desc] (href)}
+          {@render preferenceRow(label, href, ic, desc)}
+        {/each}
         {#if sidebar?.training}
-          <a class="q-card-link" href="/training">
-            <span class="q-card-link-ic">{@html icon("mic")}</span>
-            <span class="q-card-link-body">
-              <b>Обучение слова</b>
-              <small>Записи и диагностика активации</small>
-            </span>
-          </a>
+          {@render preferenceRow("Обучение слова активации", "/training", "mic", "Записи и диагностика активации")}
         {/if}
       </div>
     </div>
@@ -432,21 +445,16 @@
 <style>
   .q-in-dialog { gap: 16px; }
   .q-in-dialog .q-settings-head { padding-bottom: 4px; }
-  .q-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-  .q-settings-title { font-size: 20px; line-height: 26px; font-weight: 600; color: var(--q-text); }
-  .q-settings-search { min-height: 36px; gap: 6px; padding-inline: 12px; }
+  .q-settings-head, .q-session-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+  .q-settings-title { margin: 0; }
+  .q-session-row { padding: 4px 0; }
+  .q-session-row p { margin: 0; }
+  .q-settings-search { flex: none; gap: 6px; }
   .q-settings-search :global(.ic) { width: 15px; height: 15px; }
-  .q-section-title { font-size: 16px; line-height: 22px; font-weight: 600; }
-  .q-panel { background: transparent; border-radius: 16px; }
   .q-pref-card { padding: 8px 12px; gap: 0; }
   .q-pref-card .preferences { display: grid; gap: 2px; }
   .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
   .q-mono { font-family: var(--q-mono); font-size: 12px; }
-  .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
-  .q-spec-card { background: transparent; border-radius: var(--q-radius-card); padding: 14px 16px; }
-  .q-card-link { min-height: 48px; margin-top: 4px; border-radius: var(--q-radius-ctl); background: transparent; border-color: var(--q-border); }
-  .q-card-link-body b { white-space: normal; overflow-wrap: anywhere; }
-  .q-card-link-body small { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
   .pref-row .pref-t { white-space: normal; display: grid; gap: 2px; overflow-wrap: anywhere; }
   .pref-row .pref-t b { font-size: 14px; font-weight: 500; color: var(--q-text); }
   .pref-row .pref-t small { font-size: 13px; line-height: 18px; color: var(--q-muted); }

@@ -177,32 +177,29 @@
       class:q-chat-full={category === "chat"}
     >
       <section class="tg">
-        <HomeChat compact={category === "overview"} {poll} {overview} bind:this={chat} />
+        <HomeChat compact={category === "overview"} {poll} {overview} bind:this={chat}>
+          {#snippet headerActions()}
+            <div class="q-chat-tools">
+              {#if category === "overview"}
+                <a class="q-icon-btn-sm" href="/?section=chat" title="Открыть полный диалог" aria-label="Открыть полный диалог">
+                  {@html icon("ext")}
+                </a>
+              {/if}
+              <button class="q-icon-btn-sm" type="button" onclick={refreshChat} disabled={refreshing}
+                title="Обновить диалоги" aria-label="Обновить диалоги">
+                {@html icon("refresh")}
+              </button>
+            </div>
+          {/snippet}
+        </HomeChat>
       </section>
-      <div class="q-chat-tools">
-        {#if category === "overview"}
-          <a class="q-icon-btn-sm" href="/?section=chat" title="Открыть полный диалог" aria-label="Открыть полный диалог">
-            {@html icon("ext")}
-          </a>
-        {/if}
-        <button
-          class="q-icon-btn-sm"
-          type="button"
-          onclick={refreshChat}
-          disabled={refreshing}
-          title="Обновить диалоги"
-          aria-label="Обновить диалоги"
-        >
-          {@html icon("refresh")}
-        </button>
-      </div>
     </div>
   </section>
 {/snippet}
 
 {#snippet eventsWidget()}
   <section class="q-section" aria-label="События">
-    <h2 class="q-flat-title">События</h2>
+    <h2 class="q-section-title">События</h2>
     <div class="q-fact-list">
       {#each neutralEvents as ev (ev.id)}
         <div class="q-fact-row">
@@ -281,8 +278,8 @@
 {/if}
 
 {#if category === "overview" && ordered.length === 0}
-  <div class="q-panel q-home-empty" role="status">
-    <p class="q-small">Все виджеты на главной скрыты.</p>
+  <div class="q-panel q-home-empty">
+    <p class="q-small" role="status">Все виджеты на главной скрыты.</p>
     <div class="q-section-actions">
       <button type="button" class="q-pill-btn q-pill-accent" onclick={restoreAllHidden}>Показать все виджеты</button>
       <button type="button" class="q-pill-btn" onclick={resetLayout}>Сбросить сетку</button>
@@ -292,7 +289,7 @@
     </div>
   </div>
 {:else}
-  <div class="q-home-grid" data-columns={layout.columns}>
+  <div class="q-home-grid" data-columns={category === "overview" ? layout.columns : 1}>
     {#each ordered as id, i (id)}
       <div class="q-home-widget" data-widget={id} class:full={renderedFull.has(id)}>
         {#if editing && category === "overview"}
@@ -309,8 +306,8 @@
         {#if id === "stats"}<QuasarStats {metricsVisible} />
         {:else if id === "chat"}{@render chatWidget()}
         {:else if id === "events"}{@render eventsWidget()}
-        {:else if id === "player"}<div class="dashboard q-native-widget"><div class="music-panel"><HomePlayer /></div></div>
-        {:else if id === "schedule"}<div class="dashboard q-native-widget"><HomeSchedule bind:this={schedule} /></div>
+        {:else if id === "player"}<div class="dashboard q-native-widget"><div class="music-panel"><HomePlayer quasar /></div></div>
+        {:else if id === "schedule"}<div class="dashboard q-native-widget"><HomeSchedule quasar overview={category === "overview"} bind:this={schedule} /></div>
         {:else if id === "metrics"}<div class="dashboard q-native-widget"><HomeMetrics bind:this={metrics} /></div>
         {:else if id === "logs"}<div class="dashboard q-native-widget"><HomeLogs bind:this={logs} /></div>
         {:else if id === "updates"}{@render updatesWidget()}{/if}
@@ -326,20 +323,9 @@
     line-height: 26px;
     font-weight: 600;
   }
-  .q-home-editor,
-  .q-surface-card,
-  .q-home-empty {
-    background: transparent;
-    border-radius: 16px;
-  }
   .q-desktop-cols {
     width: auto;
     flex: none;
-  }
-  .q-desktop-cols button {
-    min-height: 36px;
-    padding: 0 12px;
-    white-space: nowrap;
   }
   .q-editor-hidden {
     display: flex;
@@ -365,53 +351,11 @@
   .q-chat-shell {
     min-width: 0;
   }
-  .q-chat-card {
-    position: relative;
-  }
-  .q-chat-card :global(.tg-h) {
-    height: 60px;
-  }
-  .q-chat-card :global(.tg-h .ib.lg) {
-    position: absolute;
-    top: 12px;
-    right: 92px;
-    z-index: 2;
-  }
   .q-chat-tools {
-    position: absolute;
-    top: 12px;
-    right: 12px;
     display: flex;
     align-items: center;
     gap: 4px;
-    z-index: 2;
-  }
-  .q-chat-tools :is(a, button) {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-    border-radius: 999px;
-    border: 1px solid var(--q-border-strong);
-    background: transparent;
-    color: var(--q-text-2);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
-  }
-  .q-chat-tools :is(a, button):hover {
-    color: var(--q-text);
-    background: rgba(255, 255, 255, 0.05);
-    border-color: rgba(238, 240, 245, 0.26);
-  }
-  .q-chat-tools :global(.ic) {
-    width: 16px;
-    height: 16px;
-  }
-  .q-chat-tools :is(a, button):focus-visible {
-    outline: 1.5px solid rgba(106, 169, 255, 0.5);
-    outline-offset: 2px;
+    flex: none;
   }
   .q-native-widget :global(.home-logs) {
     contain: none;
@@ -444,20 +388,6 @@
     }
   }
   @media (max-width: 600px) {
-    .q-chat-card :global(.tg-h) {
-      padding: 0 132px 0 12px;
-    }
-    .q-chat-card :global(.tg-h .ib.lg) {
-      right: 88px;
-    }
-    .q-chat-tools {
-      gap: 2px;
-      right: 8px;
-    }
-    .q-chat-tools :is(a, button) {
-      width: 36px;
-      min-width: 36px;
-    }
     .q-chat-full :global(.tg) {
       height: min(560px, calc(100dvh - 120px));
       min-height: 180px;

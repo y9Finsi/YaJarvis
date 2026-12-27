@@ -5,6 +5,7 @@
   import { page as route } from "$app/state";
   import { api, icon, toast } from "#helpers/core.js";
   import AmbientStatus from "#components/Shell/AmbientStatus.svelte";
+  import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import PinButton from "#components/Shell/PinButton.svelte";
   import { preferenceDestinations, visiblePreferences } from "#helpers/preferences.js";
   import { openProfileBeforeActivation, profilePath } from "#helpers/paths.js";
@@ -12,7 +13,7 @@
   import { pluginUpdates } from "#state/plugins.js";
   import LiteModel from "./LiteModel.svelte";
   import QuasarSubnav from "./QuasarSubnav.svelte";
-  import { HOME_SECTIONS, SETTINGS_SECTIONS, sectionTabs } from "./subcategories.js";
+  import { SETTINGS_SECTIONS, sectionTabs } from "./subcategories.js";
   import {
     aiSectionTabs,
     backLabelForOrigin,
@@ -44,6 +45,8 @@
   let switching = $state(false);
   let navEl = $state();
   let viewEl = $state();
+  let viewRoot;
+  let navBar;
   const returns = new SvelteMap();
   let returning = false;
 
@@ -73,7 +76,6 @@
   let aiTabs = $derived(aiSectionTabs(activeProfileId));
   let extTabs = $derived(extensionSectionTabs(pluginUpdatesCount));
   let settingsTabs = $derived(sectionTabs("/speaker", SETTINGS_SECTIONS));
-  let homeTabs = $derived(sectionTabs("/", HOME_SECTIONS));
 
   let statusMeta = $derived(orbStatusMeta(orb));
 
@@ -147,12 +149,22 @@
         if (!focus) return;
         await tick();
         if (href !== hrefFor(url)) return;
-        const workingArea = viewEl?.querySelector(".q-subnav") || viewEl;
+        // The destination is the work area, not the sidebar on desktop.
+        const workingArea = viewEl?.querySelector(".q-inner-content") || viewEl;
         workingArea?.scrollIntoView({ block: "start", behavior: "instant" });
       }).catch(() => { /* draft guard cancelled navigation */ });
     }
     container?.addEventListener("click", navigateHash);
-    return () => container?.removeEventListener("click", navigateHash);
+    const updateStickyHeight = () => {
+      if (viewRoot && navBar) viewRoot.style.setProperty("--q-sticky-h", navBar.offsetHeight + "px");
+    };
+    const observer = new ResizeObserver(updateStickyHeight);
+    if (navBar) observer.observe(navBar);
+    updateStickyHeight();
+    return () => {
+      observer.disconnect();
+      container?.removeEventListener("click", navigateHash);
+    };
   });
 
   $effect(() => {
@@ -184,7 +196,7 @@
   }
 </script>
 
-<div class="qview" class:is-inner={!isTabHome} data-qview="quasar">
+<div class="qview" bind:this={viewRoot} class:is-inner={!isTabHome} data-qview="quasar">
   <div class="qview-inner">
     <header class="q-header">
       <a class="q-brand" href="/">
@@ -209,9 +221,10 @@
       <LiteModel />
     </section>
 
-    <div class="q-nav-bar">
+    <div class="q-nav-bar" bind:this={navBar}>
       <div class="q-nav-ambient">
         <AmbientStatus variant="quasar" />
+        {#if activeTab === "home"}<ProactiveEvents compact inBar />{/if}
       </div>
       <div class="q-nav-row">
         <nav class="q-nav" aria-label="Разделы" bind:this={navEl}>
@@ -250,7 +263,7 @@
               title={homeEditing ? "Готово" : "Настроить сетку"}
               onclick={() => homeEditing = !homeEditing}
             >
-              {@html icon(homeEditing ? "done" : "edit")}
+              {@html icon(homeEditing ? "done" : "grid")}
             </button>
           {/if}
         </div>

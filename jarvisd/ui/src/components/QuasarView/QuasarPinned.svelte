@@ -17,7 +17,7 @@
   let query = $state("");
   let removed = $state(null);
   let dialogEl = $state();
-  let openBtn = $state();
+  let returnFocus;
   let dialogTab = $state("pins");
 
   const homeExtraLinks = [
@@ -39,6 +39,7 @@
   });
   let resolved = $derived(resolvePinnedEntries($pinnedSections, allPinCandidates, $pluginInventory));
   let pinned = $derived(resolved.visible);
+  let quickPins = $derived(pinned.slice(0, 3));
   let countText = $derived(
     pinned.length ? `${pinned.length} ${plural(pinned.length, "раздел", "раздела", "разделов")}` : "Пока нет"
   );
@@ -54,15 +55,17 @@
   });
   let groups = $derived([...new Set(availableEntries.map((entry) => entry[0]))]);
 
-  function openDialog(tab = "pins") {
+  function openDialog(tab, event) {
+    if (!dialogEl || dialogEl.open) return;
+    returnFocus = event.currentTarget;
     dialogTab = tab;
-    if (!dialogEl) return;
-    if (!dialogEl.open) dialogEl.showModal();
+    query = "";
+    removed = null;
+    dialogEl.showModal();
   }
 
   function closeDialog() {
     dialogEl?.close();
-    openBtn?.focus();
   }
 
   function onBackdropClick(event) {
@@ -102,7 +105,7 @@
     bind:this={dialogEl}
     aria-labelledby="q-pin-dialog-title"
     onclick={onBackdropClick}
-    onclose={() => openBtn?.focus()}
+    onclose={() => returnFocus?.focus()}
   >
     <div class="q-pin-sheet">
       <div class="q-pin-sheet-head">
@@ -126,13 +129,13 @@
               <li class="q-pin-row">
                 {#if item.unavailable}
                   <div class="q-pin-link is-unavailable" title={item.label}>
-                    <span class="q-pin-ic">{@html icon(item.glyph)}</span>
+                    <span class="q-pin-ic">{@html icon(item.glyph || "puzzle")}</span>
                     <span class="q-pin-text">{item.label}</span>
                     <span class="q-badge">{item.statusText}</span>
                   </div>
                 {:else}
                   <a class="q-pin-link" href={pinnedStockHref(item.href)} title={item.label} onclick={closeDialog}>
-                    <span class="q-pin-ic">{@html icon(item.glyph)}</span>
+                    <span class="q-pin-ic">{@html icon(item.glyph || "puzzle")}</span>
                     <span class="q-pin-text">{item.label}</span>
                   </a>
                 {/if}
@@ -183,7 +186,7 @@
         {/if}
 
         <div class="q-pin-browser">
-          <label class="q-pin-search">
+          <label class="q-search-field q-pin-search">
             {@html icon("search")}
             <input
               type="search"
@@ -202,7 +205,7 @@
                     {#each availableEntries.filter((entry) => entry[0] === group) as [, label, href, glyph] (pinKey(href))}
                       <li class="q-pin-row">
                         <span class="q-pin-link" title={label}>
-                          <span class="q-pin-ic">{@html icon(glyph)}</span>
+                          <span class="q-pin-ic">{@html icon(glyph || "puzzle")}</span>
                           <span class="q-pin-text">{label}</span>
                         </span>
                         <button
@@ -229,83 +232,34 @@
   </dialog>
 {/snippet}
 
-{#if isNavMode}
+{#if isNavMode || isRowMode}
   <div class="q-nav-pins" aria-label="Закреплённое">
-    <div class="q-nav-pins-scroll">
-      {#each pinned as item (item.key)}
-        {#if item.unavailable}
-          <span class="q-nav-pill q-nav-pin-item is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
-            <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-            <span class="q-nav-pin-text">{item.label}</span>
-          </span>
-        {:else}
-          <a
-            class="q-nav-pill q-nav-pin-item"
-            class:active={isActivePin(item.href)}
-            href={pinnedStockHref(item.href)}
-            title={item.label}
-            aria-label={item.label}
-          >
-            <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-            <span class="q-nav-pin-text">{item.label}</span>
-          </a>
-        {/if}
-      {/each}
-    </div>
-    <button
-      type="button"
-      class="q-nav-pill q-nav-pin-add"
-      bind:this={openBtn}
-      onclick={() => openDialog("all")}
-      aria-haspopup="dialog"
-      aria-label="Добавить или изменить закрепления"
-      title="Закрепления и разделы"
-    >
-      {@html icon("plus")}
-    </button>
-  </div>
-  {@render editorDialog()}
-{:else if isRowMode}
-  <div class="q-pin-strip" aria-label="Закреплённое">
-    <div class="q-pin-scroll" role="list">
-      {#each pinned as item (item.key)}
-        <div role="listitem" class="q-pin-chip-wrap">
-          {#if item.unavailable}
-            <span class="q-nav-pill is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
-              <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-              <span class="q-nav-pin-text">{item.label}</span>
-            </span>
-          {:else}
-            <a class="q-nav-pill" href={pinnedStockHref(item.href)} title={item.label} aria-label={item.label}>
-              <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-              <span class="q-nav-pin-text">{item.label}</span>
-            </a>
-          {/if}
-        </div>
-      {/each}
-      {#if !pinned.length}
-        <button
-          type="button"
-          class="q-nav-pill"
-          bind:this={openBtn}
-          onclick={() => openDialog("all")}
-          aria-haspopup="dialog"
-        >
-          <span class="q-pin-ic">{@html icon("plus")}</span>
-          <span>Закрепить раздел</span>
-        </button>
+    {#each quickPins as item (item.key)}
+      {#if item.unavailable}
+        <span class="q-nav-pill q-nav-pin-item is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
+          <span class="q-pin-ic">{@html icon(item.glyph || "puzzle")}</span>
+          <span class="q-nav-pin-text">{item.label}</span>
+        </span>
+      {:else}
+        <a class="q-nav-pill q-nav-pin-item" class:active={isActivePin(item.href)}
+          href={pinnedStockHref(item.href)} title={item.label} aria-label={item.label}
+          aria-current={isActivePin(item.href) ? "page" : undefined}>
+          <span class="q-pin-ic">{@html icon(item.glyph || "puzzle")}</span>
+          <span class="q-nav-pin-text">{item.label}</span>
+        </a>
       {/if}
-    </div>
-    <button
-      type="button"
-      class="q-nav-pill q-nav-pin-add"
-      bind:this={openBtn}
-      onclick={() => openDialog("all")}
-      aria-haspopup="dialog"
-      aria-label="Добавить или изменить закрепления"
-      title="Закрепления и разделы"
-    >
-      {@html icon("plus")}
+    {/each}
+    {#if pinned.length > 1}
+      <button type="button" class="q-nav-pill q-pin-more" class:mobile-only={pinned.length <= 3}
+        onclick={(event) => openDialog("all", event)} aria-haspopup="dialog" aria-label="Все разделы и закрепления">
+        <span class="q-pin-more-desktop">Ещё {pinned.length - 3}</span>
+        <span class="q-pin-more-mobile">Ещё {pinned.length - 1}</span>
+      </button>
+    {/if}
+    <button type="button" class="q-nav-pill q-nav-pin-add" class:is-empty={!pinned.length}
+      onclick={(event) => openDialog("all", event)} aria-haspopup="dialog"
+      aria-label="Добавить или изменить закрепления" title="Закрепления и разделы">
+      {@html icon("plus")}{#if !pinned.length}<span>Закрепить раздел</span>{/if}
     </button>
   </div>
   {@render editorDialog()}
@@ -317,8 +271,7 @@
     <button
       type="button"
       class="q-panel q-pin-summary"
-      bind:this={openBtn}
-      onclick={() => openDialog("pins")}
+      onclick={(event) => openDialog("pins", event)}
       aria-haspopup="dialog"
     >
       <span class="q-pin-summary-count">{countText}</span>
@@ -332,31 +285,16 @@
   .q-nav-pins {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     min-width: 0;
     flex: 0 1 auto;
   }
-  .q-nav-pins-scroll {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-    overscroll-behavior-x: contain;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
-    padding-right: 12px;
-  }
-  .q-nav-pins-scroll::-webkit-scrollbar { display: none; }
   .q-nav-pin-item {
-    height: 36px;
-    padding: 0 12px;
-    gap: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    max-width: 176px;
-    color: var(--q-text-2);
+    flex: 0 1 auto;
+    min-width: min(32px, 100%);
+    padding-inline: 10px;
+    gap: 6px;
+    max-width: 156px;
   }
   .q-nav-pin-text {
     min-width: 0;
@@ -365,20 +303,14 @@
     white-space: nowrap;
   }
   .q-nav-pin-add {
-    width: 36px;
     min-width: 36px;
-    height: 36px;
-    padding: 0;
-    color: var(--q-muted);
+    padding: 0 10px;
     flex: none;
   }
-  .q-nav-pin-add:hover { color: var(--q-text); }
+  .q-nav-pin-add.is-empty { min-width: 0; }
   .q-nav-pin-add :global(.ic) { width: 16px; height: 16px; }
-
-  .q-pin-strip { display: flex; align-items: center; gap: 4px; min-width: 0; }
-  .q-pin-scroll { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-  .q-pin-scroll::-webkit-scrollbar { display: none; }
-  .q-pin-chip-wrap { flex: none; }
+  .q-pin-more { flex: none; min-width: 0; padding-inline: 8px; }
+  .q-pin-more-mobile, .q-pin-more.mobile-only { display: none; }
 
   .q-pin-ic { display: grid; place-items: center; width: 15px; height: 15px; flex: none; color: inherit; opacity: 0.85; }
   .q-pin-ic :global(.ic) { width: 15px; height: 15px; }
@@ -403,25 +335,21 @@
   a.q-pin-link:hover { color: var(--q-accent); }
   .q-pin-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
   .q-pin-actions { display: flex; align-items: center; gap: 4px; flex: none; }
-  .q-pin-move { min-width: 32px; min-height: 32px; padding: 0; border-radius: var(--q-radius-ctl); background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); }
-  .q-pin-toggle { flex: none; min-height: 32px; padding: 0 12px; border-radius: var(--q-radius-ctl); background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); font-size: 12px; }
-  .q-pin-toggle:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.04); }
-  .q-pin-toggle[aria-pressed="true"] { color: var(--q-accent); background: transparent; border-color: rgba(106, 169, 255, 0.58); }
+  .q-pin-move { min-width: var(--q-ctl-h, 40px); padding: 0; }
+  .q-pin-toggle { flex: none; }
   .q-pin-browser { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--q-border); }
-  .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: transparent; color: var(--q-text-2); }
-  .q-pin-search:focus-within { border-color: var(--q-accent); }
-  .q-pin-search :global(.ic) { width: 16px; height: 16px; flex: none; }
-  .q-pin-search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; background: none; color: var(--q-text); font: inherit; font-size: 14px; }
-  .q-pin-search input:focus { outline: none; }
+  .q-pin-search { width: 100%; }
   .q-pin-catalog { display: flex; flex-direction: column; gap: 12px; }
   .q-pin-group { display: flex; flex-direction: column; gap: 6px; }
   .q-pin-group-title { margin: 0; padding: 0 4px; color: var(--q-muted); font-size: 12px; font-weight: 500; }
   .q-nav-pin-item:focus-visible, .q-nav-pin-add:focus-visible, .q-pin-link:focus-visible, .q-pin-move:focus-visible, .q-pin-toggle:focus-visible, .q-pin-summary:focus-visible { outline: 2px solid rgba(106, 169, 255, 0.55); outline-offset: 2px; }
 
   @media (max-width: 820px) {
-    .q-nav-pins { width: 100%; justify-content: space-between; }
-    .q-nav-pin-item { min-height: 36px; height: 36px; max-width: 150px; padding: 0 10px; }
-    .q-nav-pin-add { width: 38px; min-width: 38px; height: 36px; }
+    .q-nav-pin-item:nth-child(n + 2), .q-pin-more-desktop { display: none; }
+    .q-pin-more.mobile-only { display: inline-flex; }
+    .q-pin-more-mobile { display: inline; }
+    .q-nav-pin-item { min-height: 44px; max-width: 150px; }
+    .q-nav-pin-add, .q-pin-more { min-height: 44px; min-width: 44px; }
   }
   @media (max-width: 600px) {
     .q-pin-row { flex-wrap: wrap; padding: 8px; }

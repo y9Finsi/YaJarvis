@@ -1,10 +1,9 @@
 <script>
-  import { onMount } from "svelte";
   import { page } from "$app/state";
   import QuasarSubnav from "./QuasarSubnav.svelte";
   import { EXTENSION_SECTIONS, selectedSection } from "./subcategories.js";
   import { extensionSectionTabs } from "./navigation.js";
-  import { api, toast } from "#helpers/core.js";
+  import { api, icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
   import QuasarCommitments from "./QuasarCommitments.svelte";
@@ -28,7 +27,6 @@
   let scenarios = $state.raw([]);
   let scenariosError = $state("");
   let scenariosLoading = $state(true);
-  let carousel = $state();
   async function loadScenarios() {
     scenariosLoading = true;
     scenariosError = "";
@@ -42,12 +40,13 @@
     }
   }
 
-  onMount(() => { void loadScenarios(); });
-
-  function scrollCarousel(dir) {
-    if (!carousel) return;
-    carousel.scrollBy({ left: dir * 284, behavior: "smooth" });
-  }
+  let scenariosRequested = false;
+  $effect(() => {
+    if (category === "scenarios" && !scenariosRequested) {
+      scenariosRequested = true;
+      void loadScenarios();
+    }
+  });
 
   async function runScenario(sc) {
     try {
@@ -75,20 +74,12 @@
   {#if category === "scenarios"}
   <section class="q-section" aria-label="Сценарии">
     <div class="q-section-head">
-      <h2 class="q-section-title">Сценарии</h2>
+      <h1 class="q-route-title">Сценарии</h1>
       <div class="q-section-actions">
         <a class="q-btn" href="/home-assistant#scenarios">Редактор сценариев</a>
-        <button class="q-icon-btn-sm" type="button" onclick={() => scrollCarousel(-1)} title="Предыдущие сценарии" aria-label="Предыдущие сценарии">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M19 12H5M12 19l-7-7 7-7" />
-          </svg>
-        </button>
-        <button class="q-icon-btn-sm" type="button" onclick={() => scrollCarousel(1)} title="Следующие сценарии" aria-label="Следующие сценарии">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5 12h14M12 5l7 7-7 7" />
-          </svg>
-        </button>
-        <a class="q-icon-btn" href="/home-assistant?scenario=new#scenarios" title="Новый сценарий" aria-label="Новый сценарий">+</a>
+        <a class="q-btn primary" href="/home-assistant?scenario=new#scenarios">
+          {@html icon("plus")} Новый сценарий
+        </a>
       </div>
     </div>
 
@@ -105,10 +96,13 @@
         <div class="q-section-actions"><a class="q-btn" href="/home-assistant">Открыть умный дом и сценарии</a></div>
       </div>
     {:else}
-      <div class="q-scenario-grid" bind:this={carousel}>
+      <div class="q-scenario-grid">
         {#each scenarios as sc (sc.id)}
-          <article class="q-scenario-card" class:off={!sc.enabled}>
-            <h4><a href={`/home-assistant?scenario=${encodeURIComponent(sc.id)}#scenarios`}>{sc.name || "Сценарий"}</a></h4>
+          <article class="q-scenario-card">
+            <div class="q-scenario-head">
+              <h3><a href={`/home-assistant?scenario=${encodeURIComponent(sc.id)}#scenarios`}>{sc.name || "Сценарий"}</a></h3>
+              <span class="q-badge" class:ok={sc.enabled}>{sc.enabled ? "Включён" : "Выключен"}</span>
+            </div>
             <p>
               {sc.triggers?.length ? `Триггеров: ${sc.triggers.length}` : "Запуск вручную"}
               {sc.actions?.length ? ` · шагов: ${sc.actions.length}` : ""}
@@ -126,6 +120,7 @@
   </section>
 
   {:else if category === "tasks"}
+  <h1 class="q-route-title">Задачи</h1>
   <QuasarCommitments />
 
   <section class="q-section" aria-label="Задачи Mac">
@@ -148,7 +143,6 @@
             <div class="q-fact-row">
               <div class="q-fact-body">
                 <span>{task.neutral_summary || task.task_id}</span>
-                <small class="q-muted">{task.status}</small>
               </div>
               <span class="q-badge">{task.status}</span>
             </div>
@@ -169,13 +163,9 @@
 </div>
 
 <style>
-  .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
-  .q-panel { background: transparent; border-radius: 16px; }
-  .q-scenario-card { background: transparent; }
-  .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
-  .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
-  .q-badge { flex: none; white-space: nowrap; }
-  @media (max-width: 650px) {
-    .q-btn, .q-icon-btn-sm, .q-icon-btn { min-height: 44px; min-width: 44px; }
-  }
+  .q-route-title { margin: 0; }
+  .q-scenario-head { display: flex; flex-wrap: wrap; align-items: start; gap: 8px; }
+  .q-scenario-head h3 { flex: 1 1 110px; min-width: 0; }
+  .q-scenario-head a { color: inherit; }
+  .q-scenario-head a:hover { color: var(--q-accent); }
 </style>

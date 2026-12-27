@@ -7,6 +7,7 @@
   import { speaker } from "#state/panelState.js";
   import { artOf, clockStr, idleMusicLabel, mountPlayback, music, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
 
+  let { quasar = false } = $props();
   let state = $state.raw(null);
   let cover = $state();
   let bars = $state();
@@ -101,21 +102,24 @@
 
 <section class="card np" id="np" data-state={playback}>
   <CoverBackground {image} {fallback}/>
-  <div class="mu-top" title={active ? kicker : undefined}>
+  {#if quasar}
+    <h2 class="q-widget-heading"><a href="/player" aria-label="Открыть плеер">Плеер {@html icon("right")}</a></h2>
+  {/if}
+  <div class="mu-top" class:q-widget-track={quasar} title={active ? kicker : undefined}>
     <a class="cover" href="/player" id="np-cover" aria-label="Открыть плеер">
       {@html icon("music")}<img id="np-art" bind:this={cover} alt="">
     </a>
     <a class="np-info" href="/player">
       {#key title}
-        <div class="np-title" id="np-title" {title}>{title}</div>
+        <div class="np-title" class:hidden={quasar && playback === "idle"} id="np-title" {title}>{title}</div>
       {/key}
       {#key artist}
         <div class="np-artist" id="np-artist" title={artist}>{artist}</div>
       {/key}
     </a>
-    <a class="open-player" href="/player" aria-label="Перейти в плеер">
+    <a class="open-player" class:q-visual-only={quasar} href="/player" aria-label="Перейти в плеер" tabindex={quasar ? -1 : undefined}>
       <span class="np-src" class:hidden={!active} id="np-kicker"><span class="np-eq" bind:this={bars} aria-hidden="true"><i></i><i></i><i></i><i></i></span></span>
-      {@html icon("right")}
+      {#if !quasar}{@html icon("right")}{/if}
     </a>
   </div>
   <div class="controls np-play-ui">

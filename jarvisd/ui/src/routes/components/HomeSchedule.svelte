@@ -100,6 +100,7 @@
     return item.date === today ? "Сегодня" : item.date.split("-").reverse().join(".");
   }
 
+  let { quasar = false, overview = false } = $props();
 </script>
 
 {#snippet symbol(kind)}
@@ -118,8 +119,12 @@
 
 <section class="card agenda" aria-label="Расписание">
   <div class="agenda-top">
-    <h2 class="agenda-h">Расписание</h2>
-    <a class="meta agenda-all" href="/#alarms">Будильники и настройки {@html icon("right")}</a>
+    {#if quasar && overview}
+      <h2 class="q-widget-heading"><a href="/?section=schedule" aria-label="Открыть расписание">Расписание {@html icon("right")}</a></h2>
+    {:else}
+      <h2 class="agenda-h">Расписание</h2>
+      <a class="meta agenda-all" href="/#alarms">Будильники и настройки {@html icon("right")}</a>
+    {/if}
   </div>
   {#if error}
     <p class="err" role="alert">Расписание не обновилось <button type="button" disabled={busy} onclick={load}>Повторить</button></p>

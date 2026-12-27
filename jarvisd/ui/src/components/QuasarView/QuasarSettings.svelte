@@ -5,6 +5,9 @@
   import { SETTINGS_SECTIONS, sectionTabs, selectedSection } from "./subcategories.js";
   import { api, copyText, icon, toast } from "#helpers/core.js";
   import { S, speaker } from "#state/panelState.js";
+  import QuasarAmbientCard from "./QuasarAmbientCard.svelte";
+  import QuasarPersonaPrivate from "./QuasarPersonaPrivate.svelte";
+  import PinButton from "#components/Shell/PinButton.svelte";
   import QuasarPinned from "./QuasarPinned.svelte";
   import QuasarStats from "./QuasarStats.svelte";
   import { capabilityReason, hasCapability, summarizeAggregates } from "./ambientApi.js";
@@ -86,8 +89,15 @@
   onMount(() => { void fetchLogs(); });
 </script>
 
-<div class="q-pane-inner">
-  <QuasarSubnav {tabs} active={category} label="Настройки: разделы" />
+{#snippet preferenceRow(label, href, ic, desc)}
+  <div class="pref-row">
+    <a {href} title={label}>{@html icon(ic)}<span class="pref-t"><b>{label}</b><small>{desc}</small></span></a>
+    <PinButton {href} {label}/>
+  </div>
+{/snippet}
+<div class="q-pane-inner q-inner-columns">
+  <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
+  <div class="q-inner-content">
   {#if category === "general"}
   <QuasarPinned training={sidebar?.training} />
   <QuasarStats />
@@ -154,15 +164,9 @@
   {:else if category === "device"}
   <section class="q-section" aria-label="Поведение и звук">
     <h2 class="q-section-title">Поведение и звук</h2>
-    <div class="q-grid-2">
+    <div class="preferences">
       {#each behaviorLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href}>
-          <span class="q-card-link-ic">{@html icon(ic)}</span>
-          <span class="q-card-link-body">
-            <b>{label}</b>
-            <small>{desc}</small>
-          </span>
-        </a>
+        {@render preferenceRow(label, href, ic, desc)}
       {/each}
       {#if sidebar?.training}
         <a class="q-card-link" href="/training">
@@ -180,20 +184,16 @@
   {:else if category === "network"}
   <section class="q-section" aria-label="Сеть и подключённые устройства">
     <h2 class="q-section-title">Сеть и подключённые устройства</h2>
-    <div class="q-grid-2">
+    <div class="preferences">
       {#each networkLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href}>
-          <span class="q-card-link-ic">{@html icon(ic)}</span>
-          <span class="q-card-link-body">
-            <b>{label}</b>
-            <small>{desc}</small>
-          </span>
-        </a>
+        {@render preferenceRow(label, href, ic, desc)}
       {/each}
     </div>
   </section>
 
   {:else if category === "ambient"}
+  <QuasarAmbientCard showFacts />
+  <QuasarPersonaPrivate />
 
   <section class="q-section" aria-label="Агрегаты фона">
     <h2 class="q-section-title">Фоновое участие — статистика</h2>
@@ -279,15 +279,9 @@
   </section>
   <section class="q-section" aria-label="Обслуживание">
     <h2 class="q-section-title">Обслуживание</h2>
-    <div class="q-grid-2">
+    <div class="preferences">
       {#each maintenanceLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href}>
-          <span class="q-card-link-ic">{@html icon(ic)}</span>
-          <span class="q-card-link-body">
-            <b>{label}</b>
-            <small>{desc}</small>
-          </span>
-        </a>
+        {@render preferenceRow(label, href, ic, desc)}
       {/each}
       <button type="button" class="q-card-link" onclick={openQuickFind}>
         <span class="q-card-link-ic">{@html icon("search")}</span>
@@ -320,4 +314,12 @@
     <pre class="q-log-viewer">{logText}</pre>
   </section>
   {/if}
+  </div>
 </div>
+
+<style>
+  .pref-row .pref-t {white-space:normal;display:grid;gap:2px;overflow-wrap:anywhere}
+  .pref-row .pref-t small {font-size:12px;color:var(--q-muted)}
+  .pref-row a {min-height:44px}
+  .pref-row :global(.pin-section) {opacity:1}
+</style>

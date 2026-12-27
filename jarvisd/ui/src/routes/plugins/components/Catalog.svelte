@@ -10,7 +10,8 @@
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { uiView } from "#components/QuasarView/viewMode.js";
-  import { pluginInventory, plIcon, plLoad, plSize } from "#state/plugins.js";
+  import { pluginInventory, plIcon, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
+  import PinButton from "#components/Shell/PinButton.svelte";
   import PluginName from "./PluginName.svelte";
 
   const categories = [
@@ -93,7 +94,7 @@
   };
 </script>
 
-<header class="ph"><h1>{$uiView === "quasar" ? (extensionSection === "catalog" ? "Каталог" : extensionSection === "updates" ? "Обновления" : "Установленные плагины") : "Каталог"}</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
+<header class="ph"><h1>{$uiView === "quasar" ? (extensionSection === "catalog" ? "Каталог" : extensionSection === "updates" ? "Обновления" : "Установленные плагины") : "Каталог"}</h1>{#if $uiView !== "quasar" || extensionSection === "catalog"}<p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p>{/if}</header>
 
 <div class="cat-bar">
   <div class="cat-tools">
@@ -108,6 +109,21 @@
       {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
   </div>
+  {#if $uiView === "quasar"}
+    <div class="row cat-context">
+      <button id="cat-refresh" class="btn" type="button" disabled={!!busy} onclick={() => run("refresh", refreshConnectionCatalog)}>{busy === "refresh" ? "Обновляю…" : "Обновить список"}</button>
+      {#if extensionSection === "installed"}
+        <a class="btn" href="/plugins?section=catalog">Открыть каталог</a>
+        {#if catalog?.canUpdate}<a class="btn" href="/plugins?section=updates">Обновления ({catalog.updates?.length || 0})</a>{/if}
+      {:else if extensionSection === "updates" && catalog?.canUpdate}
+        <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
+      {:else if extensionSection === "catalog"}
+        <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
+        <button id="cat-file" class="btn" type="button" disabled={!!busy} onclick={() => filePicker.click()}>{busy === "file" ? "Устанавливаю…" : "Выбрать .zip"}</button>
+      {/if}
+    </div>
+    {#if extensionSection === "catalog"}<small class="muted">Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете. <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a>{#if catalog?.freeSpace} · Свободно {catalog.freeSpace} МБ.{/if}</small>{/if}
+  {/if}
   {#if statusOptions.length}
   <div class="seg cat-sources" role="group" aria-label="Статус плагинов">
     {#each statusOptions as [id, name] (id)}
@@ -130,17 +146,17 @@
   <p class="muted" role="status">Загружаю список плагинов…</p>
 {:else if $pluginInventory.hasData}
 <section class="sec cat-sec" aria-label="Список плагинов" aria-busy={$pluginInventory.loading}>
-  <div class="sec-h"><h2>{selectedStatus === "all" ? "Плагины" : statuses.find(([id]) => id === selectedStatus)[1]}</h2>{#if items.length}<p>Показано: {items.length}</p>{/if}</div>
+  <div class="sec-h">{#if $uiView !== "quasar"}<h2>{selectedStatus === "all" ? "Плагины" : statuses.find(([id]) => id === selectedStatus)[1]}</h2>{/if}{#if items.length}<p>Показано: {items.length}</p>{/if}</div>
   <div class="sec-b cat-list">
     {#each items as plugin (plugin.key)}
       {@const x = plugin.x}
       <div class="cat-row">
         <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
         <div class="cat-t">
-          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
+          <b>{#if $uiView === "quasar" && x.inst}<a href={"/plugins/" + encodeURIComponent(x.inst.id)}>{plugin.name}</a><PinButton href={"/plugins/" + encodeURIComponent(x.inst.id)} label={plugin.name}/>{:else}<PluginName plugin={x} />{/if}<span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
           {#if x.inst}<small class="cat-status" data-status={plugin.status.cls}>{x.inst.version ? `v${x.inst.version} · ` : ""}{plugin.status.text}</small>{/if}
           <small>{plugin.about || "Без описания"}</small>
-          <small class="cat-meta">{[x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
+          <small class="cat-meta">{#if $uiView === "quasar" && x.inst && plSourceUrl(x)}<a href={plSourceUrl(x)} target="_blank" rel="noopener noreferrer">Репозиторий</a> · {/if}{[x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
         </div>
         {#if x.inst && plugin.hasUpdate}
           <div class="cat-actions">
@@ -168,6 +184,7 @@
   <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
 {/if}
 
+{#if $uiView !== "quasar"}
 <section class="sec">
   <div class="sec-h"><h2>Управление</h2></div>
   <div class="sec-b">
@@ -192,8 +209,11 @@
     </div>
   </div>
 </section>
+{/if}
 
 <style>
+  .cat-context {flex-wrap:wrap}
+  :global(.qview) .cat-ic.installed {color:var(--acc-ink);background:var(--acc-soft)}
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
   .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:8px}
   .cat-search {display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;background:var(--raise);color:var(--fg2)}

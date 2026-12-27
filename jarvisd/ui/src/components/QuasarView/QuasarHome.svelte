@@ -3,6 +3,7 @@
   import { page } from "$app/state";
   import QuasarSubnav from "./QuasarSubnav.svelte";
   import { HOME_SECTIONS, homeSection, sectionTabs, widgetsForSection } from "./subcategories.js";
+  import { hasDrafts, QUESTION } from "#helpers/drafts.js";
   import { api, icon, toast } from "#helpers/core.js";
   import { plCatalog, plHasUpdate, plLoad } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
@@ -16,6 +17,9 @@
   import HomeSchedule from "../../routes/components/HomeSchedule.svelte";
   import HomeLogs from "../../routes/components/HomeLogs/HomeLogs.svelte";
   import { readOverview } from "../../routes/components/HomeOverview/overview.js";
+
+  import QuasarPinned from "./QuasarPinned.svelte";
+  let { training = false } = $props();
 
   const seenUpdates = "yajarvis.updates.dismissed";
   let updates = $state.raw(null);
@@ -73,7 +77,11 @@
   let category = $derived(homeSection(page.url));
   let availableWidgets = $derived(layout.order.filter((id) =>
     (id !== "events" || neutralEvents.length) && (id !== "updates" || showUpdates)));
-  let ordered = $derived(widgetsForSection(category, availableWidgets));
+  let ordered = $derived(widgetsForSection(category, category === "overview" ? availableWidgets.filter(id => !layout.hidden.includes(id)) : availableWidgets));
+  function toggleHidden(id) {
+    if (id === "chat" && !layout.hidden.includes(id) && hasDrafts() && !confirm(QUESTION)) return;
+    setLayout({...layout, hidden: layout.hidden.includes(id) ? layout.hidden.filter(entry => entry !== id) : [...layout.hidden, id]});
+  }
 
   function setLayout(next) {
     layout = next;
@@ -131,8 +139,8 @@
       </svg>
     </button>
   </div>
-  <div class="q-feed">
-    <HomeChat {poll} {overview} bind:this={chat} />
+  <div class="dashboard q-native-widget" class:q-chat-compact={category === "overview"} class:q-chat-full={category === "chat"}>
+    <section class="tg"><HomeChat compact={category === "overview"} {poll} {overview} bind:this={chat} /></section>
   </div>
 </section>
 {/snippet}
@@ -193,6 +201,7 @@
         <button type="button" class="q-btn" aria-pressed={layout.columns === 2} onclick={() => setLayout({ ...layout, columns: 2 })}>2 колонки</button>
         <button type="button" class="q-btn" onclick={() => setLayout(normalizeHomeLayout())}>Сбросить сетку</button>
       </div>
+      {#each availableWidgets.filter(id => layout.hidden.includes(id)) as id}<button type="button" class="q-btn" onclick={() => toggleHidden(id)}>Показать: {HOME_WIDGETS[id]}</button>{/each}
       <p class="q-muted">Стрелки меняют порядок виджетов. В режиме двух колонок широкий виджет занимает весь ряд; на узком экране виджеты всегда в одну колонку.</p>
     </div>
   {/if}
@@ -200,9 +209,10 @@
   {/if}
 </div>
 
+{#if category === "overview"}<QuasarPinned mode="quick" {training}/>{/if}
 <div class="q-home-grid" data-columns={layout.columns}>
   {#each ordered as id, i (id)}
-    <div class="q-home-widget" data-widget={id} class:full={layout.full.includes(id) || ordered.length === 1}>
+    <div class="q-home-widget" data-widget={id} class:full={category !== "overview" || layout.full.includes(id) || ordered.length === 1}>
       {#if editing && category === "overview"}
         <div class="q-widget-tools" role="group" aria-label={"Раскладка: " + HOME_WIDGETS[id]}>
           <span>{HOME_WIDGETS[id]}</span>
@@ -210,21 +220,31 @@
             <button type="button" class="q-btn" aria-label={"Переместить раньше: " + HOME_WIDGETS[id]} disabled={i === 0} onclick={() => move(id, -1)}>↑</button>
             <button type="button" class="q-btn" aria-label={"Переместить позже: " + HOME_WIDGETS[id]} disabled={i === ordered.length - 1} onclick={() => move(id, 1)}>↓</button>
             <button type="button" class="q-btn" aria-pressed={layout.full.includes(id)} disabled={layout.columns === 1} onclick={() => toggleWidth(id)}>На весь ряд</button>
+            <button type="button" class="q-btn" onclick={() => toggleHidden(id)}>Скрыть</button>
           </div>
         </div>
       {/if}
       {#if id === "stats"}<QuasarStats />
       {:else if id === "chat"}{@render chatWidget()}
       {:else if id === "events"}{@render eventsWidget()}
-      {:else if id === "player"}<div class="q-home-extra"><HomePlayer /></div>
-      {:else if id === "schedule"}<div class="q-home-extra"><HomeSchedule bind:this={schedule} /></div>
-      {:else if id === "metrics"}<div class="q-home-extra"><HomeMetrics bind:this={metrics} /></div>
-      {:else if id === "logs"}<div class="q-home-extra"><HomeLogs bind:this={logs} /></div>
+      {:else if id === "player"}<div class="dashboard q-native-widget"><div class="music-panel"><HomePlayer /></div></div>
+      {:else if id === "schedule"}<div class="dashboard q-native-widget"><HomeSchedule bind:this={schedule} /></div>
+      {:else if id === "metrics"}<div class="dashboard q-native-widget"><HomeMetrics bind:this={metrics} /></div>
+      {:else if id === "logs"}<div class="dashboard q-native-widget"><HomeLogs bind:this={logs} /></div>
       {:else if id === "updates"}{@render updatesWidget()}{/if}
     </div>
   {/each}
 </div>
 
 <style>
+  .q-native-widget {display:block;min-width:0;height:auto}
+  .q-native-widget :global(.card),.q-native-widget :global(.kpi),.q-native-widget :global(.tg) {background-color:var(--q-card);border-color:var(--q-border)}
+  .q-native-widget :global(.tg-body) {background-color:var(--q-surface)}
+  .q-native-widget :global(.tg) {contain:none}
+  .q-native-widget :global(.home-logs) {contain:none;height:208px;min-height:208px}
+  .q-native-widget :global(.home-logs .logbox) {min-height:80px}
+  .q-chat-compact :global(.tg) {height:auto;min-height:174px}
+  .q-chat-compact :global(.tg-body) {flex:none;height:auto;max-height:120px;min-height:44px}
+  .q-chat-full :global(.tg) {height:min(620px,calc(100dvh - 100px));min-height:280px}
   .q-home-group {display:grid;gap:12px;min-width:0}
 </style>

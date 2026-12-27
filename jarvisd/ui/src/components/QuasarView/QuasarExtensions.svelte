@@ -57,8 +57,9 @@
 
 </script>
 
-<div class="q-pane-inner">
-  <QuasarSubnav {tabs} active={category} label="Расширения: разделы" />
+<div class="q-pane-inner q-inner-columns">
+  <QuasarSubnav {tabs} active={category} vertical label="Расширения: разделы" />
+  <div class="q-inner-content">
   {#if category === "scenarios"}
   <section class="q-section" aria-label="Сценарии">
     <div class="q-section-head">
@@ -150,4 +151,5 @@
   </section>
 
   {/if}
+  </div>
 </div>

@@ -325,105 +325,6 @@
   text-overflow: ellipsis;
 }
 
-/* ---------- Reused HomeChat styled as Quasar feed (380px + 49px input) ---------- */
-.q-feed .tg {
-  display: flex;
-  flex-direction: column;
-  background: transparent !important;
-  border: 0 !important;
-  box-shadow: none !important;
-  border-radius: 0 !important;
-  gap: 12px;
-  overflow: visible !important;
-}
-.q-feed .tg-h {
-  height: 44px !important;
-  padding: 0 12px !important;
-  background: var(--q-surface);
-  border: 1px solid #201F1F;
-  border-radius: 12px;
-}
-.q-feed .tg-body {
-  height: 380px !important;
-  max-height: 380px !important;
-  flex: none !important;
-  padding: 16px !important;
-  background: #121212 !important;
-  border: 1px solid #201F1F;
-  border-radius: 16px;
-  overflow-y: auto !important;
-  overscroll-behavior: contain;
-}
-.q-feed .tg-body .b.me {
-  align-self: flex-end;
-  max-width: 86%;
-  background: var(--q-text) !important;
-  color: var(--q-card) !important;
-  border-radius: 18px !important;
-  padding: 8px 14px !important;
-}
-.q-feed .tg-body .b.me .m { color: rgba(18, 21, 26, 0.65) !important; }
-.q-feed .tg-body .b.him {
-  align-self: flex-start;
-  max-width: 86%;
-  background: var(--q-elevated) !important;
-  color: var(--q-text) !important;
-  border-radius: 18px !important;
-  padding: 8px 14px !important;
-}
-.q-feed .tg-body .b.him.err {
-  border: 1px solid rgba(229, 72, 77, 0.35);
-  color: #ffb4b6 !important;
-}
-.q-feed .tg-f {
-  position: relative;
-  min-height: 49px !important;
-  height: 49px;
-  padding: 0 8px 0 16px !important;
-  background: transparent !important;
-  border: 1px solid #343434 !important;
-  border-radius: 999px !important;
-  display: flex !important;
-  align-items: center;
-  gap: 6px;
-}
-.q-feed .tg-f:focus-within {
-  border-color: var(--q-accent) !important;
-  background: rgba(106, 169, 255, 0.025) !important;
-}
-.q-feed .tg-f input {
-  flex: 1;
-  min-width: 0;
-  height: 47px !important;
-  padding: 0 !important;
-  background: transparent !important;
-  border: 0 !important;
-  color: var(--q-text) !important;
-  font-size: 14px !important;
-  outline: none !important;
-}
-.q-feed .tg-f .rb {
-  height: 31px !important;
-  min-width: 44px !important;
-  width: auto !important;
-  padding: 0 12px !important;
-  border-radius: 999px !important;
-  background: #161C25 !important;
-  color: var(--q-accent) !important;
-  border: 0 !important;
-}
-.q-feed .tg-f .rb.primary {
-  background: #161C25 !important;
-  color: var(--q-accent) !important;
-}
-.q-feed .tg-f .ib {
-  width: 32px !important;
-  height: 32px !important;
-  border-radius: 50% !important;
-  color: var(--q-muted) !important;
-}
-.q-feed .tg-f .ib.on { color: var(--q-accent) !important; }
-
 /* ---------- Panels, cards, controls ---------- */
 .q-panel {
   display: flex;
@@ -685,58 +586,17 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- Secondary reused YaJarvis screens inside 608px column ---------- */
+/* Native settings rows (preferences.css) and dashboard components are shared.
+   Only their containing layout and Quasar palette are selected here. */
+.q-inner-content {display:flex;flex-direction:column;gap:24px;min-width:0}
+@media(min-width:1101px) { .q-pane-inner.q-inner-columns {display:grid;grid-template-columns:220px minmax(0,1fr);gap:24px;align-items:start} }
 .q-reused {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  display: flow-root;
+  container-type: inline-size;
 }
-.q-reused .sec {
-  grid-template-columns: 1fr !important;
-  gap: 12px !important;
-  padding: 16px !important;
-  border: 1px solid var(--q-border) !important;
-  border-radius: 12px !important;
-  box-shadow: none !important;
-  background: transparent !important;
-}
-.q-reused .sec-h { position: static !important; }
-.q-reused .sec-b { max-width: none !important; }
-.q-reused .ph { margin-bottom: 8px !important; }
-.q-reused h1 { font-size: 20px !important; line-height: 28px !important; }
-.q-reused .savebar {
-  position: sticky;
-  bottom: max(12px, env(safe-area-inset-bottom));
-  z-index: 20;
-  background: #12151A;
-  border: 1px solid var(--q-border-strong);
-  border-radius: 12px;
-  padding: 10px 14px;
-}
-.q-reused .card {
-  background: transparent !important;
-  border: 1px solid var(--q-border) !important;
-  box-shadow: none !important;
-  border-radius: 12px !important;
-}
-.q-home-extra {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 0;
-}
-.q-home-extra .card {
-  background: transparent !important;
-  border: 1px solid var(--q-border) !important;
-  box-shadow: none !important;
-  border-radius: 12px !important;
-}
-.q-home-extra .kpis {
-  display: grid !important;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-  gap: 8px !important;
-}
+.q-reused .device-body.cols > .sec {container-type:inline-size}
+.q-reused .savebar {position:sticky;bottom:max(12px,env(safe-area-inset-bottom));z-index:20}
 
 .q-badge {
   display: inline-flex;
@@ -854,9 +714,6 @@
   .q-grid-2, .q-spec-grid { grid-template-columns: 1fr; }
   .q-section-head { gap: 10px; }
   .q-pane-inner { width: 100%; }
-  .q-feed .tg-body { height: 320px !important; max-height: 55dvh !important; }
-  .q-feed .tg-f { scroll-margin-bottom: 24px; }
-  .q-feed .tg-f input { font-size: 16px !important; }
 }
 
 @media (max-width: 420px) {

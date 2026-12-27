@@ -1,6 +1,7 @@
 <script>
   import { tick } from "svelte";
-  let { tabs, active, label } = $props();
+  import { icon } from "#helpers/core.js";
+  let { tabs, active, label, vertical = false } = $props();
   let navEl = $state();
 
   $effect(() => {
@@ -22,10 +23,10 @@
   });
 </script>
 
-<nav class="q-subnav" aria-label={label} bind:this={navEl}>
+<nav class="q-subnav" class:q-side={vertical} aria-label={label} bind:this={navEl}>
   {#each tabs as tab (tab.id)}
-    <a class="q-nav-pill" class:active={active === tab.id} href={tab.href} data-section={tab.id}
-      aria-current={active === tab.id ? "page" : undefined}>{tab.label}</a>
+    <a class="q-nav-pill" class:active={active === tab.id} href={tab.href} data-section={tab.id} data-q-focus
+      aria-current={active === tab.id ? "page" : undefined}>{#if vertical && tab.glyph}<span class="side-icon">{@html icon(tab.glyph)}</span>{/if}{tab.label}</a>
   {/each}
 </nav>
 
@@ -37,5 +38,15 @@
   @media(max-width:760px) {
     .q-subnav {justify-content:safe center;gap:4px}
     .q-subnav :global(.q-nav-pill) {min-height:40px;padding-inline:10px}
+  }
+  .side-icon {display:none}
+  /* Original Quasar Go panel nav.side: 44 px rows, 12px corners, blue active row. */
+  @media(min-width:1101px) {
+    .q-side {flex-direction:column;justify-content:flex-start;align-items:stretch;gap:4px;overflow:visible}
+    .q-side :global(.q-nav-pill) {display:flex;justify-content:flex-start;gap:12px;min-height:44px;padding:0 14px;border:0;border-radius:12px;background:none;color:var(--q-text-2);font-weight:600;white-space:normal;text-align:left}
+    .q-side :global(.q-nav-pill:hover) {background:var(--q-card)}
+    .q-side :global(.q-nav-pill.active) {background:var(--q-accent-soft);color:var(--q-accent);font-weight:700}
+    .side-icon {display:flex;flex:none}
+    .side-icon :global(.ic) {width:20px;height:20px}
   }
 </style>

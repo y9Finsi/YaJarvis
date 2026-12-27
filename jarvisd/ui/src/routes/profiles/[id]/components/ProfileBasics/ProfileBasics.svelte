@@ -2,7 +2,7 @@
   import { untrack, getContext } from "svelte";
   const choose = getContext("openAssistantPicker");
   import { uiView } from "#components/QuasarView/viewMode.js";
-  import { api, tip } from "#helpers/core.js";
+  import { api, icon, tip } from "#helpers/core.js";
   import { avatar, profileWakeWords } from "#state/panelState.js";
   import styles from "./ProfileBasics.module.css";
 
@@ -150,6 +150,9 @@
     <h1>{isNew ? "Новый ассистент" : savedName}</h1>
     <p class="sub">{isNew ? "Свой голос, модель и характер" : "Отзывается на свои слова активации"}</p>
   </div>
+  {#if $uiView === "quasar" && !isNew}
+    <a class="btn ghost quasar-create" href="/profiles/new">{@html icon("plus")} Новый</a>
+  {/if}
 </header>
 
 {@render tabs()}
@@ -164,7 +167,7 @@
       <input id="p-name" type="text" maxlength="40" value={draft.name} placeholder="Например, Джарвис"
         oninput={(event) => edit("name", event.currentTarget.value)}>
     </div>
-    {#if $uiView !== "quasar"}{@render colorField()}{/if}
+    {@render colorField()}
     <div class="f">
       <label for="p-prompt">Характер {@html tip("Системный промпт: кто такой Джарвис и как он общается. Характеры редактируются в разделе «Характеры».")}</label>
       <select id="p-prompt" disabled={dot} aria-describedby={dot ? "dot-prompt-note" : undefined} value={draft.prompt} onchange={(event) => edit("prompt", event.currentTarget.value)}>
@@ -176,7 +179,6 @@
         <p id="dot-prompt-note" class="muted">У Dot свой характер в ChatGPT. Чтобы использовать выбранный здесь характер, откройте вкладку «Модель» и выберите GPT-Live.</p>
       {/if}
     </div>
-    {#if $uiView === "quasar"}{@render colorField()}{/if}
     <div class="f">
       <span class="lbl">Слова активации {@html tip("Отметьте одно или несколько слов для этого ассистента. Одно слово нельзя назначить сразу двум ассистентам.")}</span>
       <div class={styles.wakeList} id="p-wake-words" role="group" aria-label="Слова активации">
@@ -215,3 +217,7 @@
     </div>
   </div>
 </section>
+
+<style>
+  .quasar-create {position:relative;z-index:3;flex:none;margin-left:8px}
+</style>

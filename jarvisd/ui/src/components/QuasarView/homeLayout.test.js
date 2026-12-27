@@ -24,3 +24,12 @@ test("one/two columns, widget spans and user order survive a new dashboard mount
   assert.ok(next.order.indexOf("schedule") < next.order.indexOf("player"));
   assert.equal(JSON.parse(storage.get(HOME_LAYOUT_KEY)).order.length, Object.keys(HOME_WIDGETS).length);
 });
+
+ test("hidden overview widgets persist independently of widget order and spans", () => {
+  let value; const storage = { getItem:()=>value,setItem:(_,next)=>value=next };
+  assert.deepEqual(normalizeHomeLayout().hidden, ["metrics","logs"]);
+  assert.deepEqual(normalizeHomeLayout({columns:1,order:["logs","metrics"]}).hidden, []);
+  writeHomeLayout({...normalizeHomeLayout(),hidden:["player","bogus","player"]},storage);
+  assert.deepEqual(readHomeLayout(storage).hidden,["player"]);
+  assert.ok(readHomeLayout(storage).order.includes("player"));
+});

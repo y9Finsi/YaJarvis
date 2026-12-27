@@ -12,11 +12,11 @@
   import { pluginUpdates } from "#state/plugins.js";
   import LiteModel from "./LiteModel.svelte";
   import QuasarSubnav from "./QuasarSubnav.svelte";
+  import { SETTINGS_SECTIONS, EXTENSION_SECTIONS, sectionTabs } from "./subcategories.js";
   import QuasarHome from "./QuasarHome.svelte";
   import QuasarExtensions from "./QuasarExtensions.svelte";
   import QuasarSettings from "./QuasarSettings.svelte";
-  import QuasarAmbientCard from "./QuasarAmbientCard.svelte";
-  import QuasarPersonaPrivate from "./QuasarPersonaPrivate.svelte";
+  import AmbientStatusLink from "./AmbientStatusLink.svelte";
   import { setUiView } from "./viewMode.js";
   import "./quasar.css";
 
@@ -66,12 +66,13 @@
     : route.url.pathname === "/characters" ? "characters"
     : route.url.pathname === "/memory" ? "memory" : "profiles");
   let aiTabs = $derived([
-    { id: "profiles", label: "Ассистенты", href: profilePath(activeProfileId) },
-    { id: "providers", label: "Провайдеры", href: "/connections" },
-    { id: "characters", label: "Характеры", href: "/characters" },
-    { id: "memory", label: "Память", href: "/memory" },
+    { id: "profiles", label: "Ассистенты", glyph:"mic", href: profilePath(activeProfileId) },
+    { id: "providers", label: "Провайдеры", glyph:"radio", href: "/connections" },
+    { id: "characters", label: "Характеры", glyph:"heart", href: "/characters" },
+    { id: "memory", label: "Память", glyph:"read", href: "/memory" },
   ]);
 
+  let settingsLeafCategory = $derived(route.url.pathname === "/speaker" ? (["#bluetooth","#house"].includes(route.url.hash) ? "network" : route.url.hash === "#system" ? "system" : "device") : "system");
   let statusMeta = $derived.by(() => {
     const st = orb?.state || "idle";
     if (st === "off") return { text: "Нет микрофона", cls: "warn" };
@@ -149,10 +150,19 @@
       if (!link || link.hasAttribute("download") || link.target && link.target !== "_self") return;
       const url = new URL(link.href);
       const current = route.url;
-      if (url.origin !== current.origin || url.pathname !== current.pathname ||
-          url.search !== current.search || !url.hash || url.hash === current.hash) return;
+      if (url.origin !== current.origin) return;
+      const focus = link.hasAttribute("data-q-focus");
+      const samePathHash = url.pathname === current.pathname && url.search === current.search &&
+        url.hash && url.hash !== current.hash;
+      if (!focus && !samePathHash) return;
       event.preventDefault();
-      void goto(hrefFor(url)).catch(() => { /* draft guard cancelled navigation */ });
+      void goto(hrefFor(url), focus ? { noScroll: true } : {}).then(async () => {
+        if (!focus) return;
+        await tick();
+        if (href !== hrefFor(url)) return;
+        const workingArea = viewEl?.querySelector(".q-subnav") || viewEl;
+        workingArea?.scrollIntoView({ block: "start", behavior: "instant" });
+      }).catch(() => { /* draft guard cancelled navigation */ });
     }
     container?.addEventListener("click", navigateHash);
     return () => container?.removeEventListener("click", navigateHash);
@@ -237,48 +247,40 @@
       {/if}
     {/snippet}
 
-    <main bind:this={viewEl} class="q-main" id="view" data-route={navKey} tabindex="-1">
+    <main bind:this={viewEl} class="q-main" class:settings-list={!isTabHome && !(route.url.pathname === "/speaker" && route.url.hash === "#alice")} id="view" data-route={navKey} tabindex="-1">
       <svelte:boundary>
         {#if isTabHome}
-          <QuasarHome />
+          <QuasarHome training={sidebar?.training} />
         {:else if isTabExtLanding}
           <QuasarExtensions {children} />
         {:else if isTabSettingsLanding}
           <QuasarSettings {sidebar} {logout} />
         {:else if isAiRoute}
-          <div class="q-pane-inner">
-            <section class="q-section" aria-label="Разделы настройки ИИ">
-              <QuasarSubnav tabs={aiTabs} active={aiCategory} label="Настройка ИИ" />
-              {#if aiCategory === "profiles"}
-                <div class="q-chip-row" aria-label="Ассистенты">
-                  {#each profiles as p (p.id)}
-                    <a class="q-chip" class:active={route.url.pathname === profilePath(p.id)} href={profilePath(p.id)}>
-                      {p.name}{p.active ? " · актив." : ""}
-                    </a>
-                  {/each}
-                  <a class="q-chip" class:active={route.url.pathname === "/profiles/new"} href="/profiles/new">+ Новый</a>
-                </div>
-              {/if}
-              {@render subbar()}
-            </section>
-            <div class="q-reused q-ai-fields">
-              {@render children?.()}
-            </div>
-            {#if aiCategory === "profiles" || aiCategory === "memory"}
-              <QuasarAmbientCard showFacts={aiCategory === "memory"} />
-            {/if}
-            {#if aiCategory === "profiles" || aiCategory === "characters"}
-              <QuasarPersonaPrivate />
-            {/if}
-            {#if aiCategory === "providers"}
-              <p class="q-muted">Свой Silero/Uniproxy TTS, классификатор маршрутов и CRUD OpenAI-совместимых провайдеров — функции старого Go-моста (нет аналога в API YaJarvis).</p>
-            {/if}
-          </div>
-        {:else}
-          <div class="q-pane-inner">
+          <div class="q-pane-inner q-inner-columns">
+            <QuasarSubnav tabs={aiTabs} active={aiCategory} vertical label="Настройка ИИ" />
+            <div class="q-inner-content">
             {@render subbar()}
             <div class="q-reused">
               {@render children?.()}
+            </div>
+            {#if aiCategory !== "providers"}<AmbientStatusLink />{/if}
+            {#if aiCategory === "providers"}
+              <p class="q-muted">Свой Silero/Uniproxy TTS, классификатор маршрутов и CRUD OpenAI-совместимых провайдеров — функции старого Go-моста (нет аналога в API YaJarvis).</p>
+            {/if}
+            </div>
+          </div>
+        {:else}
+          <div class="q-pane-inner q-inner-columns">
+            {#if activeTab === "settings"}
+              <QuasarSubnav tabs={sectionTabs("/speaker", SETTINGS_SECTIONS)} active={settingsLeafCategory} vertical label="Настройки: разделы" />
+            {:else if activeTab === "ext"}
+              <QuasarSubnav tabs={sectionTabs("/plugins", EXTENSION_SECTIONS)} active="installed" vertical label="Расширения: разделы" />
+            {/if}
+            <div class="q-inner-content">
+            {@render subbar()}
+            <div class="q-reused">
+              {@render children?.()}
+            </div>
             </div>
           </div>
         {/if}
@@ -331,20 +333,3 @@
     </a>
   </dialog>
 </div>
-
-<style>
-  /* Group only the short fields of the AI profile; use their existing controls
-     and keep Stock, full-width prompts, groups and the outer shell unchanged. */
-  .q-ai-fields :global(.sec-b > .f > input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])),
-  .q-ai-fields :global(.sec-b > .f > select) {max-width:min(100%,440px)}
-  @media(min-width:861px) {
-    .q-ai-fields :global(#profile-basics > .sec-b) {grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
-    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-wake-words)) {grid-column:1/-1}
-    .q-ai-fields :global(#profile-basics #p-color) {max-width:100%;flex-wrap:wrap}
-  }
-  @media(min-width:681px) and (max-width:860px) {
-    .q-ai-fields :global(#profile-basics > .sec-b) {grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-wake-words)),
-    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-color)) {grid-column:1/-1}
-  }
-</style>

@@ -22,8 +22,9 @@ export function sectionHref(path, section, sections) {
   return section === sections[0][0] ? path : path + "?section=" + encodeURIComponent(section);
 }
 
+const sectionIcons = {general:"tune", device:"speaker", network:"wifi", system:"shield", ambient:"moon", installed:"puzzle", catalog:"grid", updates:"bolt", scenarios:"home", tasks:"list"};
 export function sectionTabs(path, sections) {
-  return sections.map(([id, label]) => ({ id, label, href: sectionHref(path, id, sections) }));
+  return sections.map(([id, label]) => ({ id, label, href: sectionHref(path, id, sections), glyph: sectionIcons[id] }));
 }
 
 export function homeSection(url) {
@@ -34,7 +35,7 @@ export function homeSection(url) {
 
 const homeWidgets = {
   chat: ["chat", "events"], player: ["player"], schedule: ["schedule"],
-  diagnostics: ["stats", "metrics", "logs", "updates"],
+  diagnostics: ["metrics", "logs", "updates"],
 };
 export function widgetsForSection(section, widgets) {
   if (section === "overview") return widgets;

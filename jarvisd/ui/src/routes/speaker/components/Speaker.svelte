@@ -359,7 +359,7 @@
     {/each}
 {/snippet}
 
-{#snippet standaloneFields()}
+{#snippet standaloneModeFields()}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
     "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
@@ -378,6 +378,9 @@
     <p class="muted">Микрофон работает в резервном режиме без штатного VQE/шумоподавления — на громкой музыке распознавание может ухудшаться.</p>
   {/if}
 
+{/snippet}
+
+{#snippet standaloneCommandsFields()}
   {#if !settings.standalone_no_alice}
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
@@ -396,6 +399,11 @@
       (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
       "«Включи свет», «закрой шторы» — без слова активации и без интернета.")}
   {/if}
+{/snippet}
+
+{#snippet standaloneFields()}
+  {@render standaloneModeFields()}
+  {@render standaloneCommandsFields()}
 {/snippet}
 
 
@@ -656,7 +664,7 @@
   </div>
   {/if}
 {/snippet}
-<div class="device-body" data-section={section}>
+<div class="device-body" class:cols={$uiView === "quasar" && section === "audio"} data-section={section}>
 {#if section==="audio"}
 {@render settingSection("Воспроизведение",
   "",
@@ -691,7 +699,14 @@
 <NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
 
 {:else if section==="alice"}
-  {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
+  {#if $uiView === "quasar"}
+    <div class="q-grid-2 q-alice-grid">
+      <section class="q-panel"><h2 class="q-section-title">Кто выполняет команды</h2><p class="q-muted">Выберите, какие задачи Джарвис выполняет на колонке.</p>{@render standaloneModeFields()}</section>
+      <section class="q-panel"><h2 class="q-section-title">Команды и таймеры</h2>{@render standaloneCommandsFields()}</section>
+    </div>
+  {:else}
+    {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
+  {/if}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}
     {@render settingSection("Аккумулятор", "", batteryFields)}
@@ -706,5 +721,8 @@
 </div>
 
 <style>
+  .q-alice-grid {align-items:start}
+  .q-alice-grid .q-panel {display:grid;gap:12px;min-width:0}
+  .q-alice-grid :global(.f) {min-width:0}
   .f.off :global(.rng) {opacity:.4}
 </style>

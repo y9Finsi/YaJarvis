@@ -10,11 +10,11 @@ test("subcategory links retain legacy landing paths and accept explicit deep lin
   assert.equal(selectedSection(url("/speaker?section=unknown"), SETTINGS_SECTIONS), "general");
   assert.equal(selectedSection(url("/plugins?section=scenarios"), EXTENSION_SECTIONS), "scenarios");
 });
-test("home overview retains configured order and every widget is accessible in a focused category", () => {
+test("home overview retains configured order and diagnostics contains native metrics without duplicate summary", () => {
   const widgets = ["logs","stats","chat","player","schedule","events","metrics","updates"];
   assert.deepEqual(widgetsForSection("overview", widgets), widgets);
   assert.deepEqual(widgetsForSection("chat", widgets), ["chat","events"]);
-  assert.deepEqual(widgetsForSection("diagnostics", widgets), ["logs","stats","metrics","updates"]);
+  assert.deepEqual(widgetsForSection("diagnostics", widgets), ["logs","metrics","updates"]);
   assert.equal(homeSection(url("/?section=chat#alarms")), "schedule");
   assert.equal(homeSection(url("/#alarms")), "overview");
 });

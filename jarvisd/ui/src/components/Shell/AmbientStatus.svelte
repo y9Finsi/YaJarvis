@@ -1,7 +1,7 @@
 <script>
   import { ambientControl, stopAmbientFromPanel } from "#state/ambientControl.js";
 
-  let { variant = "stock" } = $props();
+  let { variant = "stock", stopLabel = "Стоп" } = $props();
 </script>
 
 {#if $ambientControl}
@@ -10,7 +10,7 @@
       {$ambientControl.pending ? "Останавливаю фон…" : $ambientControl.label}
     </span>
     <button type="button" disabled={$ambientControl.pending} onclick={stopAmbientFromPanel} aria-label="Остановить фоновое участие">
-      Стоп
+      {stopLabel}
     </button>
   </div>
 {/if}

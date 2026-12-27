@@ -22,6 +22,7 @@ export function normalizeHomeLayout(value) {
     columns: value?.columns === 1 ? 1 : 2,
     order: [...order, ...widgetIds.filter((id) => !order.includes(id))],
     full: widgetList(value?.full, fullWidth),
+    hidden: widgetList(value?.hidden, value && typeof value === "object" ? [] : ["metrics", "logs"]),
   };
 }
 

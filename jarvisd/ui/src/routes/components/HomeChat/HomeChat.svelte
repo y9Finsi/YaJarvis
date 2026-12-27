@@ -11,7 +11,7 @@
 
   import HomeOverview from "../HomeOverview/HomeOverview.svelte";
 
-  let { poll, overview } = $props();
+  let { poll, overview, compact = false } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   let snapshot = $state.raw(readChat());
@@ -36,6 +36,7 @@
   let pollTimer;
 
   let rows = $derived(chatMessages(snapshot.turns, snapshot.phase, answeredBy));
+  let displayRows = $derived(compact ? rows.filter(row => row.kind !== "day").slice(-2) : rows);
   let status = $derived(snapshot.talking ? "говорит и слушает…"
     : snapshot.state.title.replace(/^Жду/, "ждёт").replace(/^Микрофон/, "микрофон"));
   let typing = $derived(draft.trim() !== "");
@@ -94,7 +95,7 @@
   function onScroll(event) {
     const node = event.currentTarget;
     stickToBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 32;
-    if (!stickToBottom && node.scrollTop < 120) void loadOlder();
+    if (!compact && !stickToBottom && node.scrollTop < 120) void loadOlder();
   }
 
   async function loadOlder() {
@@ -177,15 +178,19 @@
 </header>
 
 <div class="tg-body" id="feed" bind:this={feed} onscroll={onScroll}>
-  {#each rows as row (row.key)}
+  {#each displayRows as row (row.key)}
     <Message {row} {animate} follow={followFeed} />
   {:else}
+    {#if compact}
+    <div class="tg-empty">Напишите сообщение ассистенту</div>
+    {:else}
     <div class="tg-empty">
       <span class="voice-mark" aria-hidden="true">{#each [11,23,37,22,44,28,16,24,10] as h}<i style:height={h+"px"}></i>{/each}</span>
       <b>Задайте вопрос</b>
       <span>Скажите «{snapshot.wakeWord}, какая погода?» или напишите сообщение</span>
       <HomeOverview {overview} />
     </div>
+    {/if}
   {/each}
 </div>
 

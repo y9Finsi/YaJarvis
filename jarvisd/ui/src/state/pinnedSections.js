@@ -15,9 +15,28 @@ export function loadPinnedSections(storage) {
 export function togglePinnedSection(url, storage) {
   const current = get(pinnedSections);
   const next = current.includes(url) ? current.filter((entry) => entry !== url) : [...current, url];
+  savePins(next, storage);
+}
+
+function savePins(next, storage) {
   pinnedSections.set(next);
   try { (storage ?? globalThis.localStorage)?.setItem(PIN_KEY, JSON.stringify(next)); }
   catch { toast("Браузер не сохранил меню", true); }
+}
+
+export function movePinnedSection(href, neighbor, storage) {
+  const next = [...get(pinnedSections)];
+  const a = next.indexOf(href), b = next.indexOf(neighbor);
+  if (a < 0 || b < 0) return;
+  [next[a], next[b]] = [next[b], next[a]];
+  savePins(next, storage);
+}
+
+export function restorePinnedSection(href, index, storage) {
+  const next = [...get(pinnedSections)];
+  if (next.includes(href)) return;
+  next.splice(Math.max(0, Math.min(index, next.length)), 0, href);
+  savePins(next, storage);
 }
 
 // Stock opens a pinned link as a regular page, not as the settings overlay.

@@ -8,7 +8,7 @@ jobs:
   station:
     strategy:
       matrix:
-        arch: [arm64, armv7]
+        arch: [arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
         if: ${{ !startsWith(github.ref_name, 'preview-build/voice-') }}
         run: npm ci
       - run: rustup update stable
-      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf armv7-unknown-linux-gnueabihf
       - if: ${{ matrix.arch == 'armv7' && !startsWith(github.ref_name, 'preview-build/core-') }}
         run: sudo apt-get install -y libclang-dev
       - uses: mlugg/setup-zig@v2
@@ -29,7 +29,7 @@ jobs:
           version: 0.15.2
       - run: sh build.sh
         env:
-          VERSION: 0.10.0
+          VERSION: 0.11.7
           REPO: ${{ github.repository }}
           STATION_ARCHES: ${{ matrix.arch }}
           STATION_CORE_ONLY: ${{ startsWith(github.ref_name, 'preview-build/core-') && '1' || '0' }}

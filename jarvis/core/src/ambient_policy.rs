@@ -234,6 +234,7 @@ pub enum GrantError {
     InvalidTtl(u32),
     MissingSttProvider,
     MultipleSttProviders,
+    ManualFocusActive,
 }
 
 /// Явное разрешение владельца на фоновое участие с обязательным конечным сроком.
@@ -1214,7 +1215,9 @@ pub struct AmbientPolicy {
     pub grant: AmbientGrant,
     pub active_profile: String,
     pub audience: Audience,
+    audience_generation: u64,
     pub silencers: Silencers,
+    pub(crate) manual_focus: crate::manual_focus::ManualFocus,
     pub availability: Availability,
     pub limits: AmbientLimits,
     pub budget: AmbientBudget,
@@ -1255,7 +1258,9 @@ impl AmbientPolicy {
             grant,
             active_profile: active_profile.into(),
             audience: Audience::Unknown,
+            audience_generation: 0,
             silencers,
+            manual_focus: crate::manual_focus::ManualFocus::default(),
             availability: Availability::default(),
             limits: settings.limits(),
             budget: AmbientBudget::default(),
@@ -1299,6 +1304,9 @@ impl AmbientPolicy {
 
     /// Явное включение временного разрешения владельцем (`POST /api/ambient/enable`).
     pub fn enable_grant(&mut self, req: EnableGrantRequest, now_ms: u64) -> Result<(), GrantError> {
+        if self.manual_focus.active_at(std::time::Instant::now()) {
+            return Err(GrantError::ManualFocusActive);
+        }
         self.grant.enable(req, now_ms)?;
         self.last_stop_reason = None;
         self.bump_generation();
@@ -1326,6 +1334,7 @@ impl AmbientPolicy {
         self.grant.reset_on_restart();
         self.last_stop_reason = None;
         self.silencers.reset_transient_on_restart();
+        self.manual_focus.clear();
         self.invalidate_continuation();
         self.bump_generation();
     }
@@ -1357,9 +1366,12 @@ impl AmbientPolicy {
         }
     }
 
+    pub(crate) fn audience_generation(&self) -> u64 { self.audience_generation }
+
     pub fn set_audience(&mut self, audience: Audience) {
         if self.audience != audience {
             self.audience = audience;
+            self.audience_generation = self.audience_generation.saturating_add(1);
             // Explicit consent covers the people notified at enable time. Revoke
             // on the transition itself, even if the audience changes back before
             // the next pilot tick or status refresh.
@@ -1470,7 +1482,7 @@ impl AmbientPolicy {
         if self.silencers.night_pause {
             return GateOutcome::block(PauseReason::NightMode, true, false);
         }
-        if self.silencers.focus {
+        if self.silencers.focus || self.manual_focus.active_at(std::time::Instant::now()) {
             return GateOutcome::block(PauseReason::Focus, true, false);
         }
         if self.silencers.in_call {
@@ -1864,6 +1876,27 @@ pub fn filter_instructions_for_audience(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_focus_rejects_new_ambient_grants_without_touching_other_silencers() {
+        let now = std::time::Instant::now();
+        let route = ("owner".into(), "fixture".into(), 1);
+        let mut policy = AmbientPolicy::from_settings(&AmbientSettings::default(), "owner", true);
+        policy.silencers.dnd = true;
+        policy.silencers.night_pause = true;
+        policy.silencers.in_call = true;
+        policy.manual_focus.activate(&route, Some("owner"), Some("fixture"), Some(1), true, 30, now, 0).unwrap();
+        let request = EnableGrantRequest { ttl_minutes:10, consent_ack:true, stt_provider:"synthetic".into() };
+        assert_eq!(policy.enable_grant(request, 0), Err(GrantError::ManualFocusActive));
+        assert!(!policy.grant.enabled);
+        let generation = policy.generation();
+        policy.on_wakeword();
+        assert_ne!(policy.generation(), generation);
+        assert!(policy.manual_focus.snapshot(&route, now).active, "foreground wake does not remove focus");
+        policy.manual_focus.clear();
+        assert!(policy.silencers.dnd && policy.silencers.night_pause && policy.silencers.in_call);
+        assert!(!policy.grant.enabled, "ending focus never re-enables capture");
+    }
+
     use super::*;
     use serde_json::json;
 

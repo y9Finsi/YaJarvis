@@ -77,7 +77,7 @@ pub(crate) fn start(e: &Arc<Engine>) {
             tick.tick().await;
             let Some(e) = weak.upgrade() else { return };
             let _guard = e.commitment_lock.lock().await;
-            if !available(&e) || e.is_private_mode() {
+            if !available(&e) || e.is_private_mode() || e.manual_focus_active() {
                 continue;
             }
             let profile = e.store.with(|s| s.active_profile().id);
@@ -94,7 +94,7 @@ pub(crate) fn start(e: &Arc<Engine>) {
 pub(crate) async fn on_due(e: &Engine, item: &timers::Item) {
     let _guard = e.commitment_lock.lock().await;
     let Some((profile, id)) = parse_native_id(&item.id) else { return };
-    if e.is_private_mode() || !available(e) || e.store.with(|s| s.active_profile().id != profile) {
+    if e.is_private_mode() || e.manual_focus_active() || !available(e) || e.store.with(|s| s.active_profile().id != profile) {
         return;
     }
     // Older plugin versions return the private proposal inside "offer".
@@ -114,11 +114,85 @@ fn panel_still_scoped(e: &Engine, profile: &str, generation: u64) -> bool {
         panel_scope_allowed(e.is_private_mode(), e.current_audience(), &current, Some(profile), false)
 }
 
+const MAX_DEADLINE_MS: i64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Resolve an explicit owner-panel civil deadline in the station's chosen zone.
+/// Reject ambiguous/repeated or nonexistent clock hours instead of choosing one.
+fn local_deadline(local: &str, timezone: &str, now_ms: i64) -> Result<i64, &'static str> {
+    if local.len() != 16 || local.bytes().enumerate().any(|(i, b)| match i {
+        4 | 7 => b != b'-', 10 => b != b'T', 13 => b != b':', _ => !b.is_ascii_digit(),
+    }) {
+        return Err("Укажите дату и время срока.");
+    }
+    let civil: jiff::civil::DateTime = format!("{local}:00").parse().map_err(|_| "Некорректная дата срока.")?;
+    let zone = jiff::tz::TimeZone::get(timezone).map_err(|_| "Неизвестный часовой пояс срока.")?;
+    let ms = zone.to_ambiguous_zoned(civil).unambiguous().map_err(|_| "Это время неоднозначно или отсутствует из-за перевода часов. Выберите другое время.")?
+        .timestamp().as_millisecond();
+    if ms <= now_ms || ms.saturating_sub(now_ms) > MAX_DEADLINE_MS {
+        return Err("Срок должен быть в будущем, не более чем через год.");
+    }
+    Ok(ms)
+}
+
+fn normalize_panel_proposal(body: &mut Value, station_zone: &str, now_ms: i64) -> Result<(), &'static str> {
+    let fields = body.as_object_mut().ok_or("Некорректный черновик.")?;
+    if let Some(local) = fields.remove("due_local") {
+        // New native panel uses a civil time, not the browser's own time zone.
+        if fields.contains_key("due_at_ms") || fields.get("timezone").and_then(Value::as_str) != Some(station_zone) {
+            return Err("Часовой пояс изменился. Обновите панель и проверьте срок.");
+        }
+        let local = local.as_str().ok_or("Укажите дату и время срока.")?;
+        let ms = local_deadline(local, station_zone, now_ms)?;
+        fields.insert("due_at_ms".into(), json!(ms));
+    }
+    // Legacy absolute-time panel clients keep their contract. Reject invalid
+    // zones at core as well, so displayed deadlines cannot disagree with them.
+    let tz = fields.get("timezone").and_then(Value::as_str).ok_or("Укажите часовой пояс.")?;
+    jiff::tz::TimeZone::get(tz).map_err(|_| "Неизвестный часовой пояс срока.")?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedDraft { goal: String, due_at_ms: i64, timezone: String }
+
+fn exact_reviewed_item<'a>(profile: &str, id: &str, reviewed: &ReviewedDraft, list: &'a Value) -> Option<&'a Value> {
+    list["commitments"].as_array()?.iter().find(|item|
+        item["profile"].as_str() == Some(profile) && item["id"].as_str() == Some(id)
+        && item["goal"].as_str() == Some(reviewed.goal.as_str())
+        && item["due_at_ms"].as_i64() == Some(reviewed.due_at_ms)
+        && item["timezone"].as_str() == Some(reviewed.timezone.as_str()))
+}
+
+fn reviewed_draft_matches(profile: &str, id: &str, reviewed: &ReviewedDraft, list: &Value) -> bool {
+    exact_reviewed_item(profile, id, reviewed, list).is_some_and(|item|
+        item["status"].as_str() == Some("pending") && item["reminder_consent"].as_bool() == Some(false)
+            && item.get("timer_ref").is_some_and(Value::is_null))
+}
+
+/// The exact reviewed draft may already have been confirmed before a lost HTTP
+/// acknowledgement. Return its existing status without replaying a mutation.
+fn confirmed_review<'a>(profile: &str, id: &str, reviewed: &ReviewedDraft, list: &'a Value) -> Option<&'a Value> {
+    exact_reviewed_item(profile, id, reviewed, list).filter(|item|
+        item["status"].as_str() == Some("active") && item["reminder_consent"].as_bool() == Some(true)
+            && item["timer_ref"].as_str() == Some(format!("commitment-{id}").as_str()))
+}
+
+fn expected_generation_matches(expected: Option<&Value>, current: u64) -> bool {
+    expected.is_none_or(|value| value.as_u64() == Some(current))
+}
+
+fn mutation_needs_timer_sync(proposal: bool, cancellation: bool, response: &Value) -> bool {
+    !proposal && !(cancellation && response.get("timer_ref").is_some_and(Value::is_null))
+}
+
 pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<Value, String> {
     let _guard = e.commitment_lock.lock().await;
     let (profile, _, generation) = e.store.active_route_scope();
     let expected = body.as_object_mut().and_then(|b| b.remove("expected_profile"));
-    if !available(e) || !panel_scope_allowed(
+    let expected_generation = body.as_object_mut().and_then(|b| b.remove("expected_route_generation"));
+    let reviewed = body.as_object_mut().and_then(|b| b.remove("expected_draft"));
+    if !expected_generation_matches(expected_generation.as_ref(), generation) || !available(e) || !panel_scope_allowed(
         e.is_private_mode(), e.current_audience(), &profile, expected.as_ref().and_then(Value::as_str), mutate,
     ) {
         return Err("Договорённости сейчас недоступны. После смены профиля обновите список.".into());
@@ -132,6 +206,37 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
     if action == "confirm" && body["consent"].as_bool() != Some(true) {
         return Err("Подтвердите создание напоминания.".into());
     }
+    let proposal = action == "propose";
+    let cancellation = action == "cancel";
+    if let Some(reviewed) = reviewed {
+        // New owner UI confirms/cancels the exact draft shown. Old API clients
+        // without this optional optimistic guard remain supported.
+        if !matches!(action, "confirm" | "cancel") { return Err("Проверьте выбранный черновик.".into()); }
+        let reviewed: ReviewedDraft = serde_json::from_value(reviewed).map_err(|_| "Проверьте выбранный черновик.")?;
+        let id = body["id"].as_str().filter(|id| valid_id(id, 48)).ok_or("Проверьте выбранный черновик.")?;
+        let list = e.host.commitments_rpc(PLUGIN, &profile, json!({"action":"list"})).await
+            .map_err(|_| "Не удалось проверить черновик.")?;
+        if !panel_still_scoped(e, &profile, generation) {
+            return Err("Доступ к этому списку изменился. Обновите панель.".into());
+        }
+        if action == "confirm" && let Some(confirmed) = confirmed_review(&profile, id, &reviewed, &list) {
+            // No second confirmation, no new receipt or timer. If a previous
+            // acknowledgement was lost before reconciliation, periodic sync
+            // processes the existing authorised timer plan.
+            return Ok(json!({"ok":true, "result":{"commitment":confirmed, "changed":false},
+                "timers_synced":false, "already_confirmed":true}));
+        }
+        if !reviewed_draft_matches(&profile, id, &reviewed, &list) {
+            return Err("Черновик изменился. Обновите список и подтвердите его снова.".into());
+        }
+        if action == "confirm" && reviewed.due_at_ms <= jiff::Timestamp::now().as_millisecond() {
+            return Err("Срок черновика уже истёк. Отмените его и выберите новый срок.".into());
+        }
+    }
+    if proposal {
+        let station_zone = e.store.with(|s| s.timezone.clone());
+        normalize_panel_proposal(&mut body, &station_zone, jiff::Timestamp::now().as_millisecond())?;
+    }
     let response = e.host.commitments_rpc(PLUGIN, &profile, body).await
         .map_err(|_| "Не удалось выполнить действие с договорённостью.")?;
     // A profile/privacy change while the RPC was in flight may happen after a
@@ -141,7 +246,17 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
         return Err("Доступ к этому списку изменился. Обновите панель.".into());
     }
     if !mutate {
+        let mut response = response;
+        let fields = response.as_object_mut().ok_or("Не удалось прочитать договорённости.")?;
+        fields.insert("server_now_ms".into(), json!(jiff::Timestamp::now().as_millisecond()));
+        fields.insert("route_generation".into(), json!(generation));
         return Ok(response);
+    }
+    // A draft is RAM-only in the local plugin, with no reminder consent or
+    // timer_ref. Never touch the native timer scheduler merely for proposing it.
+    // Cancelling a pending draft has no timer reference either.
+    if !mutation_needs_timer_sync(proposal, cancellation, &response) {
+        return Ok(json!({"ok":true, "result":response, "timers_synced":false, "draft_only":true}));
     }
     let timers_synced = reconcile(e, &profile).await.is_ok();
     if !panel_still_scoped(e, &profile, generation) {
@@ -155,6 +270,69 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_deadline_resolves_station_zone_not_browser_and_rejects_dst_gaps_and_folds() {
+        let now: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let expected: jiff::Timestamp = "2026-12-27T15:00:00Z".parse().unwrap();
+        assert_eq!(local_deadline("2026-12-27T18:00", "Europe/Moscow", now.as_millisecond()).unwrap(), expected.as_millisecond());
+        for (local, zone) in [("2026-03-29T02:30", "Europe/Berlin"), ("2026-10-25T02:30", "Europe/Berlin"),
+            ("2026-01-01T00:00", "UTC"), ("2027-01-03T00:00", "UTC"), ("2026-02-30T12:00", "UTC"),
+            ("2026-03-01T12:00:00", "UTC"), ("2026-03-01T12:00", "Fixture/Unknown")] {
+            assert!(local_deadline(local, zone, now.as_millisecond()).is_err(), "{local} {zone}");
+        }
+        let mut body = json!({"action":"propose", "due_local":"2026-12-27T18:00", "timezone":"Europe/Moscow", "goal":"synthetic goal"});
+        normalize_panel_proposal(&mut body, "Europe/Moscow", now.as_millisecond()).unwrap();
+        assert!(body.get("due_local").is_none());
+        assert_eq!(body["due_at_ms"], expected.as_millisecond());
+        let mut stale = json!({"due_local":"2026-12-27T18:00", "timezone":"Europe/Moscow"});
+        assert!(normalize_panel_proposal(&mut stale, "UTC", now.as_millisecond()).is_err());
+        let mut ambiguous = json!({"due_local":"2026-12-27T18:00", "due_at_ms":1, "timezone":"UTC"});
+        assert!(normalize_panel_proposal(&mut ambiguous, "UTC", now.as_millisecond()).is_err());
+    }
+
+    #[test]
+    fn reviewed_draft_requires_exact_goal_deadline_and_pending_status() {
+        let reviewed = ReviewedDraft { goal: "synthetic goal".into(), due_at_ms: 123, timezone: "UTC".into() };
+        let pending = json!({"profile":"p1", "id":"draft", "goal":"synthetic goal", "due_at_ms":123,
+            "timezone":"UTC", "status":"pending", "reminder_consent":false, "timer_ref":null});
+        let list = json!({"commitments":[pending.clone()]});
+        assert!(reviewed_draft_matches("p1", "draft", &reviewed, &list));
+        assert!(!reviewed_draft_matches("p2", "draft", &reviewed, &list));
+        for (field, value) in [("goal",json!("changed")),("due_at_ms",json!(124)),("timezone",json!("Europe/Moscow")),
+            ("status",json!("active")),("reminder_consent",json!(true)),("timer_ref",json!("timer"))] {
+            let mut item = pending.clone(); item[field] = value;
+            assert!(!reviewed_draft_matches("p1", "draft", &reviewed, &json!({"commitments":[item]})), "{field}");
+        }
+    }
+
+    #[test]
+    fn retry_recovers_only_exact_already_confirmed_row_and_rejects_stale_route() {
+        let reviewed = ReviewedDraft { goal: "synthetic goal".into(), due_at_ms: 123, timezone: "UTC".into() };
+        let active = json!({"profile":"p1", "id":"draft", "goal":"synthetic goal", "due_at_ms":123,
+            "timezone":"UTC", "status":"active", "reminder_consent":true, "timer_ref":"commitment-draft"});
+        let list = json!({"commitments":[active.clone()]});
+        assert_eq!(confirmed_review("p1", "draft", &reviewed, &list), Some(&active));
+        assert!(!reviewed_draft_matches("p1", "draft", &reviewed, &list), "active must never be treated as pending");
+        for (field, val) in [("goal",json!("changed")),("due_at_ms",json!(124)),("timezone",json!("Europe/Moscow")),
+            ("profile",json!("p2")),("status",json!("cancelled")),("reminder_consent",json!(false)),("timer_ref",json!("foreign"))] {
+            let mut item = active.clone(); item[field] = val;
+            assert!(confirmed_review("p1", "draft", &reviewed, &json!({"commitments":[item]})).is_none(), "{field}");
+        }
+        assert!(expected_generation_matches(None, 7), "old clients still read/write within profile");
+        assert!(expected_generation_matches(Some(&json!(7)), 7));
+        assert!(!expected_generation_matches(Some(&json!(7)), 9), "A→B→A generation is not original A");
+        assert!(!expected_generation_matches(Some(&json!("7")), 7));
+    }
+
+    #[test]
+    fn draft_mutations_do_not_reconcile_existing_native_timers() {
+        assert!(!mutation_needs_timer_sync(true, false, &json!({"commitment":{"status":"pending"}})));
+        assert!(!mutation_needs_timer_sync(false, true, &json!({"timer_ref":null})));
+        assert!(mutation_needs_timer_sync(false, false, &json!({"commitment":{"status":"active"}})));
+        assert!(mutation_needs_timer_sync(false, true, &json!({"timer_ref":"existing"})));
+        assert!(mutation_needs_timer_sync(false, true, &json!({})));
+    }
+
     #[test]
     fn owner_panel_mutations_require_exact_profile_and_guest_state_is_locked() {
         assert!(panel_scope_allowed(false, Audience::Unknown, "owner", None, false));
@@ -192,6 +370,31 @@ mod tests {
         assert!(!timers.is_ringing());
         assert!(timers.check_due(now, &tz).is_none());
         assert_eq!(timers.list()[0].id, normal_id);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn deferred_due_item_can_be_reconciled_without_duplicate_or_generic_ringing() {
+        let path = std::env::temp_dir().join(format!("jarvis-w8-focus-retry-{}.json", crate::settings::rand_hex(8)));
+        let tz: jiff::Zoned = "2026-12-27T18:00:00[UTC]".parse().unwrap();
+        let now = tz.timestamp().as_second();
+        let id = native_id("owner", "deferred");
+        let plans = [(id.clone(), now)];
+        let timers = timers::Timers::open(&path);
+        timers.sync_commitment_timers(PREFIX, &format!("{PREFIX}owner:"), &plans).unwrap();
+        assert_eq!(timers.check_due(now, &tz).unwrap().id, id);
+        // Model Focus/provider refusal: the plugin still has the original
+        // pending offer in its timer snapshot; no ordinary reminder rang.
+        assert!(!timers.is_ringing());
+        assert!(timers.check_due(now, &tz).is_none());
+        timers.sync_commitment_timers(PREFIX, &format!("{PREFIX}owner:"), &plans).unwrap();
+        timers.sync_commitment_timers(PREFIX, &format!("{PREFIX}owner:"), &plans).unwrap();
+        assert_eq!(timers.check_due(now + 30, &tz).unwrap().id, id);
+        assert!(!timers.is_ringing());
+        // Model the durable plugin offer now committed: empty desired plan
+        // cannot re-arm a duplicate on following reconciliation.
+        timers.sync_commitment_timers(PREFIX, &format!("{PREFIX}owner:"), &[]).unwrap();
+        assert!(timers.check_due(now + 60, &tz).is_none());
         let _ = std::fs::remove_file(path);
     }
 

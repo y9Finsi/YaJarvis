@@ -90,10 +90,22 @@
 
   async function returnBack(event) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const keyboard = event.detail === 0;
     event.preventDefault();
     if (returning) return;
     const target = backTarget;
     const source = href;
+    function restoreOriginFocus() {
+      if (!keyboard || href !== target.href || !viewEl) return;
+      const trigger = Array.from(viewEl.querySelectorAll("a[href]")).find((link) => {
+        const url = new URL(link.href);
+        return url.origin === location.origin && hrefFor(url) === source &&
+          link.getClientRects().length > 0;
+      });
+      // For a direct link with no origin trigger, start in the returned work
+      // area instead of the sticky header. Never move the restored scroll.
+      (trigger || viewEl).focus({ preventScroll: true });
+    }
     returning = true;
     try {
       await goto(target.href, { noScroll: true });
@@ -104,8 +116,12 @@
       window.scrollTo({ top: y, behavior: "instant" });
       if (y > 0 && window.scrollY < y) {
         requestAnimationFrame(() => {
-          if (href === target.href) window.scrollTo({ top: y, behavior: "instant" });
+          if (href !== target.href) return;
+          window.scrollTo({ top: y, behavior: "instant" });
+          restoreOriginFocus();
         });
+      } else {
+        restoreOriginFocus();
       }
     } catch (error) {
       if (href !== source) toast(error.message, true);

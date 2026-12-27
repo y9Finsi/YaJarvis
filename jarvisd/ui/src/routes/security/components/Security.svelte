@@ -1,5 +1,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { onMount } from "svelte";
+  import { trackDraft } from "#helpers/drafts.js";
   import { page } from "$app/state";
   import { settingFor } from "#helpers/preferences.js";
   let current = $derived(settingFor(page.url));
@@ -17,6 +19,10 @@
   let changingAccess = $state(false);
   let checks = $state.raw(S.security);
   let serviceBusy = $state("");
+
+  // Password text lives only in this mounted form. Use the same navigation
+  // and reload guard as other editors rather than silently dropping it.
+  onMount(() => trackDraft(() => Boolean(currentPassword || newPassword)));
 
   // Предупреждаем в обе стороны: открытый вход небезопасен, а закрытый трудно вернуть.
   function serviceWarning(check) {

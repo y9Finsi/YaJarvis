@@ -5,14 +5,15 @@
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { equalSetting, acknowledgeSettings, reconcileSettings } from "./pluginSettingsDraft.js";
   import { trackDraft } from "#helpers/drafts.js";
   import {
-    installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
+    installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin, refreshConnectionPluginSettings,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
   import { icon } from "#helpers/core.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
+  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
 
   let { plugin, services, training, inline = false } = $props();
   let installed = $derived(plugin.inst);
@@ -50,6 +51,11 @@
   let toggling = $state(false);
   let installing = $state(false);
   let saving = $state(false);
+  let draftScope = $state(untrack(() => installed?.id || ""));
+  let acknowledged = $state.raw({});
+  let needsReadback = $state(false);
+  let operation = 0;
+  let disposed = false;
 
   function isRangeField(field) {
     if (!field) return false;
@@ -89,6 +95,16 @@
   }
 
   $effect.pre(() => {
+    const scope = installed?.id || "";
+    if (scope !== draftScope) {
+      operation++;
+      draftScope = scope;
+      draft = Object.fromEntries(fields.map(field => [field.key, initialValue(field)]));
+      acknowledged = {};
+      needsReadback = false;
+      shown = {};
+      saving = false;
+    }
     for (const field of fields) {
       if (!Object.hasOwn(draft, field.key)) draft[field.key] = initialValue(field);
     }
@@ -109,40 +125,60 @@
 
   let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
     const { key, type } = field;
-    if (!Object.hasOwn(draft, key)) return [];
+    if (installed?.id !== draftScope || !Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
-    const initial = settingValue(type, initialValue(field));
-    if (isCollection(type)) {
-      return JSON.stringify(value) === JSON.stringify(initial) ? [] : [[key, value]];
-    }
-    return Object.is(value, initial) ? [] : [[key, value]];
+    const initial = Object.hasOwn(acknowledged, key) ? acknowledged[key] : settingValue(type, initialValue(field));
+    return equalSetting(value, initial) ? [] : [[key, value]];
   })));
 
-  onMount(() => trackDraft(() => Object.keys(changes).length > 0));
+  onMount(() => {
+    const untrackDraft = trackDraft(() => Object.keys(changes).length > 0);
+    return () => { disposed = true; operation++; untrackDraft(); };
+  });
+
+  function current(scope, token) {
+    return !disposed && operation === token && installed?.id === scope && draftScope === scope;
+  }
+
+  async function finishReadback(scope, token) {
+    await tick();
+    if (!current(scope, token) || !plInstalled(scope)) return;
+    // Preserve edits typed after the sent snapshot; show server-normalized values only for acknowledged edits.
+    reconcileSettings(fields, draft, acknowledged, initialValue, settingValue);
+    acknowledged = {};
+    needsReadback = false;
+  }
 
   async function save() {
-    if (saving || !Object.keys(changes).length) return;
+    if (saving || needsReadback || !Object.keys(changes).length || installed?.id !== draftScope) return;
+    const scope = draftScope, token = ++operation;
     const values = $state.snapshot(changes);
-    let saved = false;
+    const passwordKeys = fields.filter(field => field.type === "password" && Object.hasOwn(values, field.key)).map(field => field.key);
     saving = true;
     try {
-      await saveConnectionPlugin(installed.id, values, null, () => {
-        saved = true;
-        for (const { key, type } of fields) {
-          if (type === "password" && Object.hasOwn(values, key)) {
-            if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
-            shown[key] = false;
-          }
+      const result = await saveConnectionPlugin(scope, values, null, () => {
+        if (current(scope, token)) {
+          acknowledged = acknowledgeSettings(fields, draft, values, settingValue);
+          for (const key of passwordKeys) shown[key] = false;
+          needsReadback = true;
         }
+        // The request is already accepted; don't retain sent password text during readback.
+        for (const key of passwordKeys) delete values[key];
       });
-      // Колонка могла поправить значение (например, вернуть число в границы) — показываем то, что сохранено.
-      if (saved) for (const field of fields) {
-        const { key, type } = field;
-        if (type === "password" || !Object.hasOwn(values, key)) continue;
-        if (JSON.stringify(settingValue(type, draft[key])) === JSON.stringify(values[key])) draft[key] = initialValue(field);
-      }
+      if (result?.refreshed && current(scope, token)) await finishReadback(scope, token);
     } finally {
-      saving = false;
+      if (current(scope, token)) saving = false;
+    }
+  }
+
+  async function retryReadback() {
+    if (saving || !needsReadback || installed?.id !== draftScope) return;
+    const scope = draftScope, token = ++operation;
+    saving = true;
+    try {
+      if (await refreshConnectionPluginSettings()) await finishReadback(scope, token);
+    } finally {
+      if (current(scope, token)) saving = false;
     }
   }
 
@@ -255,6 +291,15 @@
   {/if}
 {/snippet}
 
+{#snippet readbackStatus()}
+  {#if needsReadback}
+    <div class="row">
+      <p class="note" role="status">{saving ? "Настройки сохранены. Обновляю состояние…" : "Настройки сохранены, но не удалось обновить состояние."}</p>
+      <button class="btn" type="button" disabled={saving} onclick={retryReadback}>Повторить чтение</button>
+    </div>
+  {/if}
+{/snippet}
+
 {#if inline}
   {#if fields.length}
     <section class="sec">
@@ -276,10 +321,11 @@
             </div>
           </details>
         {/each}
+        {@render readbackStatus()}
         {#if Object.keys(changes).length}
           <div class="f">
             <label for="pl-save">Есть несохранённые изменения</label>
-            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={save}>Сохранить</button>
+            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving || needsReadback} onclick={save}>Сохранить</button>
           </div>
         {/if}
       </div>
@@ -330,8 +376,9 @@
         </details>
       {/each}
     </div>
+    {@render readbackStatus()}
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
-      data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
+      data-pl-save={installed.id} disabled={saving || needsReadback || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
   {#if services.length}
     <div class="cx-links">

@@ -4,7 +4,7 @@ import { get } from "svelte/store";
 import { pluginNav } from "#helpers/preferences.js";
 import {
   PL, plCatalog, plEnable, plHasUpdate, plItems, plLoad, plSave,
-  plUpdate, plUpload, pluginInventory, resetPluginInventory,
+  plUpdate, plUpload, plRefreshSaved, pluginInventory, resetPluginInventory,
 } from "./plugins.js";
 
 const response = (body, status = 200) => Response.json(body, { status });
@@ -119,4 +119,57 @@ test("reused plugin actions send update, dynamic settings, enable and raw ZIP re
   ]);
   assert.equal(PL.data.installed[0].enabled, false);
   assert.equal(PL.data.installed[1].id, "zip");
+});
+
+
+test("accepted plugin settings write survives readback 503 and retries GET only", async (t) => {
+  resetPluginInventory();
+  globalThis.document = { querySelector: () => null };
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  let readFails = true, ack = 0, refreshed = 0;
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    calls.push([opts.method, url]);
+    if (opts.method === "POST") return response({});
+    return readFails ? response({}, 503) : response({ installed: [orbit] });
+  });
+  let r = await plSave(null, "orbit", { greeting: "mock" }, () => refreshed++, () => ack++);
+  assert.deepEqual(r, { acknowledged: true, refreshed: false });
+  assert.equal(ack, 1);
+  assert.equal(refreshed, 0);
+  readFails = false;
+  assert.equal(await plRefreshSaved(() => refreshed++), true);
+  assert.equal(refreshed, 1);
+  assert.deepEqual(calls, [["POST", "/api/plugins/orbit/settings"], ["GET", "/api/plugins"], ["GET", "/api/plugins"]]);
+});
+
+test("failed settings POST leaves draft unacknowledged and does not attempt readback", async (t) => {
+  resetPluginInventory();
+  globalThis.document = { querySelector: () => null };
+  t.after(() => { delete globalThis.document; });
+  let ack = 0, refreshed = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    calls.push([opts.method, url]);
+    return response({}, 503);
+  });
+  assert.deepEqual(await plSave(null, "orbit", { greeting: "mock" }, () => refreshed++, () => ack++),
+    { acknowledged: false, refreshed: false });
+  assert.equal(ack, 0);
+  assert.equal(refreshed, 0);
+  assert.deepEqual(calls, [["POST", "/api/plugins/orbit/settings"]]);
+});
+
+test("sign-out during settings write never refreshes a new inventory session", async (t) => {
+  resetPluginInventory();
+  const pending = Promise.withResolvers();
+  const calls = [];
+  let ack = 0;
+  t.mock.method(globalThis, "fetch", async (url, opts) => { calls.push([opts.method, url]); return pending.promise; });
+  const saving = plSave(null, "orbit", { greeting: "mock" }, undefined, () => ack++);
+  resetPluginInventory();
+  pending.resolve(response({}));
+  assert.deepEqual(await saving, { acknowledged: true, refreshed: false });
+  assert.equal(ack, 0);
+  assert.deepEqual(calls, [["POST", "/api/plugins/orbit/settings"]]);
 });

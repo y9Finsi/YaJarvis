@@ -440,6 +440,7 @@ pub(crate) fn refresh(e: &Engine, now: u64) {
     let decision_ready =
         stt_id.is_some() && e.host.local_ambient_decision_available(DECISION_PLUGIN);
     let mut policy = e.ambient_policy.lock().unwrap();
+    policy.manual_focus.synchronize(&e.store.active_route_scope(), Instant::now());
     if policy.active_profile != active {
         policy.stop_and_revoke();
         policy.set_profile(active);
@@ -482,6 +483,9 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
     validation
         .enable(request.clone(), Engine::now_ms())
         .map_err(|why| format!("Разрешение не выдано: {why:?}"))?;
+    if e.manual_focus_active() {
+        return Err("Фокус активен. Завершите паузу перед новым разрешением.".into());
+    }
     let intent_generation = e.ambient_policy.lock().unwrap().generation();
     let route = SttRoute::configured(e, &request.stt_provider)
         .ok_or("Указанный локальный провайдер не настроен.")?;
@@ -506,6 +510,9 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
         let mut policy = e.ambient_policy.lock().unwrap();
         if policy.generation() != intent_generation {
             return Err("Разрешение изменилось во время проверки. Повторите подтверждение.".into());
+        }
+        if policy.manual_focus.active_at(Instant::now()) {
+            return Err("Фокус активен. Завершите паузу перед новым разрешением.".into());
         }
         if pilot.budget_date.is_some_and(|previous| date > previous) {
             policy.reset_day();

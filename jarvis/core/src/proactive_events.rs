@@ -86,14 +86,19 @@ pub(crate) fn audio_catalog() -> &'static Catalog {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AudioConsent {
+    route_generation: u64,
+    audience_generation: u64,
     catalog_revision: String,
     public_ack: bool,
     phrases: Vec<Kind>,
 }
 
 impl AudioConsent {
-    fn approved(self) -> Result<u8, &'static str> {
+    fn approved(self, route_generation: u64, audience_generation: u64) -> Result<u8, &'static str> {
         const ERR: &str = "Отметьте точные фразы и подтвердите, что их могут слышать все присутствующие.";
+        if self.route_generation != route_generation || self.audience_generation != audience_generation {
+            return Err("Профиль или аудитория изменились. Подтвердите выбранные фразы заново.");
+        }
         if !self.public_ack || self.catalog_revision != audio_catalog().revision
             || self.phrases.is_empty() || self.phrases.len() > KINDS.len()
         {
@@ -116,7 +121,12 @@ struct Event {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct AudioScope { route_generation: u64, audience_generation: u64 }
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_scope: Option<AudioScope>,
     enabled: bool,
     audible: bool,
     approved_phrases: Vec<Kind>,
@@ -157,6 +167,7 @@ struct Grant {
     profile: String,
     engine: String,
     route_generation: u64,
+    audience_generation: u64,
     expires: Instant,
     expires_at_ms: u64,
     runtime_ready: Option<bool>,
@@ -177,22 +188,23 @@ impl Events {
         self.grant = None;
     }
 
-    pub fn synchronize(&mut self, profile: &str, engine: &str, route_generation: u64, private: bool, now: Instant) {
+    pub fn synchronize(&mut self, profile: &str, engine: &str, route_generation: u64, audience_generation: u64, private: bool, now: Instant) {
         if self.grant.as_ref().is_some_and(|g| {
             private || now >= g.expires || g.profile != profile || g.engine != engine || g.route_generation != route_generation
+                || (g.approved != 0 && g.audience_generation != audience_generation)
         }) {
             self.clear();
         }
     }
 
     pub fn enable(
-        &mut self, profile: &str, engine: &str, route_generation: u64, consent: bool, minutes: u32,
+        &mut self, profile: &str, engine: &str, route_generation: u64, audience_generation: u64, consent: bool, minutes: u32,
         now: Instant, wall_ms: u64, audio_consent: Option<AudioConsent>,
     ) -> Result<(), &'static str> {
         if !consent || !(1..=480).contains(&minutes) || profile.is_empty() || self.grant.is_some() {
             return Err("Нужно отдельное согласие на срок до 8 часов. Сначала остановите действующий режим.");
         }
-        let approved = audio_consent.map(AudioConsent::approved).transpose()?.unwrap_or(0);
+        let approved = audio_consent.map(|consent| consent.approved(route_generation, audience_generation)).transpose()?.unwrap_or(0);
         let duration = Duration::from_secs(u64::from(minutes) * 60);
         self.serial = self.serial.saturating_add(1);
         self.grant = Some(Grant {
@@ -205,6 +217,7 @@ impl Events {
             profile: profile.to_owned(),
             engine: engine.to_owned(),
             route_generation,
+            audience_generation,
             expires: now + duration,
             expires_at_ms: wall_ms.saturating_add(duration.as_millis() as u64),
             runtime_ready: None,
@@ -216,6 +229,10 @@ impl Events {
     }
 
     pub fn enabled(&self) -> bool { self.grant.is_some() }
+
+    pub fn revoke_audible(&mut self) {
+        if self.grant.as_ref().is_some_and(|g| g.approved != 0) { self.clear(); }
+    }
 
     // Initial process observation establishes a baseline, not a notification.
     // This is local runtime availability, never a claim about a remote service.
@@ -296,6 +313,7 @@ impl Events {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            audio_scope: None,
             enabled: self.enabled(),
             audible: self.grant.as_ref().is_some_and(|g| g.approved != 0),
             approved_phrases: self.grant.as_ref().map_or_else(Vec::new, |g| {
@@ -306,6 +324,13 @@ impl Events {
             last_event: self.grant.as_ref().and_then(|g| g.last_event),
         }
     }
+
+    pub fn snapshot_for(&self, route_generation: u64, audience_generation: u64) -> Snapshot {
+        let mut snapshot = self.snapshot();
+        snapshot.audio_scope = Some(AudioScope { route_generation, audience_generation });
+        snapshot
+    }
+
 }
 
 #[cfg(test)]
@@ -313,7 +338,7 @@ mod tests {
     use super::*;
 
     fn approval(phrases: Vec<Kind>) -> AudioConsent {
-        AudioConsent { catalog_revision: audio_catalog().revision.clone(), public_ack: true, phrases }
+        AudioConsent { route_generation: 0, audience_generation: 0, catalog_revision: audio_catalog().revision.clone(), public_ack: true, phrases }
     }
 
     #[test]
@@ -338,10 +363,10 @@ mod tests {
             AudioConsent { catalog_revision: "stale".into(), ..approval(vec![kind]) },
             AudioConsent { public_ack: false, ..approval(vec![kind]) },
         ] {
-            assert!(events.enable("p1", "engine", 0, true, 30, now, 0, Some(rejected)).is_err());
+            assert!(events.enable("p1", "engine", 0, 0, true, 30, now, 0, Some(rejected)).is_err());
             assert!(!events.enabled());
         }
-        events.enable("p1", "engine", 0, true, 30, now, 0, Some(approval(vec![kind]))).unwrap();
+        events.enable("p1", "engine", 0, 0, true, 30, now, 0, Some(approval(vec![kind]))).unwrap();
         events.voice("p1", "engine", false, now, 1);
         assert!(events.take_audio(now).is_none());
         assert_eq!(events.snapshot().last_event.unwrap().kind, Kind::VoiceReplyFailed);
@@ -354,15 +379,37 @@ mod tests {
         assert!(!events.audio_current(allowed, now));
     }
     #[test]
+    fn old_route_or_audience_approval_cannot_activate_new_audible_grant() {
+        let now = Instant::now();
+        let mut events = Events::default();
+        let old = approval(vec![Kind::VoiceReplyFailed]);
+        assert!(events.enable("p1", "engine", 2, 0, true, 30, now, 0, Some(old)).is_err());
+        assert!(events.enable("p1", "engine", 0, 2, true, 30, now, 0, Some(approval(vec![Kind::VoiceReplyFailed]))).is_err());
+        let approved = AudioConsent { route_generation: 2, audience_generation: 2, ..approval(vec![Kind::VoiceReplyFailed]) };
+        events.enable("p1", "engine", 2, 2, true, 30, now, 0, Some(approved)).unwrap();
+        events.voice("p1", "engine", false, now, 1);
+        let ticket = events.take_audio(now).unwrap();
+        // Audience changes and changes back before a playback tick.
+        events.synchronize("p1", "engine", 2, 4, false, now);
+        assert!(!events.audio_current(ticket, now));
+        assert!(!events.enabled());
+        events.enable("p1", "engine", 2, 4, true, 30, now, 0, None).unwrap();
+        events.revoke_audible();
+        events.synchronize("p1", "engine", 2, 5, false, now);
+        assert!(events.enabled(), "neutral panel-only metadata does not grant audio");
+        assert!(events.take_audio(now).is_none());
+    }
+
+    #[test]
     fn only_observed_changes_are_reported_and_payload_is_neutral() {
         let mut events = Events::default();
         let now = Instant::now();
         events.voice("p1", "engine", false, now, 1);
         assert!(events.snapshot().last_event.is_none());
-        assert!(events.enable("p1", "engine", 0, false, 30, now, 0, None).is_err());
-        assert!(events.enable("p1", "engine", 0, true, 0, now, 0, None).is_err());
-        events.enable("p1", "engine", 0, true, 30, now, 0, None).unwrap();
-        assert!(events.enable("p1", "engine", 0, true, 30, now, 0, None).is_err());
+        assert!(events.enable("p1", "engine", 0, 0, false, 30, now, 0, None).is_err());
+        assert!(events.enable("p1", "engine", 0, 0, true, 0, now, 0, None).is_err());
+        events.enable("p1", "engine", 0, 0, true, 30, now, 0, None).unwrap();
+        assert!(events.enable("p1", "engine", 0, 0, true, 30, now, 0, None).is_err());
         events.runtime(true, now, 1);
         events.voice("p1", "engine", true, now, 100);
         assert!(events.snapshot().last_event.is_none());
@@ -392,11 +439,11 @@ mod tests {
     fn audio_requires_separate_opt_in_and_is_single_slot_rate_limited() {
         let mut events = Events::default();
         let now = Instant::now();
-        events.enable("p1", "engine", 0, true, 480, now, 0, None).unwrap();
+        events.enable("p1", "engine", 0, 0, true, 480, now, 0, None).unwrap();
         events.voice("p1", "engine", false, now, 1);
         assert!(events.take_audio(now).is_none());
         events.clear();
-        events.enable("p1", "engine", 0, true, 480, now, 0, Some(approval(KINDS.to_vec()))).unwrap();
+        events.enable("p1", "engine", 0, 0, true, 480, now, 0, Some(approval(KINDS.to_vec()))).unwrap();
         events.voice("p1", "engine", false, now, 2);
         let first = events.take_audio(now).unwrap();
         assert!(first.samples().is_some());
@@ -414,7 +461,7 @@ mod tests {
         events.voice("p1", "engine", false, now, 4);
         assert!(events.take_audio(now).is_none(), "minimum interval charged only on PCM");
         events.clear();
-        events.enable("p1", "engine", 0, true, 480, now, 0, Some(approval(KINDS.to_vec()))).unwrap();
+        events.enable("p1", "engine", 0, 0, true, 480, now, 0, Some(approval(KINDS.to_vec()))).unwrap();
         events.voice("p1", "engine", false, now, 5);
         assert!(events.take_audio(now).is_none(), "regrant cannot reset rate limit");
     }
@@ -423,24 +470,24 @@ mod tests {
     fn consent_expires_monotonically_and_never_survives_private_mode_or_profile_change() {
         let mut events = Events::default();
         let now = Instant::now();
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
         events.voice("p1", "e1", false, now, 1);
-        events.synchronize("p1", "e1", 0, false, now + Duration::from_secs(60));
+        events.synchronize("p1", "e1", 0, 0, false, now + Duration::from_secs(60));
         assert!(!events.enabled());
         assert!(events.snapshot().last_event.is_none());
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
-        events.synchronize("p2", "e1", 0, false, now);
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
+        events.synchronize("p2", "e1", 0, 0, false, now);
         assert!(!events.enabled());
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
-        events.synchronize("p1", "e2", 0, false, now);
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
+        events.synchronize("p1", "e2", 0, 0, false, now);
         assert!(!events.enabled());
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
-        events.synchronize("p1", "e1", 2, false, now);
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
+        events.synchronize("p1", "e1", 2, 0, false, now);
         assert!(!events.enabled(), "A → B → A invalidates the first A grant");
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
-        events.synchronize("p1", "e1", 0, true, now);
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
+        events.synchronize("p1", "e1", 0, 0, true, now);
         assert!(!events.enabled());
-        events.enable("p1", "e1", 0, true, 1, now, 0, None).unwrap();
+        events.enable("p1", "e1", 0, 0, true, 1, now, 0, None).unwrap();
         events.clear();
         assert!(!events.enabled());
         assert!(!Events::default().enabled());

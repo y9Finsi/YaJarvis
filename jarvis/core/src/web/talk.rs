@@ -148,6 +148,7 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
         json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
                "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version(),
+               "manual_focus": e.manual_focus_snapshot(),
                "ambient": crate::ambient_pilot::snapshot(e),
                "proactive_events": e.proactive_snapshot(),
                "private_mode": e.private_session.lock().unwrap().panel_status()}),

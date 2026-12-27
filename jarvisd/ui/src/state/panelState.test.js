@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { get } from "svelte/store";
-import { acceptAmbientSetupState, acceptProactiveEvents, readJournal, readOrb, reload, speaker, speakerState } from "./panelState.js";
+import { acceptAmbientSetupState, acceptProactiveEvents, acceptManualFocusState, readJournal, readOrb, reload, speaker, speakerState } from "./panelState.js";
 
 test("the existing journal poll refreshes policy statuses, without undoing a newer state fetch", async (t) => {
   const state = {
@@ -174,4 +174,35 @@ test("proactive event opt-in and stop are published immediately and stale pollin
   await stalePoll;
   assert.equal(get(speaker).proactive_events.enabled, false);
   assert.equal(get(speaker).proactive_events.last_event, null);
+});
+
+test("manual focus publishes grant revocation and stale poll cannot quietly restore background", async (t) => {
+  const running = {
+    manual_focus: { active:false, profile:"p1", engine:"fixture", route_generation:1 },
+    proactive_events:{enabled:true}, ambient:{enabled:true, grant_active:true},
+  };
+  const state = {version:"fixture", speaker:{},settings:{},
+    capabilities:{manual_focus:{version:"1.0",available:true},ambient:{version:"1.0"},proactive_events:{version:"1.0"}},
+    ...running};
+  let delayed;
+  t.mock.method(globalThis,"fetch",async url => url === "/api/state" ? Response.json(state) :
+    delayed ? delayed.promise : Response.json({version:"fixture",...running}));
+  await reload();
+  delayed = Promise.withResolvers();
+  const stale = readJournal();
+  const paused = {
+    manual_focus:{...running.manual_focus,active:true,expires_at_ms:12345},
+    proactive_events:{enabled:false},ambient:{enabled:false,grant_active:false},
+  };
+  assert.equal(acceptManualFocusState({ok:true,...paused}),true);
+  delayed.resolve(Response.json({version:"fixture",...running}));
+  await stale;
+  assert.equal(get(speaker).manual_focus.active,true);
+  assert.equal(get(speaker).ambient.grant_active,false);
+  assert.equal(get(speaker).proactive_events.enabled,false);
+  assert.equal(acceptManualFocusState({ok:true,manual_focus:{active:false}}),false);
+  assert.equal(acceptManualFocusState({ok:true,...paused,manual_focus:{...paused.manual_focus,active:false}}),true);
+  assert.equal(get(speaker).manual_focus.active,false);
+  assert.equal(get(speaker).ambient.grant_active,false);
+  assert.equal(get(speaker).proactive_events.enabled,false);
 });

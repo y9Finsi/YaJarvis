@@ -237,15 +237,18 @@
   .sm-grp { padding: 10px 12px 4px; font-size: 12px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: var(--fg3); }
   .sm-opt { display: flex; align-items: center; gap: 8px; min-height: var(--q-compact-h, 36px); padding: 6px 12px 6px 8px; border-radius: var(--q-radius-inner, 9px); cursor: pointer; line-height: 20px; user-select: none; -webkit-tap-highlight-color: transparent; }
   .sm-sheet .sm-opt { min-height: var(--q-ctl-h, 48px); padding-left: 12px; border-radius: var(--q-radius-inner, 12px); font-size: var(--q-field-font, 16px); }
-  .sm-opt[data-active] { background: var(--q-btn-hover, var(--raise2)); }
+  .sm-opt[data-active] {
+    background: var(--q-btn-hover, var(--raise2));
+    box-shadow: inset 0 0 0 2px var(--q-focus, transparent);
+  }
   .sm-opt:active:not([aria-disabled=true]) { background: var(--q-btn-pressed, var(--line2)); }
   .sm-opt[aria-disabled=true] { opacity: .4; cursor: default; }
   .sm-txt { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .sm-tick { flex: none; width: 16px; height: 16px; }
   .sm-opt[aria-selected=true] { font-weight: 700; }
   .sm-opt[aria-selected=true] .sm-tick { background: var(--q-selected-fg, var(--acc)); -webkit-mask: var(--check) center / contain no-repeat; mask: var(--check) center / contain no-repeat; }
-  .sm-opt[aria-selected=true] { background: var(--q-selected-bg); color: var(--q-selected-fg); }
-  .sm-opt[aria-selected=true][data-active] { box-shadow: inset 0 0 0 1px var(--q-focus, transparent); }
+  .sm-opt[aria-selected=true] { background: var(--q-selected-bg, transparent); color: var(--q-selected-fg, inherit); }
+  .sm-opt[aria-selected=true][data-active] { background: var(--q-selected-bg, var(--raise2)); }
   .sm-panel { --check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12.5 4.5 4.5L19 7.5'/%3E%3C/svg%3E"); }
   @keyframes sm-pop { from { opacity: 0; transform: scale(.96) translateY(-4px); } }
   @keyframes sm-sheet { from { transform: translateY(100%); } }

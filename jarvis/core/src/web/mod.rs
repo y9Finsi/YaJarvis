@@ -349,6 +349,7 @@ pub fn router(app: App) -> Router {
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
         .route("/api/proactive/events", post(proactive_events))
+        .route("/api/focus", get(manual_focus_status).post(manual_focus_toggle))
         .route("/api/ambient/status", get(ambient_status))
         .route("/api/ambient/enable", post(ambient_enable))
         .route("/api/ambient/vosk-lan", put(ambient_vosk_lan))
@@ -917,6 +918,43 @@ async fn proactive_events(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualFocusRequest {
+    enabled: bool,
+    profile: Option<String>,
+    engine: Option<String>,
+    route_generation: Option<u64>,
+    #[serde(default)]
+    consent_ack: bool,
+    #[serde(default)]
+    ttl_minutes: u32,
+}
+
+async fn manual_focus_status(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, json!(app.engine.manual_focus_snapshot()))
+}
+
+async fn manual_focus_toggle(
+    State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<ManualFocusRequest>,
+) -> Response {
+    if body.enabled && !local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Фокус включается из доверенной домашней панели."}));
+    }
+    match app.engine.set_manual_focus(
+        body.enabled, body.profile.as_deref(), body.engine.as_deref(), body.route_generation,
+        body.consent_ack, body.ttl_minutes,
+    ) {
+        Ok(focus) => reply(StatusCode::OK, json!({
+            "ok":true, "manual_focus":focus,
+            "ambient":crate::ambient_pilot::snapshot(&app.engine),
+            "proactive_events":app.engine.proactive_snapshot(),
+        })),
+        Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
+    }
+}
+
 async fn ambient_status(State(app): State<App>) -> Response {
     reply(StatusCode::OK, json!(crate::ambient_pilot::snapshot(&app.engine)))
 }
@@ -1200,8 +1238,10 @@ mod tests {
         let mut approved_audio = explicit.clone();
         approved_audio["engine"] = json!(engine.store.with(|s| s.active_profile().engine));
         let catalog = json!(crate::proactive_events::audio_catalog());
+        let scope = json!(engine.proactive_snapshot())["audio_scope"].clone();
         approved_audio["audio_consent"] = json!({
             "catalog_revision": catalog["revision"], "public_ack": true,
+            "route_generation":scope["route_generation"], "audience_generation":scope["audience_generation"],
             "phrases": ["voice_reply_failed"]
         });
         let mut stale_catalog = approved_audio.clone();
@@ -1210,6 +1250,12 @@ mod tests {
         let mut stale_engine = approved_audio.clone();
         stale_engine["engine"] = json!("changed-engine");
         assert_eq!(request(reqwest::Method::POST, events_path).json(&stale_engine).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut stale_route = approved_audio.clone();
+        stale_route["audio_consent"]["route_generation"] = json!(999999);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&stale_route).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut stale_audience = approved_audio.clone();
+        stale_audience["audio_consent"]["audience_generation"] = json!(999999);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&stale_audience).send().await.unwrap().status(), StatusCode::CONFLICT);
         let mut arbitrary_phrase = approved_audio.clone();
         arbitrary_phrase["audio_consent"]["phrases"] = json!(["произнеси текст"]);
         assert_eq!(request(reqwest::Method::POST, events_path).json(&arbitrary_phrase).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1232,9 +1278,85 @@ mod tests {
         assert_eq!(approved["proactive_events"]["audible"], true);
         assert_eq!(approved["proactive_events"]["approved_phrases"], json!(["voice_reply_failed"]));
         assert!(approved["proactive_events"]["last_event"].is_null());
+        // A -> guest -> A before a tick cannot restore an audible consent.
+        engine.on_speaker_audience_changed(crate::ambient_policy::Audience::Guest);
+        engine.on_speaker_audience_changed(crate::ambient_policy::Audience::Unknown);
+        assert_eq!(json!(engine.proactive_snapshot())["enabled"], false);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&approved_audio).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut current_audio = approved_audio.clone();
+        let fresh_scope = json!(engine.proactive_snapshot())["audio_scope"].clone();
+        current_audio["audio_consent"]["audience_generation"] = fresh_scope["audience_generation"].clone();
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&current_audio).send().await.unwrap().status(), StatusCode::OK);
         assert_eq!(engine.handle_ambient_voice_command("не вмешивайся"), Some("Фоновый режим выключен."));
         assert_eq!(json!(engine.proactive_snapshot())["enabled"], false);
         assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
+        // A bounded manual focus is an authenticated privacy restriction,
+        // not an activation of any speech path.
+        let focus_path = "/api/focus";
+        let initial: Value = request(reqwest::Method::GET, focus_path).send().await.unwrap().json().await.unwrap();
+        assert_eq!(initial["active"], false);
+        let focus_request = json!({
+            "enabled":true, "profile":initial["profile"], "engine":initial["engine"],
+            "route_generation":initial["route_generation"], "consent_ack":true, "ttl_minutes":30
+        });
+        assert_eq!(send(reqwest::Method::POST, focus_path).header("X-Jarvis","1").json(&focus_request).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(reqwest::Method::POST, focus_path).header(header::COOKIE,&cookie).json(&focus_request).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let mut stale_focus = focus_request.clone();
+        stale_focus["route_generation"] = json!(999999);
+        assert_eq!(request(reqwest::Method::POST, focus_path).json(&stale_focus).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut unbounded = focus_request.clone();
+        unbounded["ttl_minutes"] = json!(481);
+        assert_eq!(request(reqwest::Method::POST, focus_path).json(&unbounded).send().await.unwrap().status(), StatusCode::CONFLICT);
+
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&explicit).send().await.unwrap().status(), StatusCode::OK);
+        // Synthetic policy-only fixture: do not start a pilot task or mic.
+        engine.ambient_policy.lock().unwrap().enable_grant(crate::ambient_policy::EnableGrantRequest {
+            ttl_minutes:10, consent_ack:true, stt_provider:"synthetic".into(),
+        }, crate::engine::Engine::now_ms()).unwrap();
+        let epoch = engine.speech_generation();
+        let mic_muted = engine.mic.is_muted();
+        let focused = request(reqwest::Method::POST, focus_path).json(&focus_request).send().await.unwrap();
+        let focused_status = focused.status();
+        let focused: Value = focused.json().await.unwrap();
+        assert_eq!(focused_status, StatusCode::OK, "focus response: {focused}");
+        assert_eq!(focused["manual_focus"]["active"], true);
+        assert_eq!(focused["ambient"]["grant_active"], false);
+        assert_eq!(focused["proactive_events"]["enabled"], false);
+        assert_eq!(engine.speech_generation(), epoch, "foreground generation remains unchanged");
+        assert_eq!(engine.mic.is_muted(), mic_muted);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&explicit).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let blocked = request(reqwest::Method::POST, "/api/ambient/enable").json(&json!({
+            "silent_pilot":true,"ttl_minutes":10,"consent_ack":true,"stt_provider":"synthetic"
+        })).send().await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        assert!(blocked.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("Фокус"));
+        let ended: Value = request(reqwest::Method::POST, focus_path).json(&json!({"enabled":false})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(ended["manual_focus"]["active"], false);
+        assert_eq!(ended["ambient"]["grant_active"], false);
+        assert_eq!(ended["proactive_events"]["enabled"], false);
+
+        // A -> B -> A cannot revive a previous route-scoped focus.
+        assert_eq!(request(reqwest::Method::POST, focus_path).json(&focus_request).send().await.unwrap().status(), StatusCode::OK);
+        let original_engine = engine.store.with(|s| s.active_profile().engine);
+        engine.store.update::<std::io::Error>(|s| {
+            let active = s.active_profile().id;
+            s.profiles.iter_mut().find(|p| p.id == active).unwrap().engine = "synthetic-other".into();
+            Ok(())
+        }).unwrap();
+        engine.store.update::<std::io::Error>(|s| {
+            let active = s.active_profile().id;
+            s.profiles.iter_mut().find(|p| p.id == active).unwrap().engine = original_engine;
+            Ok(())
+        }).unwrap();
+        let changed: Value = request(reqwest::Method::GET, focus_path).send().await.unwrap().json().await.unwrap();
+        assert_eq!(changed["active"], false);
+        assert_eq!(request(reqwest::Method::POST, focus_path).json(&focus_request).send().await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
+        // Same displayed profile and engine, but old route-revision consent.
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&current_audio).send().await.unwrap().status(), StatusCode::CONFLICT);
+        current_audio["audio_consent"]["route_generation"] = json!(engine.proactive_snapshot())["audio_scope"]["route_generation"].clone();
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&current_audio).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&json!({"enabled":false})).send().await.unwrap().status(), StatusCode::OK);
         let w8 = request(reqwest::Method::GET, "/api/commitments").send().await.unwrap();
         assert_eq!(w8.status(), StatusCode::SERVICE_UNAVAILABLE);
         server.abort();

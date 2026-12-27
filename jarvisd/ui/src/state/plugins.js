@@ -282,8 +282,43 @@ export async function plEnable(id, on, then) {
   await act(null, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/enable`, { on }); await plLoad({ fresh: true, strict: true }); await then?.(); }, on ? "Плагин включён" : "Плагин выключен");
 }
 
-export async function plSave(btn, id, vals, then) {
-  await act(btn, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/settings`, vals); await plLoad({ fresh: true, strict: true }); await then?.(); }, "Сохранено");
+const SAVED_READBACK_WARNING = "Настройки сохранены, но не удалось обновить состояние.";
+
+// A successful write is final. A failed readback must never cause another POST.
+export async function plRefreshSaved(then, session = inventorySession) {
+  try {
+    if (session !== inventorySession) return false;
+    const revision = inventoryRevision + 1;
+    await plLoad({ fresh: true, strict: true });
+    if (session !== inventorySession) return false;
+    if (revision !== inventoryRevision) throw new Error("Состояние уже обновляется");
+    await then?.();
+    if (session !== inventorySession) return false;
+    return true;
+  } catch {
+    if (session === inventorySession) toast(SAVED_READBACK_WARNING, true);
+    return false;
+  }
+}
+
+export async function plSave(btn, id, vals, then, acknowledged) {
+  const session = inventorySession;
+  if (btn) btn.disabled = true;
+  try {
+    try {
+      await api("POST", `/api/plugins/${encodeURIComponent(id)}/settings`, vals);
+    } catch (error) {
+      if (session === inventorySession) toast(error.message, true);
+      return { acknowledged: false, refreshed: false };
+    }
+    if (session !== inventorySession) return { acknowledged: true, refreshed: false };
+    acknowledged?.();
+    const refreshed = await plRefreshSaved(then, session);
+    if (refreshed) toast("Сохранено");
+    return { acknowledged: true, refreshed };
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 export async function plRemove(btn, id, then) {

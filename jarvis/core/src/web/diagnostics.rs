@@ -104,6 +104,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "mic":{"online":eng.mic.online(), "delivery":eng.mic.delivery(), "muted":muted, "external":eng.mic.is_external_override(),
                    "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
             "vqe":vqe,
+            "voice_input":eng.mic.voice_input_diag(),
             "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
                     "ready":eng.listener.ready.load(Ordering::Relaxed),
                     "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),

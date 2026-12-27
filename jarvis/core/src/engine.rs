@@ -632,6 +632,7 @@ pub struct Engine {
     pub ambient_policy: Mutex<crate::ambient_policy::AmbientPolicy>,
     proactive_events: Mutex<crate::proactive_events::Events>,
     proactive_lease: Mutex<Option<crate::audio::IdlePlaybackLease>>,
+    manual_focus_control: Mutex<()>,
     pub(crate) ambient_pilot: Mutex<crate::ambient_pilot::Pilot>,
     pub(crate) commitment_lock: tokio::sync::Mutex<()>,
     pub ambient_speech: Mutex<crate::ambient_speech::AmbientSpeechController>,
@@ -696,6 +697,28 @@ fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
     if boost_db > 0 {
         session.feed(&boost(pcm, boost_db));
     } else {
+        session.feed(pcm);
+    }
+}
+
+// Quiet foreground path only: measure the very PCM offered to the provider,
+// after AEC and after AI boost. The playback gate/replayed audio stays excluded.
+fn feed_listening_voice(mic: &Mic, session: &Arc<dyn Session>, pcm: &[i16], boost_db: i64) {
+    if pcm.is_empty() {
+        return;
+    }
+    let identity = Arc::as_ptr(session) as *const () as usize;
+    let ticket = mic.voice_ticket().filter(|key| key.session == identity);
+    if boost_db > 0 {
+        let boosted = boost(pcm, boost_db);
+        if let Some(key) = ticket {
+            mic.record_voice_boost(key, boost_db, pcm, &boosted);
+        }
+        session.feed(&boosted);
+    } else {
+        if let Some(key) = ticket {
+            mic.record_voice_boost(key, boost_db, pcm, pcm);
+        }
         session.feed(pcm);
     }
 }
@@ -1289,6 +1312,7 @@ impl Engine {
             ambient_policy: Mutex::new(ambient_policy),
             proactive_events: Mutex::default(),
             proactive_lease: Mutex::default(),
+            manual_focus_control: Mutex::default(),
             ambient_pilot: Mutex::default(),
             commitment_lock: tokio::sync::Mutex::default(),
             ambient_speech: Mutex::new(crate::ambient_speech::AmbientSpeechController::new()),
@@ -1507,6 +1531,40 @@ impl Engine {
         }
     }
 
+    /// The Mic calls this without owning the engine state. Use try_lock on
+    /// dialogue/private state; contention loses only a metric, not PCM.
+    fn voice_calibration_probe(&self) -> crate::voice_telemetry::Probe {
+        use crate::voice_telemetry::{Key, Probe};
+        if self.mic.is_muted() || self.journal.is_private() {
+            return Probe::Inactive;
+        }
+        let (key, quiet) = {
+            let Ok(st) = self.st.try_lock() else { return Probe::Busy };
+            let Some(live) = st.live.as_ref() else { return Probe::Inactive };
+            if st.aborted || st.holding || !live.confirms_barge_in_before_cloud()
+                || live.dialog().close_requested() || live.dialog().stop_requested() {
+                return Probe::Inactive;
+            }
+            let key = Key {
+                epoch: self.speech_generation(),
+                session: Arc::as_ptr(live) as *const () as usize,
+                gain_db: self.store.mic_gain_db(),
+                boost_db: self.store.mic_boost_db(),
+            };
+            let quiet = !st.echo.muted(Instant::now())
+                && !live.dialog().followups_blocked()
+                && !live.dialog().close_after_reply_requested();
+            (key, quiet)
+        };
+        let Ok(private) = self.private_session.try_lock() else { return Probe::Busy };
+        if private.is_active() || self.journal.is_private() {
+            return Probe::Inactive;
+        }
+        drop(private);
+        let sampling = quiet && !self.saying.load(Ordering::Relaxed) && self.mic.voice_environment_quiet();
+        Probe::Active {key,sampling}
+    }
+
     /// Не содержащие речи счётчики передачи начального буфера (для диагностики issue #35).
     pub fn initial_audio_diag(&self) -> serde_json::Value {
         self.initial_audio.lock().unwrap().to_json()
@@ -1687,6 +1745,10 @@ impl Engine {
                 }
             }
         });
+        let engine = Arc::downgrade(self);
+        self.mic.set_voice_probe(Box::new(move || {
+            engine.upgrade().map_or(crate::voice_telemetry::Probe::Inactive, |e| e.voice_calibration_probe())
+        }));
         let e = self.clone();
         let training = crate::training_io::AudioBatch::channel(&self.rt, self.host.clone());
         std::thread::Builder::new()
@@ -1819,6 +1881,14 @@ impl Engine {
                             );
                         }
                     }
+                    // Update the acoustic environment on the engine thread, not
+                    // from the Mic's pre-gain probe (the music/call/timer locks
+                    // must not delay VQE packet delivery).
+                    e.mic.set_voice_environment_quiet(
+                        live.as_ref().is_some_and(|s| s.confirms_barge_in_before_cloud())
+                            && !mic_muted && !muted_input && !proc_stats.echo_active && !e.music_playing()
+                            && !e.timers.is_ringing() && !crate::multiroom::house::in_call()
+                    );
                     let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
                         &clean
                     } else {
@@ -2123,7 +2193,11 @@ impl Engine {
                                         s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
                                     );
                                 }
-                                feed_voice(&*live, &clean, boost_db);
+                                if !echo {
+                                    feed_listening_voice(&e.mic, &live, &clean, boost_db);
+                                } else {
+                                    feed_voice(&*live, &clean, boost_db);
+                                }
                             }
                         }
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
@@ -5695,16 +5769,60 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    fn proactive_scope(&self) -> (String, String, u64, bool) {
-        let (profile, engine, generation) = self.store.active_route_scope();
-        (profile, engine, generation, self.is_private_mode())
+    pub(crate) fn manual_focus_snapshot(&self) -> crate::manual_focus::Snapshot {
+        let mut policy = self.ambient_policy.lock().unwrap();
+        let route = self.store.active_route_scope();
+        policy.manual_focus.snapshot(&route, Instant::now())
+    }
+
+    pub(crate) fn manual_focus_active(&self) -> bool {
+        self.manual_focus_snapshot().active
+    }
+
+    pub(crate) fn set_manual_focus(
+        &self, enabled: bool, expected_profile: Option<&str>, expected_engine: Option<&str>,
+        expected_generation: Option<u64>, acknowledge: bool, minutes: u32,
+    ) -> Result<crate::manual_focus::Snapshot, &'static str> {
+        let _transition = self.manual_focus_control.lock().unwrap();
+        if enabled {
+            // Atomically block new ambient grants and invalidate stale candidates.
+            // No foreground state, speech epoch, timers, music or mic setting changes.
+            let mut policy = self.ambient_policy.lock().unwrap();
+            let route = self.store.active_route_scope();
+            policy.manual_focus.activate(&route, expected_profile, expected_engine, expected_generation,
+                acknowledge, minutes, Instant::now(), Self::now_ms())?;
+            policy.stop_and_revoke();
+            drop(policy);
+            // Existing cancellation only detaches the ambient subscriber and
+            // interrupts its own candidate/guarded idle PCM, never starts audio.
+            self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+            self.revoke_proactive_events();
+        } else {
+            // Never restore a previous ambient/proactive grant on stop.
+            self.ambient_policy.lock().unwrap().manual_focus.clear();
+        }
+        let snapshot = self.manual_focus_snapshot();
+        if enabled && !snapshot.active {
+            return Err("Профиль изменился; фон остановлен. Повторите выбор фокуса.");
+        }
+        Ok(snapshot)
+    }
+
+    fn proactive_scope(&self) -> (String, String, u64, u64, bool, bool) {
+        let (route, audience_generation, focused) = {
+            let mut policy = self.ambient_policy.lock().unwrap();
+            let route = self.store.active_route_scope();
+            let focused = policy.manual_focus.snapshot(&route, Instant::now()).active;
+            (route, policy.audience_generation(), focused)
+        };
+        (route.0, route.1, route.2, audience_generation, self.is_private_mode(), focused)
     }
 
     pub(crate) fn proactive_snapshot(&self) -> crate::proactive_events::Snapshot {
-        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
-        events.synchronize(&profile, &engine, generation, private, Instant::now());
-        events.snapshot()
+        let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
+        events.synchronize(&profile, &engine, generation, audience, private || focused, Instant::now());
+        events.snapshot_for(generation, audience)
     }
 
     pub(crate) fn set_proactive_events(
@@ -5712,26 +5830,30 @@ impl Engine {
         consent: bool, minutes: u32, audio_consent: Option<crate::proactive_events::AudioConsent>,
     ) -> Result<crate::proactive_events::Snapshot, &'static str> {
         if !enabled {
-            return Ok(self.revoke_proactive_events());
+            self.revoke_proactive_events();
+            return Ok(self.proactive_snapshot());
         }
-        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
+        let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
         let now = Instant::now();
-        events.synchronize(&profile, &engine, generation, private, now);
+        events.synchronize(&profile, &engine, generation, audience, private || focused, now);
+        if focused {
+            return Err("Фокус активен. Завершите паузу перед новым разрешением.");
+        }
         if private || expected_profile != Some(profile.as_str())
             || (audio_consent.is_some() && expected_engine != Some(engine.as_str()))
         {
             return Err("Профиль сменился или включён приватный режим. Повторите подтверждение.");
         }
-        events.enable(&profile, &engine, generation, consent, minutes, now, Self::now_ms(), audio_consent)?;
-        Ok(events.snapshot())
+        events.enable(&profile, &engine, generation, audience, consent, minutes, now, Self::now_ms(), audio_consent)?;
+        Ok(events.snapshot_for(generation, audience))
     }
 
     fn observe_proactive_voice(&self, profile_id: &str, observed_engine: &str, success: bool) {
-        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
+        let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
         let now = Instant::now();
-        events.synchronize(&profile, &engine, generation, private, now);
+        events.synchronize(&profile, &engine, generation, audience, private || focused, now);
         events.voice(profile_id, observed_engine, success, now, Self::now_ms());
     }
 
@@ -5743,11 +5865,11 @@ impl Engine {
             loop {
                 tick.tick().await;
                 let Some(e) = weak.upgrade() else { return };
-                let (profile, engine, generation, private) = e.proactive_scope();
                 let ticket = {
                     let mut events = e.proactive_events.lock().unwrap();
+                    let (profile, engine, generation, audience, private, focused) = e.proactive_scope();
                     let now = Instant::now();
-                    events.synchronize(&profile, &engine, generation, private, now);
+                    events.synchronize(&profile, &engine, generation, audience, private || focused, now);
                     if events.enabled() && !crate::plugin_voice::RESERVED.contains(&engine.as_str()) {
                         // Metadata only: never a provider RPC or connection probe.
                         events.runtime(e.host.supports_realtime(&engine), now, Self::now_ms());
@@ -5770,6 +5892,14 @@ impl Engine {
         events.snapshot()
     }
 
+    fn revoke_proactive_audio_consent(&self) {
+        let mut events = self.proactive_events.lock().unwrap();
+        events.revoke_audible();
+        if let Some(lease) = self.proactive_lease.lock().unwrap().take() {
+            self.player.interrupt_idle(lease);
+        }
+    }
+
     fn cancel_proactive_audio(&self) {
         let mut events = self.proactive_events.lock().unwrap();
         events.cancel_audio();
@@ -5789,6 +5919,7 @@ impl Engine {
         { return false; }
         let policy = self.ambient_policy.lock().unwrap();
         !policy.silencers.focus
+            && !policy.manual_focus.active_at(Instant::now())
             && !policy.grant.is_active(Self::now_ms())
             && policy.audience != crate::ambient_policy::Audience::Guest
     }
@@ -5831,10 +5962,10 @@ impl Engine {
                 break;
             }
             {
-                let (profile, engine, generation, private) = self.proactive_scope();
                 let mut events = self.proactive_events.lock().unwrap();
+                let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
                 let now = Instant::now();
-                events.synchronize(&profile, &engine, generation, private, now);
+                events.synchronize(&profile, &engine, generation, audience, private || focused, now);
                 if self.speech_generation() != epoch || !events.audio_current(ticket, now)
                     || self.player.write_idle(lease, chunk).is_err()
                 {
@@ -5856,9 +5987,9 @@ impl Engine {
         if completed && self.proactive_audio_allowed(epoch, true) {
             let _ = self.player.finish_idle_guarded(lease, Duration::from_secs(1), || {
                 if !self.proactive_audio_allowed(epoch, true) { return false; }
-                let (profile, engine, generation, private) = self.proactive_scope();
                 let mut events = self.proactive_events.lock().unwrap();
-                events.synchronize(&profile, &engine, generation, private, Instant::now());
+                let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
+                events.synchronize(&profile, &engine, generation, audience, private || focused, Instant::now());
                 events.audio_current(ticket, Instant::now())
             });
         } else {
@@ -5915,6 +6046,9 @@ impl Engine {
             prev
         };
         if prev != next {
+            // Public words still need consent for the current audience. Do not
+            // let A -> guest -> A restore an old audible grant between ticks.
+            self.revoke_proactive_audio_consent();
             let _ = self
                 .ambient_speech
                 .lock()
@@ -6003,7 +6137,7 @@ impl Engine {
             mic_muted: self.mic.is_muted() || pol.silencers.muted,
             dnd: self.store.with(|s| s.dnd()) || pol.silencers.dnd,
             night_mode: self.store.is_night() || pol.silencers.night_pause,
-            focus: pol.silencers.focus,
+            focus: pol.silencers.focus || pol.manual_focus.active_at(Instant::now()),
             call_active: crate::multiroom::house::on_call() || pol.silencers.in_call,
             private_mode: self.is_private_mode() || pol.silencers.private_mode,
             dialog_active: self.dialog_active() || pol.silencers.active_dialog,
@@ -7003,6 +7137,7 @@ impl Engine {
             }
             (sess, cue)
         };
+        self.mic.clear_voice_telemetry();
         if cancel_cue { self.cancel_cue(); }
         if let Some(sess) = sess {
             log::info!("Джарвис: разговор прерван ({reason})");

@@ -19,12 +19,47 @@ use std::{
 };
 
 pub const MIC_RATE: u32 = 16000;
+use crate::voice_telemetry::{Advice, Key as VoiceKey, Levels, Probe, Tracker as VoiceTracker};
 
 pub type Frame = Arc<[i16]>;
 
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn serialize_voice_diag(snapshot: Option<crate::voice_telemetry::Snapshot>) -> serde_json::Value {
+    use serde_json::json;
+    let Some(s) = snapshot else { return serde_json::Value::Null };
+    let level = |v: Levels| json!({
+        "samples": v.samples,
+        "peak": v.peak,
+        "rms": v.rms(),
+        "knee_samples": v.knee_samples,
+        "near_clip_samples": v.near_clip_samples,
+        "rail_samples": v.rail_samples,
+        "energetic_samples": v.energetic_samples,
+    });
+    let (advice, suggested_db) = match s.advice {
+        Advice::Insufficient => ("insufficient_signal", None),
+        Advice::AlreadyHighAtVqe => ("vqe_input_high", None),
+        Advice::LowerGlobal(db) => ("lower_global_gain", Some(db)),
+        Advice::LowerBoost(db) => ("lower_ai_boost", Some(db)),
+        Advice::BoostAtMinimum => ("ai_boost_at_minimum", None),
+        Advice::AecOutputHigh => ("aec_output_high", None),
+        Advice::NoCompressionEvidence => ("no_compression_evidence", None),
+    };
+    json!({
+        "scope": "foreground_listening_only",
+        "sampling": s.sampling,
+        "global_gain_db": s.gain_db,
+        "ai_boost_db": s.boost_db,
+        "vqe_input": level(s.stages.vqe_input),
+        "global_gain_output": level(s.stages.global_gain_output),
+        "aec_output": level(s.stages.aec_output),
+        "provider_input": level(s.stages.provider_input),
+        "advice": {"code": advice, "suggested_db": suggested_db, "manual_test_required": true}
+    })
 }
 
 /// Микрофон: датаграммы PCM s16le 16 кГц от vqe_tap.so, раздаются подписчикам.
@@ -39,6 +74,10 @@ pub struct Mic {
     external_until: AtomicU64,
     bt_changed: AtomicU64,
     last_signal: AtomicU64,
+    // Optional weak foreground-session probe; no extra mic subscription or audio storage.
+    voice_probe: OnceLock<Box<dyn Fn() -> Probe + Send + Sync>>,
+    voice_telemetry: Mutex<VoiceTracker>,
+    voice_environment_ok: AtomicBool,
     /// Общее усиление (дБ) для всех подписчиков: слово, ИИ, записи для обучения.
     pub gain_db: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -56,13 +95,62 @@ impl Mic {
             external_until: AtomicU64::new(0),
             bt_changed: AtomicU64::new(0),
             last_signal: AtomicU64::new(0),
+            voice_probe: OnceLock::new(),
+            voice_telemetry: Mutex::default(),
+            voice_environment_ok: AtomicBool::new(false),
             gain_db,
         })
     }
 
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::Release);
+        if m {
+            self.clear_voice_telemetry();
+        }
         crate::vqe_ctl::set_mute(m);
+    }
+
+    pub(crate) fn set_voice_probe(&self, probe: Box<dyn Fn() -> Probe + Send + Sync>) {
+        let _ = self.voice_probe.set(probe);
+    }
+
+    fn voice_probe(&self) -> Probe {
+        if self.is_muted() {
+            Probe::Inactive
+        } else {
+            self.voice_probe.get().map_or(Probe::Inactive, |probe| probe())
+        }
+    }
+
+    pub(crate) fn clear_voice_telemetry(&self) {
+        self.voice_environment_ok.store(false, Ordering::Release);
+        self.voice_telemetry.lock().unwrap().clear();
+    }
+
+    pub(crate) fn set_voice_environment_quiet(&self, quiet: bool) {
+        self.voice_environment_ok.store(quiet, Ordering::Release);
+    }
+
+    pub(crate) fn voice_environment_quiet(&self) -> bool {
+        self.voice_environment_ok.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn voice_ticket(&self) -> Option<VoiceKey> {
+        if self.voice_probe.get().is_none() {
+            return None;
+        }
+        self.voice_telemetry.try_lock().ok()?.ticket(self.voice_probe())
+    }
+
+    pub(crate) fn record_voice_boost(&self, key: VoiceKey, db: i64, before: &[i16], after: &[i16]) {
+        let (before, after) = (Levels::from(before), Levels::from(after));
+        if let Ok(mut tracker) = self.voice_telemetry.try_lock() {
+            tracker.record_boost(self.voice_probe(), key, db, before, after);
+        }
+    }
+
+    pub(crate) fn voice_input_diag(&self) -> serde_json::Value {
+        serialize_voice_diag(self.voice_telemetry.lock().unwrap().snapshot(self.voice_probe()))
     }
 
     pub fn is_muted(&self) -> bool {
@@ -219,7 +307,16 @@ impl Mic {
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
         } else {
-            gain_pcm(&mut pcm, (self.gain_db)());
+            let gain = (self.gain_db)();
+            let ticket = self.voice_ticket();
+            let before = ticket.map(|key| (key, Levels::from(&pcm)));
+            gain_pcm(&mut pcm, gain);
+            if let Some((key, before)) = before {
+                let after = Levels::from(&pcm);
+                if let Ok(mut tracker) = self.voice_telemetry.try_lock() {
+                    tracker.record_gain(self.voice_probe(), key, gain, before, after);
+                }
+            }
         }
         let f: Frame = pcm.into();
         self.seen.store(now_ms(), Ordering::Relaxed);
@@ -1292,6 +1389,41 @@ mod tests {
         assert_eq!(m.take(160).unwrap(), (packet(8), false));
         assert_eq!(m.take(160).unwrap(), (packet(9), false));
         assert!(m.take(160).is_none());
+    }
+
+    #[test]
+    fn foreground_voice_diagnostic_only_emits_numeric_stats_and_allowlisted_advice() {
+        use crate::voice_telemetry::{Key, Probe};
+        let mic = super::Mic::new(std::path::PathBuf::from("unused-synthetic-mic"), Box::new(|| 12));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active_probe = active.clone();
+        let key = Key {epoch: 777, session: 998877, gain_db: 12, boost_db: 10};
+        mic.set_voice_probe(Box::new(move || {
+            if active_probe.load(std::sync::atomic::Ordering::Acquire) {
+                Probe::Active {key,sampling: true}
+            } else {
+                Probe::Inactive
+            }
+        }));
+        mic.publish(vec![100, -500, 300]);
+        let result = mic.voice_input_diag();
+        assert_eq!(result["vqe_input"]["samples"], 3);
+        assert_eq!(result["vqe_input"]["peak"], 500);
+        assert_eq!(result["global_gain_output"]["samples"], 3);
+        assert_eq!(result["provider_input"]["samples"], 0);
+        assert_eq!(result["advice"]["manual_test_required"], true);
+        let keys: std::collections::BTreeSet<_> = result.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["scope", "sampling", "global_gain_db", "ai_boost_db", "vqe_input", "global_gain_output",
+                          "aec_output", "provider_input", "advice"].into_iter().collect());
+        for stage in ["vqe_input","global_gain_output","aec_output","provider_input"] {
+            let keys: std::collections::BTreeSet<_> = result[stage].as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["samples","peak","rms","knee_samples","near_clip_samples","rail_samples","energetic_samples"].into_iter().collect());
+        }
+        active.store(false, std::sync::atomic::Ordering::Release);
+        assert!(mic.voice_input_diag().is_null());
+        mic.publish(vec![32745; 160]); // idle audio remains unmetered
+        active.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(mic.voice_input_diag()["vqe_input"]["samples"], 0);
     }
 
     #[test]

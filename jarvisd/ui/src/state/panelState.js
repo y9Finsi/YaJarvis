@@ -70,6 +70,22 @@ export function acceptProactiveEvents(result) {
   return true;
 }
 
+// A focus transition revokes existing grants. Publish all three snapshots
+// together and ignore a journal/state request that started before the result.
+export function acceptManualFocusState(result) {
+  if (!S || result?.ok !== true || S.capabilities?.manual_focus?.version !== "1.0" ||
+      typeof result.manual_focus?.active !== "boolean" ||
+      typeof result.ambient?.grant_active !== "boolean" ||
+      typeof result.proactive_events?.enabled !== "boolean") return false;
+  reloadApplied = ++reloadRequest;
+  stateRevision++;
+  S.manual_focus = result.manual_focus;
+  S.ambient = result.ambient;
+  S.proactive_events = result.proactive_events;
+  speaker.set({ ...S });
+  return true;
+}
+
 export async function readJournal(signal) {
   const revision = stateRevision;
   const request = ++journalRequest;
@@ -109,7 +125,7 @@ export async function readJournal(signal) {
   }
   // Existing authenticated journal poll supplies only redacted mode snapshots.
   // Older cores omit them; no second timer or read request is added.
-  for (const key of ["ambient", "private_mode", "proactive_events"]) {
+  for (const key of ["ambient", "private_mode", "proactive_events", "manual_focus"]) {
     if (S.capabilities?.[key]?.version !== "1.0") continue;
     const snapshot = data[key];
     if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) &&

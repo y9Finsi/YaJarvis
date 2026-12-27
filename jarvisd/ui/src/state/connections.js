@@ -6,7 +6,7 @@ import { tick } from "svelte";
 import { act, api, plural, toast } from "#helpers/core.js";
 import { S, reload } from "./panelState.js";
 import { PL, pluginInventory, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
-  plRemove, plRepo, plSave, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload, plWarned } from "./plugins.js";
+  plRemove, plRepo, plSave, plRefreshSaved, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload, plWarned } from "./plugins.js";
 
 const CONN = { open: "", net: {}, tab: "svc" };
 let connectionView;
@@ -371,10 +371,8 @@ export function updateConnectionPlugin(id, button) {
   return plUpdate(button, id, () => refreshConnectionState(view));
 }
 
-export function saveConnectionPlugin(id, values, button, saved) {
-  const view = connectionView;
-  return plSave(button, id, values, async () => {
-    saved();
+function refreshSavedPluginView(view) {
+  return async () => {
     await refreshConnectionState(view);
     if (view && connectionView === view) {
       clearTimeout(view.pluginRefresh);
@@ -384,7 +382,15 @@ export function saveConnectionPlugin(id, values, button, saved) {
         if (connectionView === view) drawConns();
       }, 1500);
     }
-  });
+  };
+}
+
+export function saveConnectionPlugin(id, values, button, acknowledged) {
+  return plSave(button, id, values, refreshSavedPluginView(connectionView), acknowledged);
+}
+
+export function refreshConnectionPluginSettings() {
+  return plRefreshSaved(refreshSavedPluginView(connectionView));
 }
 
 async function refreshConnectionState(view) {

@@ -36,6 +36,7 @@
   let ambient = $derived(state?.ambient);
   let silentPilot = $derived(isSilentPilot(state));
   let running = $derived(isAmbientActive(state));
+  let focused = $derived(state?.manual_focus?.active === true);
   let sttOptions = $derived(ambientSttOptions(state));
   let activeSttLabel = $derived(sttOptions.find((p) => p.id === ambient?.stt_provider)?.name || ambient?.stt_provider || "не указан");
   let explicitPauseReason = $derived(
@@ -88,7 +89,7 @@
 
   let consentRouteFingerprint;
   $effect(() => {
-    const next = JSON.stringify([sttRoute?.id, sttRoute?.destination, savedVoskEndpoint]);
+    const next = JSON.stringify([sttRoute?.id, sttRoute?.destination, savedVoskEndpoint, focused]);
     if (consentRouteFingerprint !== next) {
       consentRouteFingerprint = next;
       consentAck = false;
@@ -159,7 +160,7 @@
   }
 
   async function handleEnable() {
-    if (!supported || running || busy) return;
+    if (!supported || running || busy || focused) return;
     busy = true;
     try {
       if (voskChanged || voskInvalid || voskSetupError) throw new Error("Сохраните или отмените настройку Vosk перед выдачей согласия.");
@@ -295,6 +296,8 @@
         <div class="q-section-actions">
           <button type="button" class="q-btn danger" disabled={busy || $ambientStopPending} onclick={handleStop}>Остановить</button>
         </div>
+      {:else if focused}
+        <p class="q-small">Фокус активен. Завершите паузу и заново подтвердите согласие для включения фонового режима.</p>
       {:else if sttOptions.length > 0}
         <div class="q-field-row">
           <label for="q-amb-stt">Куда передаётся речь (STT)</label>

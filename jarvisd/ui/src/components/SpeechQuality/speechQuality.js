@@ -54,3 +54,54 @@ export function measurement(value, unit = "") {
   const n = count(value);
   return n === null ? "Нет измерения" : n.toLocaleString("ru-RU") + (unit ? " " + unit : "");
 }
+
+const VOICE_STAGES = [
+  ["vqe_input", "Вход Джарвиса (VQE)"],
+  ["global_gain_output", "После общего усиления"],
+  ["aec_output", "После обработки эха (AEC)"],
+  ["provider_input", "Перед голосовым провайдером"],
+];
+
+function amplitude(value) {
+  return typeof value === "number" && Number.isFinite(value) &&
+    value >= 0 && value <= 32768 ? value : null;
+}
+
+function readVoiceStage(value) {
+  const samples = count(value?.samples);
+  if (samples === null || samples === 0) return null;
+  const near = count(value.near_clip_samples);
+  const peak = count(value.peak);
+  return {
+    samples,
+    peak: peak !== null && peak <= 32768 ? peak : null,
+    rms: amplitude(value.rms),
+    nearClipSamples: near !== null && near <= samples ? near : null,
+  };
+}
+
+// The hardware endpoint contains other status fields. Only allowlisted
+// foreground voice aggregates reach the view; never copy the whole response.
+export function readVoiceInput(hardware) {
+  const voice = hardware?.voice_input;
+  if (!object(voice) || voice.scope !== "foreground_listening_only") return null;
+  const stages = VOICE_STAGES.map(([key, label]) => ({
+    key, label, level: readVoiceStage(voice[key]),
+  }));
+  return {
+    sampling: flag(voice.sampling),
+    gainDb: Number.isSafeInteger(voice.global_gain_db) ? voice.global_gain_db : null,
+    boostDb: Number.isSafeInteger(voice.ai_boost_db) ? voice.ai_boost_db : null,
+    stages,
+    measured: stages.some((stage) => stage.level !== null),
+  };
+}
+
+export function amplitudeMeasurement(value) {
+  const n = amplitude(value);
+  return n === null ? "Нет измерения" : n.toLocaleString("ru-RU", {maximumFractionDigits: 1});
+}
+
+export function gainMeasurement(value) {
+  return Number.isSafeInteger(value) ? value.toLocaleString("ru-RU") + " дБ" : "Нет измерения";
+}

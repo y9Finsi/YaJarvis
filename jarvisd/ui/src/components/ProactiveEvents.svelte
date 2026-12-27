@@ -1,4 +1,5 @@
 <script>
+  import ManualFocus from "./ManualFocus.svelte";
   import { api, toast } from "#helpers/core.js";
   import { acceptProactiveEvents, speaker } from "#state/panelState.js";
   let { compact = false, inBar = false } = $props();
@@ -7,12 +8,15 @@
   let supported = $derived(cap?.version === "1.0" && cap.available === true && cap.uses_microphone === false);
   let snapshot = $derived(state?.proactive_events);
   let active = $derived(snapshot?.enabled === true);
+  let focused = $derived(state?.manual_focus?.active === true);
   let profile = $derived(state?.active || "");
   let engine = $derived(state?.profiles?.find(p => p.id === profile)?.engine || "");
   let catalog = $derived(cap?.audio_catalog);
   let fixedPhrases = $derived(Array.isArray(catalog?.phrases) ? catalog.phrases : []);
-  let canApproveAudio = $derived(cap?.audible === true && !!engine && !!catalog?.revision && fixedPhrases.length > 0);
-  let approvalScope = $derived(JSON.stringify([profile, engine, catalog?.revision]));
+  let audioScope = $derived(snapshot?.audio_scope);
+  let canApproveAudio = $derived(cap?.audible === true && !!profile && typeof engine === "string" && !!catalog?.revision && fixedPhrases.length > 0
+    && Number.isSafeInteger(audioScope?.route_generation) && Number.isSafeInteger(audioScope?.audience_generation));
+  let approvalScope = $derived(JSON.stringify([profile, engine, catalog?.revision, audioScope?.route_generation, audioScope?.audience_generation, focused]));
   let busy = $state(false);
   let error = $state("");
   let minutes = $state(60);
@@ -32,10 +36,12 @@
   };
   let line = $derived(eventLabels[snapshot?.last_event?.kind] || "");
   async function toggle(enabled) {
-    if (busy || (enabled && (!supported || !profile || (phrases.length > 0 &&
+    if (busy || (enabled && (focused || !supported || !profile || (phrases.length > 0 &&
         (!canApproveAudio || !publicAck || selectedScope !== approvalScope))))) return;
     const consent = phrases.length > 0
-      ? { engine, audio_consent: { public_ack: publicAck, catalog_revision: catalog?.revision, phrases: [...phrases] } }
+      ? { engine, audio_consent: { public_ack: publicAck, catalog_revision: catalog?.revision,
+          route_generation: audioScope?.route_generation, audience_generation: audioScope?.audience_generation,
+          phrases: [...phrases] } }
       : {};
     busy = true;
     error = "";
@@ -54,6 +60,7 @@
   }
 </script>
 
+<ManualFocus {compact} {inBar} />
 {#if (supported && (!compact || active)) || (inBar && active)}
   <section class="proactive-events" class:proactive-bar={inBar} aria-label="События без фонового микрофона">
     {#if !compact}<h2>События без фонового микрофона</h2>{/if}
@@ -68,10 +75,10 @@
       {#if snapshot?.audible && !compact && Array.isArray(snapshot.approved_phrases)}
         <small>Разрешено: {fixedPhrases.filter(p => snapshot.approved_phrases.includes(p.id)).map(p => `«${p.text}»`).join(" ")}</small>
       {/if}
-      <button type="button" class={inBar ? "q-btn" : "btn"} title={inBar ? line || "Фоновые события без микрофона" : undefined} disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
+      <button type="button" class={inBar ? "q-btn" : "btn q-btn"} title={inBar ? line || "Фоновые события без микрофона" : undefined} disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
     {:else if !compact}
       <label class="period"><span>Срок</span>
-        <select bind:value={minutes} disabled={busy}>
+        <select class="q-input" bind:value={minutes} disabled={busy}>
           <option value={30}>30 минут</option><option value={60}>1 час</option>
           <option value={120}>2 часа</option><option value={480}>8 часов</option>
         </select>
@@ -87,9 +94,9 @@
           <label><input type="checkbox" bind:checked={publicAck} disabled={busy} /> <span>Разрешаю только выбранные фразы. Все присутствующие согласны их слышать.</span></label>
         {/if}
       {/if}
-      <button type="button" class="btn" disabled={busy || !profile || (phrases.length > 0 && !publicAck)} onclick={() => toggle(true)}>Разрешить отслеживание событий</button>
+      <button type="button" class="btn q-btn" disabled={busy || focused || !profile || (phrases.length > 0 && !publicAck)} onclick={() => toggle(true)}>Разрешить отслеживание событий</button>
     {/if}
-    {#if error}<p role="alert">{error}</p>{/if}
+    {#if error}<p class="err" role="alert">{error}</p>{/if}
   </section>
 {/if}
 

@@ -113,6 +113,21 @@
     if (!working) editor = null;
   }
 
+  function editorKeys(form) {
+    form.addEventListener("keydown", editorKeydown);
+    return { destroy: () => form.removeEventListener("keydown", editorKeydown) };
+  }
+
+  function editorKeydown(event) {
+    // Listen only on the active editor's own form, never on a global window:
+    // Escape in the pins/search dialog must not close an editor behind it.
+    if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+    event.preventDefault();
+    if (!editor || working) return;
+    if (memoryDraftChanged("", editor, draft) && !confirm(QUESTION)) return;
+    cancelEdit();
+  }
+
   function save(path, body, message, afterSave) {
     void run(async () => {
       const next = await api("PUT", path, scopedMemoryBody(profileScope, body), { signal });
@@ -227,8 +242,6 @@
   }
 </script>
 
-<svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
-
 <header class="ph"><h1>Память</h1>
   <p class="sub">{settings.separate ? (profileName ? `Память ассистента «${profileName}».` : "Память отдельного ассистента.") : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p>
 </header>
@@ -304,7 +317,7 @@
     <div class="sec-b">
       {#each facts as fact, index}
         {#if editor?.kind === "fact" && editor.key === index}
-          <form class={["f", styles.fact]} onsubmit={(event) => saveFact(event, index)}>
+          <form class={["f", styles.fact]} onsubmit={(event) => saveFact(event, index)} use:editorKeys>
             <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}>
             <span class="ctl">
               <button class="btn ghost" type="button" onclick={cancelEdit} disabled={working}>Отмена</button>
@@ -336,7 +349,7 @@
     <div class="sec-h"><h2>Конспект недавних разговоров</h2><p>{memory.summary_at ? "Обновлён " + summaryFormat.format(memory.summary_at * 1000) + "." : "Кто что сказал и когда — сжато."}</p></div>
     <div class="sec-b">
       {#if editor?.kind === "summary"}
-        <form class={styles.editText} onsubmit={saveSummary}>
+        <form class={styles.editText} onsubmit={saveSummary} use:editorKeys>
           <textarea rows="10" aria-label="Конспект" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}></textarea>
           {@render editorActions()}
         </form>
@@ -367,7 +380,7 @@
       <div class="sec-b">
         {#each chronicle as item (item.month)}
           {#if editor?.kind === "month" && editor.key === item.month}
-            <form class={styles.month} onsubmit={(event) => saveMonth(event, item.month)}>
+            <form class={styles.month} onsubmit={(event) => saveMonth(event, item.month)} use:editorKeys>
               <div class={styles.monthHeading}><b>{item.label}</b></div>
               <div class={styles.editText}>
                 <textarea rows="8" aria-label="Текст летописи" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}></textarea>

@@ -61,3 +61,18 @@
   font-size: 12px;
   line-height: 16px;
 }
+
+:global(.qview) .wakeItem.disabled,
+:global(.q-settings-overlay) .wakeItem.disabled {
+  opacity: 1;
+}
+
+:global(.qview) .wakeItem.disabled .wakeTitle,
+:global(.q-settings-overlay) .wakeItem.disabled .wakeTitle {
+  color: var(--q-muted);
+}
+
+:global(.qview) .wakeItem.disabled .wakeNote,
+:global(.q-settings-overlay) .wakeItem.disabled .wakeNote {
+  color: var(--q-text-2);
+}

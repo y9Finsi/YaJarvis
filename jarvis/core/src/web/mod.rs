@@ -888,6 +888,8 @@ pub fn empty(code: StatusCode) -> Response {
 struct ProactiveEventsRequest {
     enabled: bool,
     profile: Option<String>,
+    engine: Option<String>,
+    audio_consent: Option<crate::proactive_events::AudioConsent>,
     #[serde(default)]
     consent_ack: bool,
     #[serde(default)]
@@ -903,8 +905,12 @@ async fn proactive_events(
     if body.enabled && !local_ip(peer.ip()) {
         return reply(StatusCode::FORBIDDEN, json!({"error":"Согласие доступно только из домашней сети."}));
     }
+    if body.enabled && body.audible {
+        return reply(StatusCode::CONFLICT, json!({"error":"Обновите панель и отдельно подтвердите точные голосовые фразы."}));
+    }
     match app.engine.set_proactive_events(
-        body.enabled, body.profile.as_deref(), body.consent_ack, body.ttl_minutes, body.audible,
+        body.enabled, body.profile.as_deref(), body.engine.as_deref(),
+        body.consent_ack, body.ttl_minutes, body.audio_consent,
     ) {
         Ok(snapshot) => reply(StatusCode::OK, json!({"ok":true,"proactive_events":snapshot})),
         Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
@@ -1067,8 +1073,17 @@ async fn ambient_feedback(State(app): State<App>, Json(body): Json<Value>) -> Re
     ok()
 }
 
-async fn commitments_list(State(app): State<App>) -> Response {
-    match crate::commitments::panel(&app.engine, json!({"action":"list"}), false).await {
+#[derive(serde::Deserialize)]
+struct CommitmentsListQuery {
+    profile: Option<String>,
+}
+
+async fn commitments_list(
+    State(app): State<App>, axum::extract::Query(query): axum::extract::Query<CommitmentsListQuery>,
+) -> Response {
+    let mut body = json!({"action":"list"});
+    if let Some(profile) = query.profile { body["expected_profile"] = json!(profile); }
+    match crate::commitments::panel(&app.engine, body, false).await {
         Ok(result) => reply(StatusCode::OK, result),
         Err(error) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error})),
     }
@@ -1179,6 +1194,28 @@ mod tests {
         let mut foreign_profile = explicit.clone();
         foreign_profile["profile"] = json!("foreign-fixture");
         assert_eq!(request(reqwest::Method::POST, events_path).json(&foreign_profile).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut legacy_audio = explicit.clone();
+        legacy_audio["audible"] = json!(true);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&legacy_audio).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut approved_audio = explicit.clone();
+        approved_audio["engine"] = json!(engine.store.with(|s| s.active_profile().engine));
+        let catalog = json!(crate::proactive_events::audio_catalog());
+        approved_audio["audio_consent"] = json!({
+            "catalog_revision": catalog["revision"], "public_ack": true,
+            "phrases": ["voice_reply_failed"]
+        });
+        let mut stale_catalog = approved_audio.clone();
+        stale_catalog["audio_consent"]["catalog_revision"] = json!("stale");
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&stale_catalog).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut stale_engine = approved_audio.clone();
+        stale_engine["engine"] = json!("changed-engine");
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&stale_engine).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut arbitrary_phrase = approved_audio.clone();
+        arbitrary_phrase["audio_consent"]["phrases"] = json!(["произнеси текст"]);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&arbitrary_phrase).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let mut missing_audience_ack = approved_audio.clone();
+        missing_audience_ack["audio_consent"]["public_ack"] = json!(false);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&missing_audience_ack).send().await.unwrap().status(), StatusCode::CONFLICT);
         let enabled = request(reqwest::Method::POST, events_path).json(&explicit).send().await.unwrap();
         assert_eq!(enabled.status(), StatusCode::OK);
         let snapshot: Value = enabled.json().await.unwrap();
@@ -1189,6 +1226,15 @@ mod tests {
         let stopped = request(reqwest::Method::POST, events_path).json(&json!({"enabled":false})).send().await.unwrap();
         assert_eq!(stopped.status(), StatusCode::OK);
         assert_eq!(stopped.json::<Value>().await.unwrap()["proactive_events"]["enabled"], false);
+        let approved = request(reqwest::Method::POST, events_path).json(&approved_audio).send().await.unwrap();
+        assert_eq!(approved.status(), StatusCode::OK);
+        let approved = approved.json::<Value>().await.unwrap();
+        assert_eq!(approved["proactive_events"]["audible"], true);
+        assert_eq!(approved["proactive_events"]["approved_phrases"], json!(["voice_reply_failed"]));
+        assert!(approved["proactive_events"]["last_event"].is_null());
+        assert_eq!(engine.handle_ambient_voice_command("не вмешивайся"), Some("Фоновый режим выключен."));
+        assert_eq!(json!(engine.proactive_snapshot())["enabled"], false);
+        assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
         let w8 = request(reqwest::Method::GET, "/api/commitments").send().await.unwrap();
         assert_eq!(w8.status(), StatusCode::SERVICE_UNAVAILABLE);
         server.abort();

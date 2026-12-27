@@ -3057,20 +3057,31 @@ impl Engine {
                 } else {
                     // Распознаватель команд слушает параллельно: разговор и отклик не ждут его.
                     if by_word { e.spawn_local_turn(wake_phrase.clone(), epoch, wake_at, preroll.clone()); }
-                    let ask = |profile: &str, cue_played: bool, preroll: Vec<i16>, wake_id: Option<String>| e.converse(
-                        source_label.clone(),
-                        by_word,
-                        sure,
-                        cue_played,
-                        preroll,
-                        clip.clone(),
-                        raw_clip.clone(),
-                        wake_at,
-                        prob,
-                        wake_id,
-                        wake_phrase.clone(),
-                        Some(profile.to_owned()),
-                    );
+                    let ask = |profile: &str, cue_played: bool, preroll: Vec<i16>, wake_id: Option<String>| {
+                        let observed_engine = e.store.with(|s| {
+                            s.profiles.iter().find(|p| p.id == profile).map(|p| p.engine.clone())
+                        });
+                        let failure = e.converse(
+                            source_label.clone(),
+                            by_word,
+                            sure,
+                            cue_played,
+                            preroll,
+                            clip.clone(),
+                            raw_clip.clone(),
+                            wake_at,
+                            prob,
+                            wake_id,
+                            wake_phrase.clone(),
+                            Some(profile.to_owned()),
+                        );
+                        if let Some(engine) = observed_engine.as_deref()
+                            && failure.as_ref().is_some_and(|f| !f.expected)
+                        {
+                            e.observe_proactive_voice(profile, engine, false);
+                        }
+                        failure
+                    };
                     match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
                         None => None,
                         Some(failure) if resolved_profile_id != asked_profile_id => {
@@ -3943,9 +3954,6 @@ impl Engine {
 
     /// Запомнить отказ. Возвращает запасного, если вопрос можно отдать ему.
     fn assistant_failed(&self, id: &str, failure: &crate::voice_error::VoiceFailure) -> Option<String> {
-        if !failure.expected {
-            self.observe_proactive_voice(id, false);
-        }
         let s = self.store.get();
         self.pauses.failed(&s, id, failure, Instant::now(), &|p| profile_missing(&self.host, &s, p).is_empty())
     }
@@ -4491,7 +4499,7 @@ impl Engine {
                         if is_loud {
                             if !answered {
                                 self.pauses.answered(&p.id);
-                                self.observe_proactive_voice(&p.id, true);
+                                self.observe_proactive_voice(&p.id, &p.engine, true);
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
                                 st.replay = None;
@@ -5626,46 +5634,44 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    fn proactive_scope(&self) -> (String, String, bool) {
-        let (profile, engine) = self.store.with(|s| {
-            s.active_profile_ref().map(|p| (p.id.clone(), p.engine.clone()))
-                .unwrap_or_default()
-        });
-        (profile, engine, self.is_private_mode())
+    fn proactive_scope(&self) -> (String, String, u64, bool) {
+        let (profile, engine, generation) = self.store.active_route_scope();
+        (profile, engine, generation, self.is_private_mode())
     }
 
     pub(crate) fn proactive_snapshot(&self) -> crate::proactive_events::Snapshot {
-        let (profile, engine, private) = self.proactive_scope();
+        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
-        events.synchronize(&profile, &engine, private, Instant::now());
+        events.synchronize(&profile, &engine, generation, private, Instant::now());
         events.snapshot()
     }
 
     pub(crate) fn set_proactive_events(
-        &self, enabled: bool, expected_profile: Option<&str>, consent: bool, minutes: u32, audible: bool,
+        &self, enabled: bool, expected_profile: Option<&str>, expected_engine: Option<&str>,
+        consent: bool, minutes: u32, audio_consent: Option<crate::proactive_events::AudioConsent>,
     ) -> Result<crate::proactive_events::Snapshot, &'static str> {
         if !enabled {
-            self.cancel_proactive_audio();
-            let mut events = self.proactive_events.lock().unwrap();
-            events.clear();
-            return Ok(events.snapshot());
+            return Ok(self.revoke_proactive_events());
         }
-        let (profile, engine, private) = self.proactive_scope();
+        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
         let now = Instant::now();
-        events.synchronize(&profile, &engine, private, now);
-        if private || expected_profile != Some(profile.as_str()) {
+        events.synchronize(&profile, &engine, generation, private, now);
+        if private || expected_profile != Some(profile.as_str())
+            || (audio_consent.is_some() && expected_engine != Some(engine.as_str()))
+        {
             return Err("Профиль сменился или включён приватный режим. Повторите подтверждение.");
         }
-        events.enable(&profile, &engine, consent, minutes, now, Self::now_ms(), audible)?;
+        events.enable(&profile, &engine, generation, consent, minutes, now, Self::now_ms(), audio_consent)?;
         Ok(events.snapshot())
     }
 
-    fn observe_proactive_voice(&self, profile_id: &str, success: bool) {
-        let (profile, engine, private) = self.proactive_scope();
+    fn observe_proactive_voice(&self, profile_id: &str, observed_engine: &str, success: bool) {
+        let (profile, engine, generation, private) = self.proactive_scope();
         let mut events = self.proactive_events.lock().unwrap();
-        events.synchronize(&profile, &engine, private, Instant::now());
-        events.voice(profile_id, &engine, success, Self::now_ms());
+        let now = Instant::now();
+        events.synchronize(&profile, &engine, generation, private, now);
+        events.voice(profile_id, observed_engine, success, now, Self::now_ms());
     }
 
     fn start_proactive_events(self: &Arc<Self>) {
@@ -5676,21 +5682,31 @@ impl Engine {
             loop {
                 tick.tick().await;
                 let Some(e) = weak.upgrade() else { return };
-                let (profile, engine, private) = e.proactive_scope();
+                let (profile, engine, generation, private) = e.proactive_scope();
                 let ticket = {
                     let mut events = e.proactive_events.lock().unwrap();
-                    events.synchronize(&profile, &engine, private, Instant::now());
+                    let now = Instant::now();
+                    events.synchronize(&profile, &engine, generation, private, now);
                     if events.enabled() && !crate::plugin_voice::RESERVED.contains(&engine.as_str()) {
                         // Metadata only: never a provider RPC or connection probe.
-                        events.runtime(e.host.supports_realtime(&engine), Self::now_ms());
+                        events.runtime(e.host.supports_realtime(&engine), now, Self::now_ms());
                     }
-                    events.take_audio(Instant::now())
+                    events.take_audio(now)
                 };
                 if let Some(ticket) = ticket {
                     let _ = tokio::task::spawn_blocking(move || e.play_proactive_audio(ticket)).await;
                 }
             }
         });
+    }
+
+    fn revoke_proactive_events(&self) -> crate::proactive_events::Snapshot {
+        let mut events = self.proactive_events.lock().unwrap();
+        events.clear();
+        if let Some(lease) = self.proactive_lease.lock().unwrap().take() {
+            self.player.interrupt_idle(lease);
+        }
+        events.snapshot()
     }
 
     fn cancel_proactive_audio(&self) {
@@ -5754,10 +5770,10 @@ impl Engine {
                 break;
             }
             {
-                let (profile, engine, private) = self.proactive_scope();
+                let (profile, engine, generation, private) = self.proactive_scope();
                 let mut events = self.proactive_events.lock().unwrap();
                 let now = Instant::now();
-                events.synchronize(&profile, &engine, private, now);
+                events.synchronize(&profile, &engine, generation, private, now);
                 if self.speech_generation() != epoch || !events.audio_current(ticket, now)
                     || self.player.write_idle(lease, chunk).is_err()
                 {
@@ -5779,9 +5795,9 @@ impl Engine {
         if completed && self.proactive_audio_allowed(epoch, true) {
             let _ = self.player.finish_idle_guarded(lease, Duration::from_secs(1), || {
                 if !self.proactive_audio_allowed(epoch, true) { return false; }
-                let (profile, engine, private) = self.proactive_scope();
+                let (profile, engine, generation, private) = self.proactive_scope();
                 let mut events = self.proactive_events.lock().unwrap();
-                events.synchronize(&profile, &engine, private, Instant::now());
+                events.synchronize(&profile, &engine, generation, private, Instant::now());
                 events.audio_current(ticket, Instant::now())
             });
         } else {
@@ -5868,12 +5884,14 @@ impl Engine {
         let norm = fastcmd::norm_text(text);
         match norm.trim() {
             "не вмешивайся" | "хватит вмешиваться" | "сегодня не отвлекай" => {
+                self.revoke_proactive_events();
                 self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
                 Some("Фоновый режим выключен.")
             }
             "об этом при других не говори" => {
                 // Voice is not a reliable selector for a private fact. Revoke
                 // the whole current grant rather than promise per-topic hiding.
+                self.revoke_proactive_events();
                 self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
                 Some("Фоновый режим выключен. Конкретную формулировку можно удалить в панели.")
             }

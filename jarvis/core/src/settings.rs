@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -1334,6 +1334,7 @@ struct Hot {
     train_limit_mb: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
+    active_route_generation: AtomicU64,
 }
 
 impl Hot {
@@ -1356,6 +1357,7 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
+            active_route_generation: AtomicU64::new(0),
         }
     }
 
@@ -1465,6 +1467,15 @@ impl Store {
         })
     }
 
+    /// Process-local identity of the selected profile/provider route. Read
+    /// under the settings lock so A → B → A still revokes a consent for old A.
+    pub(crate) fn active_route_scope(&self) -> (String, String, u64) {
+        self.with(|s| {
+            let (id, engine) = s.active_profile_ref().map(|p| (p.id.clone(), p.engine.clone())).unwrap_or_default();
+            (id, engine, self.hot.active_route_generation.load(Ordering::Relaxed))
+        })
+    }
+
     /// Копия настроек.
     pub fn get(&self) -> Settings {
         self.inner.read().unwrap().clone()
@@ -1481,6 +1492,11 @@ impl Store {
         let mut next = g.clone();
         f(&mut next)?;
         self.save(&next)?;
+        if g.active_profile_ref().map(|p| (&p.id, &p.engine))
+            != next.active_profile_ref().map(|p| (&p.id, &p.engine))
+        {
+            self.hot.active_route_generation.fetch_add(1, Ordering::Relaxed);
+        }
         self.hot.sync(&next);
         *g = next;
         Ok(())
@@ -1687,6 +1703,26 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_route_generation_increases_even_when_a_switch_returns_to_original_route() {
+        let dir = std::env::temp_dir().join(format!("jarvis-active-route-{}", rand_hex(8)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let original = store.active_route_scope();
+        store.update::<io::Error>(|s| {
+            let active = s.active_profile_ref().unwrap().id.clone();
+            s.profiles.iter_mut().find(|p| p.id == active).unwrap().engine = "synthetic-other".into();
+            Ok(())
+        }).unwrap();
+        store.update::<io::Error>(|s| {
+            s.profiles.iter_mut().find(|p| p.id == original.0).unwrap().engine = original.1.clone();
+            Ok(())
+        }).unwrap();
+        let restored = store.active_route_scope();
+        assert_eq!((&restored.0, &restored.1), (&original.0, &original.1));
+        assert_eq!(restored.2, original.2 + 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     #[test]

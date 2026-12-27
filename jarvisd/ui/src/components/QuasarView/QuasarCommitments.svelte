@@ -2,7 +2,7 @@
   import { onDestroy } from "svelte";
   import { speaker } from "#state/panelState.js";
   import { capabilityReason } from "./ambientApi.js";
-  import { activeCommitments, canViewCommitments } from "./commitmentsApi.js";
+  import { activeCommitments, canViewCommitments, completeCommitment } from "./commitmentsApi.js";
 
   let state = $derived($speaker);
   let cap = $derived(state?.capabilities?.commitments);
@@ -16,7 +16,9 @@
   let open = $derived(allowed && shownProfile === state?.active);
   let entries = $state.raw(null);
   let error = $state("");
-  let request;
+  let finishing = $state("");
+  let completionMessage = $state("");
+  let request, mutation;
 
   let badgeMeta = $derived.by(() => {
     if (!supported) return { text: "не поддерживается", cls: "" };
@@ -33,6 +35,10 @@
   function hide() {
     request?.abort();
     request = undefined;
+    mutation?.abort();
+    mutation = undefined;
+    finishing = "";
+    completionMessage = "";
     shownProfile = "";
     entries = null;
     error = "";
@@ -45,7 +51,7 @@
   onDestroy(hide);
 
   async function load() {
-    if (!allowed) return;
+    if (!allowed || finishing) return;
     request?.abort();
     const loadRequest = new AbortController();
     request = loadRequest;
@@ -57,6 +63,28 @@
       if (request === loadRequest && open) entries = result;
     } catch (e) {
       if (request === loadRequest && open) error = e.message || "Не удалось загрузить договорённости";
+    }
+  }
+
+  async function complete(item) {
+    if (!open || finishing || !entries?.some(row => row.id === item.id && row.status === "active")) return;
+    const controller = new AbortController();
+    const profile = state.active;
+    mutation = controller;
+    finishing = item.id;
+    completionMessage = "";
+    try {
+      const synced = await completeCommitment(state, item.id, controller.signal);
+      if (mutation !== controller || !open || profile !== state?.active) return;
+      entries = entries.filter(row => row.id !== item.id);
+      completionMessage = synced ? "Отмечено выполненным." : "Отмечено выполненным. Список таймеров обновится автоматически.";
+    } catch (e) {
+      if (mutation === controller && open) completionMessage = e.message || "Не удалось отметить выполненным.";
+    } finally {
+      if (mutation === controller) {
+        mutation = undefined;
+        finishing = "";
+      }
     }
   }
 
@@ -78,11 +106,13 @@
     <div class="q-section-actions">
       <span class="q-badge" class:ok={badgeMeta.cls === "ok"} class:warn={badgeMeta.cls === "warn"} class:bad={badgeMeta.cls === "bad"}>{badgeMeta.text}</span>
       {#if open}
+        <button type="button" class="q-btn" disabled={!!finishing} onclick={load}>Обновить</button>
         <button type="button" class="q-btn" onclick={hide}>Скрыть</button>
       {/if}
     </div>
   </div>
   <div class="q-panel">
+    {#if open && completionMessage}<p class="q-small" role="status">{completionMessage}</p>{/if}
     {#if !supported}
       <p class="q-muted">Список договорённостей не поддерживается в этой версии ядра.</p>
     {:else if !connected}
@@ -111,8 +141,14 @@
             <div class="q-fact-body">
               <span>{item.goal}</span>
               {#if due}<small class="q-muted">Срок: {due}{item.timeZone ? ` (${item.timeZone})` : ""}</small>{/if}
+              {#if item.offerDue}<small>Срок наступил. Если нужна помощь, напишите ассистенту.</small>{/if}
             </div>
-            <span class="q-badge">{item.status === "active" ? "активна" : "ожидает подтверждения"}</span>
+            <div class="q-section-actions">
+              <span class="q-badge">{item.status === "active" ? "активна" : "ожидает подтверждения"}</span>
+              {#if cap?.panel_only === true && item.status === "active"}
+                <button type="button" class="q-btn" disabled={!!finishing} onclick={() => complete(item)}>Выполнено</button>
+              {/if}
+            </div>
           </div>
         {/each}
       </div>

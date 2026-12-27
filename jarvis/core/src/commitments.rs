@@ -1,13 +1,12 @@
 //! W8: bridge the owner-only brain-ext lifecycle to native timers. The
 //! scheduler receives deadlines and opaque ids, never the agreed goal.
-use crate::{engine::Engine, timers};
+use crate::{ambient_policy::Audience, engine::Engine, timers};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 const PLUGIN: &str = "jarvis-brain-ext";
 const PREFIX: &str = "jn-commitment:";
-const NOTICE: &str = "Пришло время договорённости. Откройте её в панели, если нужна помощь.";
 
 fn valid_id(id: &str, max: usize) -> bool {
     !id.is_empty() && id.len() <= max &&
@@ -89,40 +88,41 @@ pub(crate) fn start(e: &Arc<Engine>) {
     });
 }
 
-/// Called by the existing native scheduler. The plugin commits its one-time
-/// offer before responding, so a replay/reboot cannot cause another notice.
-/// Personal text is never forwarded to the speaker or journal.
-pub(crate) async fn on_due(e: &Engine, item: &timers::Item) -> bool {
+/// Native deadlines only publish the durable, owner-panel offer via the
+/// trusted local plugin. No fallback to generic reminders, shared missed
+/// announcements, TTS, or the user's conversational voice.
+pub(crate) async fn on_due(e: &Engine, item: &timers::Item) {
     let _guard = e.commitment_lock.lock().await;
-    let Some((profile, id)) = parse_native_id(&item.id) else { return false };
+    let Some((profile, id)) = parse_native_id(&item.id) else { return };
     if e.is_private_mode() || !available(e) || e.store.with(|s| s.active_profile().id != profile) {
-        return false;
-    }
-    let Ok(result) = e.host.commitments_rpc(PLUGIN, profile, json!({"action":"timer_due","id":id})).await else {
-        return false;
-    };
-    result["offer"].as_str().is_some_and(|offer| !offer.is_empty())
-}
-
-pub(crate) fn deliver_neutral(e: &Engine) {
-    if e.is_private_mode() {
         return;
     }
-    if !e.scenario_output_allowed() || e.store.with(|s| s.ambient.night_paused_at(Engine::now_ms())) {
-        e.timers.add_missed(true, NOTICE, e.store.now().timestamp().as_second());
-        return;
-    }
-    if e.say_scenario_checked(NOTICE).is_err() && !e.is_private_mode() {
-        e.timers.add_missed(true, NOTICE, e.store.now().timestamp().as_second());
-    }
+    // Older plugin versions return the private proposal inside "offer".
+    // Its content is deliberately discarded; the owner's list is authoritative.
+    let _ = e.host.commitments_rpc(PLUGIN, profile, json!({"action":"timer_due","id":id})).await;
 }
 
-pub(crate) async fn panel(e: &Engine, body: Value, mutate: bool) -> Result<Value, String> {
+fn panel_scope_allowed(private: bool, audience: Audience, profile: &str, expected: Option<&str>, mutate: bool) -> bool {
+    !private && !matches!(audience, Audience::Guest | Audience::Household)
+        && valid_id(profile, 64)
+        && expected.map_or(!mutate, |id| id == profile)
+}
+
+fn panel_still_scoped(e: &Engine, profile: &str, generation: u64) -> bool {
+    let (current, _, current_generation) = e.store.active_route_scope();
+    generation == current_generation &&
+        panel_scope_allowed(e.is_private_mode(), e.current_audience(), &current, Some(profile), false)
+}
+
+pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<Value, String> {
     let _guard = e.commitment_lock.lock().await;
-    if e.is_private_mode() || !available(e) {
-        return Err("Договорённости сейчас недоступны.".into());
+    let (profile, _, generation) = e.store.active_route_scope();
+    let expected = body.as_object_mut().and_then(|b| b.remove("expected_profile"));
+    if !available(e) || !panel_scope_allowed(
+        e.is_private_mode(), e.current_audience(), &profile, expected.as_ref().and_then(Value::as_str), mutate,
+    ) {
+        return Err("Договорённости сейчас недоступны. После смены профиля обновите список.".into());
     }
-    let profile = e.store.with(|s| s.active_profile().id);
     let Some(action) = body["action"].as_str() else { return Err("Укажите действие.".into()) };
     let allowed = !mutate && action == "list"
         || mutate && matches!(action, "propose" | "confirm" | "reschedule" | "cancel" | "complete" | "delete");
@@ -134,24 +134,40 @@ pub(crate) async fn panel(e: &Engine, body: Value, mutate: bool) -> Result<Value
     }
     let response = e.host.commitments_rpc(PLUGIN, &profile, body).await
         .map_err(|_| "Не удалось выполнить действие с договорённостью.")?;
-    if mutate && reconcile(e, &profile).await.is_err() {
-        // RPC may have persisted successfully: never claim it was rejected.
-        // Next periodic reconciliation or an idempotent retry repairs the timer.
-        return Ok(json!({"ok":true, "result":response, "timers_synced":false}));
+    // A profile/privacy change while the RPC was in flight may happen after a
+    // mutation already persisted. Do not send its personal response to the
+    // newly active profile, including when reconciliation fails.
+    if !panel_still_scoped(e, &profile, generation) {
+        return Err("Доступ к этому списку изменился. Обновите панель.".into());
     }
-    if e.store.with(|s| s.active_profile().id != profile) {
-        return Err("Профиль сменился. Обновите список в панели.".into());
+    if !mutate {
+        return Ok(response);
     }
-    if mutate {
-        Ok(json!({"ok":true, "result":response, "timers_synced":true}))
-    } else {
-        Ok(response)
+    let timers_synced = reconcile(e, &profile).await.is_ok();
+    if !panel_still_scoped(e, &profile, generation) {
+        return Err("Доступ к этому списку изменился. Обновите панель.".into());
     }
+    // A completed mutation stays completed if timer reconciliation failed;
+    // scheduler retries reconciliation, but the plugin will not offer it again.
+    Ok(json!({"ok":true, "result":response, "timers_synced":timers_synced}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_panel_mutations_require_exact_profile_and_guest_state_is_locked() {
+        assert!(panel_scope_allowed(false, Audience::Unknown, "owner", None, false));
+        assert!(panel_scope_allowed(false, Audience::OwnerOnly, "owner", Some("owner"), true));
+        assert!(!panel_scope_allowed(false, Audience::OwnerOnly, "owner", None, true));
+        assert!(!panel_scope_allowed(false, Audience::OwnerOnly, "owner", Some("other"), true));
+        assert!(!panel_scope_allowed(false, Audience::OwnerOnly, "other", Some("owner"), false));
+        assert!(!panel_scope_allowed(true, Audience::OwnerOnly, "owner", Some("owner"), false));
+        for audience in [Audience::Guest, Audience::Household] {
+            assert!(!panel_scope_allowed(false, audience, "owner", Some("owner"), false));
+        }
+    }
+
     #[test]
     fn native_scheduler_survives_restart_without_duplicate_or_generic_ringing() {
         let path = std::env::temp_dir().join(format!("jarvis-w8-{}.json", crate::settings::rand_hex(8)));

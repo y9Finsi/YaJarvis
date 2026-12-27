@@ -1014,10 +1014,8 @@ async fn run(f: Flags, store: settings::Store) {
             move || st.with(|s| s.now()),
             move |item| {
                 if commitments::is_managed(&item.id) {
-                    if let Some(e) = e_weak.upgrade()
-                        && e.rt.block_on(commitments::on_due(&e, &item))
-                    {
-                        commitments::deliver_neutral(&e);
+                    if let Some(e) = e_weak.upgrade() {
+                        e.rt.block_on(commitments::on_due(&e, &item));
                     }
                     return;
                 }

@@ -330,20 +330,23 @@
   .q-nav-pins-scroll {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
     overscroll-behavior-x: contain;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    padding-right: 12px;
   }
   .q-nav-pins-scroll::-webkit-scrollbar { display: none; }
   .q-nav-pin-item {
     height: 36px;
     padding: 0 12px;
-    gap: 6px;
+    gap: 8px;
     font-size: 13px;
     font-weight: 500;
-    max-width: 170px;
+    max-width: 176px;
     color: var(--q-text-2);
   }
   .q-nav-pin-text {
@@ -353,15 +356,15 @@
     white-space: nowrap;
   }
   .q-nav-pin-add {
-    width: 34px;
-    min-width: 34px;
-    height: 34px;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
     padding: 0;
     color: var(--q-muted);
     flex: none;
   }
   .q-nav-pin-add:hover { color: var(--q-text); }
-  .q-nav-pin-add :global(.ic) { width: 15px; height: 15px; }
+  .q-nav-pin-add :global(.ic) { width: 16px; height: 16px; }
 
   .q-pin-strip { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .q-pin-scroll { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
@@ -378,7 +381,7 @@
   .q-pin-summary-action { display: inline-flex; align-items: center; gap: 4px; color: var(--q-accent); font-size: 13px; font-weight: 500; flex: none; }
   .q-pin-summary-action :global(.ic) { width: 14px; height: 14px; }
 
-  .q-pin-dialog { width: min(540px, calc(100% - 20px)); max-width: none; max-height: 85dvh; margin: auto; padding: 0; border: 1px solid var(--q-border-strong); border-radius: 18px; background: var(--q-card); color: var(--q-text); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); }
+  .q-pin-dialog { width: min(540px, calc(100% - 20px)); max-width: none; max-height: 85dvh; margin: auto; padding: 0; border: 1px solid var(--q-border-strong); border-radius: 20px; background: var(--q-card); color: var(--q-text); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px rgba(0, 0, 0, 0.65); }
   .q-pin-dialog::backdrop { background: rgba(3, 4, 6, 0.78); backdrop-filter: blur(6px); }
   .q-pin-sheet { display: flex; flex-direction: column; max-height: 85dvh; }
   .q-pin-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--q-border); }

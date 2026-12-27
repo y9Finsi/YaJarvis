@@ -324,49 +324,11 @@
 {/if}
 
 <style>
-  .q-home-group {
-    display: grid;
-    gap: 10px;
-    min-width: 0;
-  }
-  .q-home-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .q-home-pins-wrap {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
   .q-home-section-title {
     margin: 0;
     font-size: 20px;
     line-height: 26px;
     font-weight: 600;
-  }
-  .q-edit-toggle {
-    flex: none;
-    min-height: 44px;
-    gap: 6px;
-    padding-inline: 12px;
-    border-radius: 10px;
-  }
-  .q-edit-toggle.active {
-    background: var(--q-accent-soft);
-    color: var(--q-accent);
-    border-color: rgba(106, 169, 255, 0.4);
-  }
-  .q-edit-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    height: 16px;
-  }
-  .q-edit-icon :global(.ic) {
-    width: 16px;
-    height: 16px;
   }
   .q-home-editor,
   .q-surface-card,
@@ -416,7 +378,7 @@
   .q-chat-card :global(.tg-h .ib.lg) {
     position: absolute;
     top: 8px;
-    right: 108px;
+    right: 112px;
     z-index: 2;
   }
   .q-chat-tools {
@@ -425,7 +387,7 @@
     right: 8px;
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     z-index: 2;
   }
   .q-chat-tools :is(a, button) {
@@ -449,9 +411,8 @@
     width: 16px;
     height: 16px;
   }
-  .q-chat-tools :is(a, button):focus-visible,
-  .q-edit-toggle:focus-visible {
-    outline: 2px solid var(--q-accent);
+  .q-chat-tools :is(a, button):focus-visible {
+    outline: 1.5px solid rgba(106, 169, 255, 0.5);
     outline-offset: 2px;
   }
   .q-native-widget :global(.home-logs) {
@@ -485,17 +446,8 @@
     }
   }
   @media (max-width: 600px) {
-    .q-edit-toggle {
-      width: 44px;
-      min-width: 44px;
-      height: 44px;
-      padding: 0;
-    }
-    .q-edit-label {
-      display: none;
-    }
     .q-chat-card :global(.tg-h) {
-      padding: 0 142px 0 12px;
+      padding: 0 148px 0 12px;
     }
     .q-chat-card :global(.tg-h .ib.lg) {
       right: 100px;

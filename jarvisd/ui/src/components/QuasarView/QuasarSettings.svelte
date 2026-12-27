@@ -119,6 +119,13 @@
 <div class="q-pane-inner q-inner-columns">
   <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
   <div class="q-inner-content">
+  <div class="q-settings-head">
+    <span class="q-settings-title">{tabs.find((t) => t.id === category)?.label || "Настройки"}</span>
+    <button type="button" class="q-btn q-settings-search" onclick={openQuickFind} aria-label="Поиск по настройкам" title="Поиск (Ctrl/Cmd + K)">
+      {@html icon("search")}
+      <span>Поиск</span>
+    </button>
+  </div>
   {#if category === "general"}
   <section class="q-section" aria-label="Оформление панели">
     <div class="q-section-head">
@@ -183,19 +190,12 @@
     </div>
   </section>
 
-  <section class="q-section" aria-label="Управление панелью">
+  <section class="q-section" aria-label="Сеанс">
     <div class="q-section-head">
-      <h2 class="q-section-title">Управление панелью</h2>
+      <h2 class="q-section-title">Сеанс</h2>
     </div>
     <div class="q-panel q-pref-card">
       <div class="preferences">
-        <button type="button" class="q-card-link" onclick={openQuickFind}>
-          <span class="q-card-link-ic">{@html icon("search")}</span>
-          <span class="q-card-link-body">
-            <b>Поиск по настройкам</b>
-            <small>Ctrl/Cmd + K</small>
-          </span>
-        </button>
         <button type="button" class="q-card-link" onclick={logout}>
           <span class="q-card-link-ic">{@html icon("x")}</span>
           <span class="q-card-link-body">
@@ -367,20 +367,13 @@
         {#each maintenanceLinks as [label, href, ic, desc] (href)}
           {@render preferenceRow(label, href, ic, desc)}
         {/each}
-        <button type="button" class="q-card-link" onclick={openQuickFind}>
-          <span class="q-card-link-ic">{@html icon("search")}</span>
-          <span class="q-card-link-body">
-            <b>Поиск</b>
-            <small>Ctrl/Cmd + K</small>
-          </span>
-        </button>
       </div>
     </div>
   </section>
 
-  <section class="q-section" aria-label="Сброс и сеанс">
+  <section class="q-section" aria-label="Сброс устройства">
     <div class="q-section-head">
-      <h2 class="q-section-title q-danger-title">Сброс и сеанс</h2>
+      <h2 class="q-section-title q-danger-title">Сброс устройства</h2>
     </div>
     <div class="q-panel q-danger-panel">
       <div class="preferences">
@@ -390,13 +383,6 @@
             <PinButton {href} {label}/>
           </div>
         {/each}
-        <button type="button" class="q-card-link q-card-link-danger" onclick={logout}>
-          <span class="q-card-link-ic">{@html icon("x")}</span>
-          <span class="q-card-link-body">
-            <b>Выйти</b>
-            <small>Завершить сеанс панели</small>
-          </span>
-        </button>
       </div>
     </div>
   </section>
@@ -428,7 +414,11 @@
 </div>
 
 <style>
-  .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
+  .q-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .q-settings-title { font-size: 20px; line-height: 26px; font-weight: 600; color: var(--q-text); }
+  .q-settings-search { min-height: 36px; gap: 6px; padding-inline: 12px; }
+  .q-settings-search :global(.ic) { width: 15px; height: 15px; }
+  .q-section-title { font-size: 16px; line-height: 22px; font-weight: 600; }
   .q-panel { background: var(--q-card); border-radius: 16px; }
   .q-pref-card { padding: 8px 12px; gap: 0; }
   .q-pref-card .preferences { display: grid; gap: 2px; }
@@ -448,10 +438,8 @@
   .q-danger-title { color: var(--q-bad); }
   .q-danger-panel { border-color: rgba(229, 72, 77, 0.28); padding: 8px 12px; gap: 0; }
   .q-danger-panel .preferences { display: grid; gap: 6px; }
-  .pref-row-danger a .pref-t b, .q-card-link-danger b { color: var(--q-bad); }
-  .pref-row-danger a :global(.ic), .q-card-link-danger .q-card-link-ic { color: var(--q-bad); }
-  .q-card-link-danger { border-color: rgba(229, 72, 77, 0.28); background: rgba(229, 72, 77, 0.06); }
-  .q-card-link-danger:hover { background: rgba(229, 72, 77, 0.14); border-color: rgba(229, 72, 77, 0.45); }
+  .pref-row-danger a .pref-t b { color: var(--q-bad); }
+  .pref-row-danger a :global(.ic) { color: var(--q-bad); }
   @media (max-width: 650px) {
     .q-btn, .q-chip { min-height: 44px; }
     .pref-row :global(.pin-section) { min-width: 44px; min-height: 44px; }

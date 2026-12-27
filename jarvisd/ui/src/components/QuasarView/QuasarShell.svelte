@@ -235,7 +235,6 @@
           <QuasarSettings {sidebar} {logout} />
         {:else if activeTab === "home"}
           <div class="q-pane-inner">
-            <QuasarSubnav tabs={homeTabs} active={routeInfo.section} label="Главная: разделы" />
             {@render subbar()}
             <div class="q-reused">
               {@render children?.()}

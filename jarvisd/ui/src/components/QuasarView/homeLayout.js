@@ -10,7 +10,7 @@ export const HOME_WIDGETS = Object.freeze({
   logs: "Логи",
 });
 const widgetIds = Object.keys(HOME_WIDGETS);
-const fullWidth = ["chat", "stats", "events", "updates"];
+const fullWidth = ["chat", "stats", "events", "updates", "metrics"];
 const defaultHidden = ["metrics", "logs"];
 
 function isRecord(value) {
@@ -47,4 +47,29 @@ export function moveHomeWidget(layout, id, neighbor) {
   if (a < 0 || b < 0) return layout;
   [order[a], order[b]] = [order[b], order[a]];
   return { ...layout, order };
+}
+
+// Stretch the trailing narrow widget in any odd run before a full widget or the
+// end of the grid so two-column layouts never leave an empty half-row.
+// Saved layout.full and layout.order are never mutated.
+export function computeRenderedFull(layout, visibleIds) {
+  const fullSet = new Set(layout.columns === 2 ? layout.full : visibleIds);
+  if (layout.columns !== 2) return fullSet;
+  if (visibleIds.length === 1) return new Set(visibleIds);
+  const result = new Set();
+  let run = [];
+  const flush = () => {
+    if (run.length % 2 === 1) result.add(run[run.length - 1]);
+    run = [];
+  };
+  for (const id of visibleIds) {
+    if (fullSet.has(id)) {
+      flush();
+      result.add(id);
+    } else {
+      run.push(id);
+    }
+  }
+  flush();
+  return result;
 }

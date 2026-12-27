@@ -244,34 +244,6 @@
     </span>
   </div>
 
-  {#if voskSetup}
-    <form class="q-panel" onsubmit={(e) => { e.preventDefault(); if (!voskInvalid && voskChanged) void configureVosk(normalizedVoskEndpoint); }}>
-      <div class="q-section-head">
-        <h3 class="q-section-title">Домашний Vosk (необязательно)</h3>
-      </div>
-      <p class="q-small">Адрес вашего сервера распознавания в домашней сети. При отдельном включении пилота звук (PCM) передаётся по LAN без шифрования и TLS. Убедитесь, что сервер принадлежит вам и вы согласны с такой передачей.</p>
-      <div class="q-field-row">
-        <label for="q-vosklocal">Локальный IPv4 и порт 2700</label>
-        <input id="q-vosklocal" class="q-input" type="text" maxlength="21"
-          placeholder="IPv4:2700" autocomplete="off" spellcheck="false"
-          value={draftVoskEndpoint ?? savedVoskEndpoint} disabled={busy}
-          oninput={(e) => { draftVoskEndpoint = e.currentTarget.value; consentAck = false; selectedStt = ""; }} />
-      </div>
-      {#if voskInvalid}<p class="q-err-text" role="status">Введите локальный IPv4:2700, без URL или имени хоста.</p>{/if}
-      {#if voskSetupError}<p class="q-err-text" role="alert">{voskSetupError}</p>{/if}
-      <p class="q-muted">Сохранение меняет только настройку, без проверки соединения, записи или передачи звука. Изменение адреса отзывает прежнее разрешение на фон. Пилот запускается только отдельным действием после согласия.</p>
-      <div class="q-section-actions">
-        <button type="submit" class="q-btn" disabled={busy || voskInvalid || !voskChanged}>Сохранить адрес</button>
-        <button type="button" class="q-btn danger" disabled={busy || !savedVoskEndpoint} onclick={() => configureVosk(null)}>Удалить адрес</button>
-        {#if voskSetupError}
-          <button type="button" class="q-btn" disabled={busy} onclick={refreshVoskSetup}>Перечитать настройки</button>
-        {:else if draftVoskEndpoint !== null}
-          <button type="button" class="q-btn" disabled={busy} onclick={() => { draftVoskEndpoint = null; }}>Отменить правку</button>
-        {/if}
-      </div>
-    </form>
-  {/if}
-
   {#if !supported}
     <div class="q-panel">
       <p class="q-muted">
@@ -425,11 +397,42 @@
       </div>
     {/if}
   {/if}
+
+  {#if voskSetup}
+    <details class="q-panel q-vosk-details" open={draftVoskEndpoint !== null || voskInvalid || !!voskSetupError}>
+      <summary class="q-vosk-summary">Домашний Vosk (необязательно)</summary>
+      <form class="q-vosk-form" onsubmit={(e) => { e.preventDefault(); if (!voskInvalid && voskChanged) void configureVosk(normalizedVoskEndpoint); }}>
+        <p class="q-small">Адрес вашего сервера распознавания в домашней сети. При отдельном включении пилота звук (PCM) передаётся по LAN без шифрования и TLS. Убедитесь, что сервер принадлежит вам и вы согласны с такой передачей.</p>
+        <div class="q-field-row">
+          <label for="q-vosklocal">Локальный IPv4 и порт 2700</label>
+          <input id="q-vosklocal" class="q-input" type="text" maxlength="21"
+            placeholder="IPv4:2700" autocomplete="off" spellcheck="false"
+            value={draftVoskEndpoint ?? savedVoskEndpoint} disabled={busy}
+            oninput={(e) => { draftVoskEndpoint = e.currentTarget.value; consentAck = false; selectedStt = ""; }} />
+        </div>
+        {#if voskInvalid}<p class="q-err-text" role="status">Введите локальный IPv4:2700, без URL или имени хоста.</p>{/if}
+        {#if voskSetupError}<p class="q-err-text" role="alert">{voskSetupError}</p>{/if}
+        <p class="q-muted">Сохранение меняет только настройку, без проверки соединения, записи или передачи звука. Изменение адреса отзывает прежнее разрешение на фон. Пилот запускается только отдельным действием после согласия.</p>
+        <div class="q-section-actions">
+          <button type="submit" class="q-btn" disabled={busy || voskInvalid || !voskChanged}>Сохранить адрес</button>
+          <button type="button" class="q-btn danger" disabled={busy || !savedVoskEndpoint} onclick={() => configureVosk(null)}>Удалить адрес</button>
+          {#if voskSetupError}
+            <button type="button" class="q-btn" disabled={busy} onclick={refreshVoskSetup}>Перечитать настройки</button>
+          {:else if draftVoskEndpoint !== null}
+            <button type="button" class="q-btn" disabled={busy} onclick={() => { draftVoskEndpoint = null; }}>Отменить правку</button>
+          {/if}
+        </div>
+      </form>
+    </details>
+  {/if}
 </section>
 
 <style>
-  .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
+  .q-section-title { font-size: 16px; line-height: 22px; font-weight: 600; }
   .q-panel { background: var(--q-card); border-radius: 16px; }
+  .q-vosk-details { gap: 12px; }
+  .q-vosk-summary { cursor: pointer; font-size: 14px; font-weight: 500; color: var(--q-text); min-height: 28px; display: flex; align-items: center; }
+  .q-vosk-form { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; border-top: 1px solid var(--q-border); }
   .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
   .q-btn { min-height: 36px; border-radius: 10px; }
   .q-input { min-height: 40px; border-radius: 10px; }

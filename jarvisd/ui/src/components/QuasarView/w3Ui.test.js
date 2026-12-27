@@ -48,7 +48,7 @@ test("QuasarSettings removes duplicate QuasarStats, reuses QuasarPinned and sepa
   const settings = read("components/QuasarView/QuasarSettings.svelte");
   const home = read("components/QuasarView/QuasarHome.svelte");
   assert.doesNotMatch(settings, /QuasarStats/);
-  assert.match(home, /<QuasarStats\s*\/>/);
+  assert.match(home, /<QuasarStats(\s+[^>]*)?\/>/);
   assert.match(settings, /<QuasarPinned\s+mode="manage"\s+training=\{sidebar\?\.training\}\s*\/>/);
   assert.match(settings, /\/\?view=stock/);
   assert.match(settings, /q-danger-panel/);

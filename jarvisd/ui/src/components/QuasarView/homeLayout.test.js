@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HOME_LAYOUT_KEY, HOME_WIDGETS, moveHomeWidget, normalizeHomeLayout, readHomeLayout, writeHomeLayout } from "./homeLayout.js";
+import { HOME_LAYOUT_KEY, HOME_WIDGETS, computeRenderedFull, moveHomeWidget, normalizeHomeLayout, readHomeLayout, writeHomeLayout } from "./homeLayout.js";
 import { widgetsForSection } from "./subcategories.js";
 
 function memoryStorage(initial = {}) {
@@ -83,4 +83,20 @@ test("hidden overview widgets persist independently, support hiding all, and sta
 
   writeHomeLayout({ ...reloaded, hidden: [] }, storage);
   assert.deepEqual(readHomeLayout(storage).hidden, []);
+});
+
+test("computeRenderedFull stretches trailing odd narrow widgets without mutating saved layout", () => {
+  const layout = { columns: 2, order: ["chat", "player", "schedule", "stats"], full: ["stats"], hidden: [] };
+  const rendered = computeRenderedFull(layout, ["chat", "player", "schedule", "stats"]);
+  assert.deepEqual([...rendered].sort(), ["schedule", "stats"]);
+  assert.deepEqual(layout.full, ["stats"]);
+
+  const single = computeRenderedFull(layout, ["player"]);
+  assert.deepEqual([...single], ["player"]);
+
+  const oneCol = computeRenderedFull({ ...layout, columns: 1 }, ["chat", "player", "schedule"]);
+  assert.deepEqual([...oneCol].sort(), ["chat", "player", "schedule"]);
+
+  const defaults = normalizeHomeLayout();
+  assert.ok(defaults.full.includes("metrics"));
 });

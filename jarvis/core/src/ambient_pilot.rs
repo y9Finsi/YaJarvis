@@ -13,6 +13,7 @@ use crate::{
     engine::Engine,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     sync::{Arc, Weak},
@@ -99,11 +100,21 @@ impl Now {
     }
 }
 
-/// Only transient request identity and monotonic deadline; never speech text.
+/// Only transient request identity, exact public-candidate manifest digest
+/// and monotonic deadline; never speech text.
 struct PendingDecision {
     id: String,
     generation: u64,
     deadline: Instant,
+    manifest: [u8; 32],
+}
+
+// Bind the exact core-owned candidate IDs, topics, lines and audience to the
+// pending decision. Never hash or retain the transcript in this manifest.
+fn decision_manifest(request: &DecisionRequest) -> [u8; 32] {
+    let wire = serde_json::to_vec(&(request.audience, &request.candidates))
+        .expect("public candidate manifest");
+    Sha256::digest(wire).into()
 }
 
 #[derive(Default)]
@@ -285,12 +296,7 @@ impl Pilot {
             return None;
         }
         let id = format!("amb-{}", crate::settings::rand_hex(8));
-        self.pending_decision = Some(PendingDecision {
-            id: id.clone(),
-            generation: turn.generation,
-            deadline: now.monotonic + Duration::from_millis(remaining_ms),
-        });
-        Some(PilotRequest(DecisionRequest {
+        let request = DecisionRequest {
             schema_version: ambient_policy::SCHEMA_VERSION.into(),
             request_id: id,
             generation: turn.generation,
@@ -303,7 +309,14 @@ impl Pilot {
                 speaker_confidence: SpeakerConfidence::UnknownGroup,
             },
             candidates,
-        }))
+        };
+        self.pending_decision = Some(PendingDecision {
+            id: request.request_id.clone(),
+            generation: turn.generation,
+            deadline: now.monotonic + Duration::from_millis(remaining_ms),
+            manifest: decision_manifest(&request),
+        });
+        Some(PilotRequest(request))
     }
 
     /// A response may resolve its exact request once, and only while the same
@@ -327,7 +340,9 @@ impl Pilot {
         {
             return;
         }
-        if decision.accepted
+        if pending.manifest == decision_manifest(request)
+            && request.audience == PILOT_AUDIENCE
+            && decision.accepted
             && decision.decision == Decision::Comment
             && let Some(candidate) = request.candidates.iter()
                 .find(|c| Some(&c.id) == decision.candidate_id.as_ref())

@@ -541,6 +541,69 @@ mod tests {
     }
 
     #[test]
+    fn late_preview_cleanup_never_clears_or_charges_replacement_ticket() {
+        let now = Instant::now();
+        let kind = Kind::VoiceReplyFailed;
+        let mut events = Events::default();
+        events.enable("p1","engine",0,0,true,120,now,0,Some(approval(vec![kind]))).unwrap();
+        let old = events.take_test_audio(&test_request(kind,1),now).unwrap();
+        // Simulate cancellation while a blocking output worker still owns its
+        // old ticket (e.g. stop/foreground during drain or a delayed response).
+        events.cancel_audio();
+        assert!(!events.audio_current(old,now));
+        let later = now + Duration::from_secs(30);
+        let fresh = events.take_test_audio(&test_request(kind,1),later).unwrap();
+        assert_ne!(old, fresh);
+        events.finish_audio(old);
+        events.charge_audio(old,later);
+        assert!(events.audio_current(fresh,later));
+        assert!(events.spoken.is_empty());
+        events.clear();
+        events.enable("p1","engine",0,0,true,120,later,0,Some(approval(vec![kind]))).unwrap();
+        let later = later + Duration::from_secs(30);
+        let fresh_grant = events.take_test_audio(&test_request(kind,2),later).unwrap();
+        events.finish_audio(fresh);
+        events.charge_audio(fresh,later);
+        assert!(events.audio_current(fresh_grant,later));
+        assert!(events.spoken.is_empty());
+        events.finish_audio(fresh_grant);
+        assert!(!events.audio_current(fresh_grant,later));
+    }
+
+    #[test]
+    fn diagnostic_hourly_limit_and_grant_expiry_hold_at_exact_boundaries() {
+        let now = Instant::now();
+        let kind = Kind::VoiceReplyFailed;
+        let mut events = Events::default();
+        events.enable("p1","engine",0,0,true,120,now,0,Some(approval(vec![kind]))).unwrap();
+        let req = test_request(kind,1);
+        for elapsed in [0,600] {
+            let at = now + Duration::from_secs(elapsed);
+            let ticket = events.take_test_audio(&req,at).unwrap();
+            events.charge_audio(ticket,at);
+            events.finish_audio(ticket);
+        }
+        assert_eq!(events.spoken.len(), 2);
+        // Full hour is measured from the first accepted sample, not the click.
+        assert!(events.take_test_audio(&req,now+Duration::from_secs(3599)).is_err());
+        let boundary = now+Duration::from_secs(3600);
+        let third = events.take_test_audio(&req,boundary).unwrap();
+        events.finish_audio(third);
+        assert_eq!(events.spoken.len(), 1);
+        // A ticket started near grant expiry cannot survive even if its own
+        // independent 5-second diagnostic slot is still within its lifetime.
+        let near_expiry = now+Duration::from_secs(7199);
+        let last = events.take_test_audio(&req,near_expiry).unwrap();
+        assert!(events.audio_current(last,near_expiry));
+        let expires = now+Duration::from_secs(7200);
+        assert!(!events.audio_current(last,expires));
+        events.charge_audio(last,expires);
+        assert!(events.take_test_audio(&req,expires).is_err());
+        events.finish_audio(last);
+        assert!(events.spoken.is_empty());
+    }
+
+    #[test]
     fn old_route_or_audience_approval_cannot_activate_new_audible_grant() {
         let now = Instant::now();
         let mut events = Events::default();

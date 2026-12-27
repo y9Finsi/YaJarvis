@@ -788,3 +788,160 @@ fn ambient_stt_destination_ack_is_exact_and_never_implicitly_substituted() {
     assert!(verify_destination(SttRoute::Rnnt, &SttRoute::Rnnt.destination()).is_ok());
     assert!(verify_destination(SttRoute::Rnnt, &current.destination()).is_err());
 }
+
+#[test]
+fn pending_decision_rejects_replaced_public_manifest_even_if_each_fact_is_approved() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    policy.facts.approve(fact("bike", "велосипед", "Велосипед готов.")).unwrap();
+    let original = recognized(&mut pilot, &mut policy, turn, now(at, 100), "Велосипед готов?", false).unwrap();
+    assert_eq!(original.0.candidates.len(), 1);
+    assert_eq!(original.0.candidates[0].id, "bike");
+    // Install a valid second fact only after the original request snapshot.
+    // Avoid lexical overlap ("готов") including both in the original manifest.
+    policy.facts.approve(fact("tea", "чайник", "Чайник готов.")).unwrap();
+    assert_eq!(policy.generation(), turn.generation);
+    let response = accepted_reply(&original, START_MS + 110);
+    let mut substitute = original.0.clone();
+    substitute.candidates = vec![ambient_policy::CandidateView {
+        id:"tea".into(), topic:"чайник".into(), line:"Чайник готов.".into(),
+    }];
+    let substitute = PilotRequest(substitute);
+    let forged = accepted_reply(&substitute, START_MS + 110);
+    // Both facts are valid, but the second was never part of this pending request.
+    pilot.finish_decision(&mut policy, turn, &substitute.0, forged, now(at, 120));
+    pilot.finish_decision(&mut policy, turn, &original.0, response, now(at, 130));
+    assert_eq!(policy.budget.skipped_today, 1);
+    assert_eq!(policy.budget.would_comment_today, 0);
+    assert_eq!(policy.budget.comments_completed_today, 0);
+    assert!(policy.continuation().is_none());
+}
+
+#[test]
+fn duplicated_candidate_id_cannot_resolve_to_an_ambiguous_line() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    policy.facts.approve(fact("bike", "велосипед", "Велосипед готов.")).unwrap();
+    let mut request = recognized(&mut pilot, &mut policy, turn, now(at, 100), "Велосипед готов?", false).unwrap();
+    request.0.candidates.push(ambient_policy::CandidateView {
+        id:"bike".into(), topic:"велосипед".into(), line:"Подменённая фраза.".into(),
+    });
+    let wire = json!({
+        "schema_version":ambient_policy::SCHEMA_VERSION, "request_id":request.0.request_id,
+        "generation":request.0.generation, "decision":"comment",
+        "candidate_id":"bike", "reason_code":"candidate_selected"
+    });
+    let decision = ambient_policy::validate_decision_response(
+        &request.0, Some(&wire.to_string()), turn.generation, START_MS+110, START_MS+1000,
+    );
+    assert!(!decision.accepted);
+    assert_eq!(decision.reason_code, ReasonCode::InvalidCandidateId);
+    assert!(decision.resolved_line.is_none());
+}
+
+// Test only: proof of what a future independently reviewed W5 fixed-clip
+// manifest and fresh room consent must bind. These are deliberately NOT PCM;
+// neither this fixture nor the system-event catalog can produce a W5 ticket.
+mod fixed_w5_binding_fixture {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use crate::ambient_policy::{AmbientConsentScope, CandidateView};
+
+    const FIXTURE_BYTES: &[u8] = b"synthetic-digest-fixture-not-audio";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Purpose { Conversation, SystemEvent }
+
+    #[derive(Clone)]
+    struct Grant {
+        purpose: Purpose,
+        scope: AmbientConsentScope,
+        candidate: CandidateView,
+        digest: [u8;32],
+        acknowledged_by_room: bool,
+        expires: Instant,
+    }
+
+    // Only checks exact byte identity, never interprets or plays audio.
+    fn binding_current(
+        grant: &Grant, scope: &AmbientConsentScope, bytes: &[u8],
+        pilot: &Pilot, policy: &AmbientPolicy, request: &DecisionRequest,
+        decision: &ambient_policy::ValidatedDecision, now: Now,
+    ) -> bool {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        grant.purpose == Purpose::Conversation
+            && grant.acknowledged_by_room
+            && &grant.scope == scope
+            && now.monotonic < grant.expires
+            && scope.profile == policy.active_profile
+            && scope.audience_generation == policy.audience_generation()
+            && matches!(policy.audience, Audience::OwnerOnly | Audience::Household)
+            && request.audience == PILOT_AUDIENCE
+            && request.generation == policy.generation()
+            && pilot.pending_decision.as_ref().is_some_and(|p|
+                p.id == request.request_id && p.generation == request.generation
+                && p.manifest == decision_manifest(request) && now.monotonic < p.deadline)
+            && decision.accepted && decision.decision == Decision::Comment
+            && decision.candidate_id.as_ref() == Some(&grant.candidate.id)
+            && decision.resolved_line.as_deref() == Some(grant.candidate.line.as_str())
+            && request.candidates.iter().filter(|c| c.id == grant.candidate.id).count() == 1
+            && request.candidates.contains(&grant.candidate)
+            && policy.facts.is_candidate_current(&grant.candidate, &scope.profile, PILOT_AUDIENCE,
+                now.wall, policy.limits.topic_cooldown_seconds)
+            && digest == grant.digest
+            && policy.evaluate_pilot_gate(now.wall).allowed
+            && policy.evaluate_gate(GateStage::Speak, now.wall).allowed
+    }
+
+    #[test]
+    fn exact_public_candidate_fixture_never_reuses_system_event_grant_or_stale_scope() {
+        let (mut pilot, mut policy, _, at) = setup();
+        policy.set_audience(Audience::OwnerOnly);
+        let turn = start(&mut policy, &mut pilot, START_MS);
+        policy.facts.approve(fact("bike", "велосипед", "Велосипед готов.")).unwrap();
+        let request = recognized(&mut pilot, &mut policy, turn, now(at, 100), "Велосипед готов?", false).unwrap();
+        let decision = accepted_reply(&request, START_MS + 110);
+        let scope = AmbientConsentScope{profile:"test-owner".into(),engine:"fixture".into(),
+            route_generation:101,audience_generation:policy.audience_generation()};
+        let grant = Grant { purpose:Purpose::Conversation, scope:scope.clone(),
+            candidate:request.0.candidates[0].clone(), digest:Sha256::digest(FIXTURE_BYTES).into(),
+            acknowledged_by_room:true,expires:at+Duration::from_secs(2) };
+        let check = |grant: &Grant, scope: &AmbientConsentScope, bytes: &[u8], policy: &AmbientPolicy, time: Now|
+            binding_current(grant, scope, bytes, &pilot, policy, &request.0, &decision, time);
+        assert!(check(&grant, &scope, FIXTURE_BYTES, &policy, now(at, 110)));
+        assert!(!check(&Grant {purpose:Purpose::SystemEvent,..grant.clone()}, &scope, FIXTURE_BYTES, &policy, now(at, 110)));
+        assert!(!check(&Grant {acknowledged_by_room:false,..grant.clone()}, &scope, FIXTURE_BYTES, &policy, now(at, 110)));
+        assert!(!check(&grant, &scope, b"tampered", &policy, now(at, 110)));
+        for candidate in [
+            CandidateView {id:"other".into(), ..grant.candidate.clone()},
+            CandidateView {topic:"other".into(), ..grant.candidate.clone()},
+            CandidateView {line:"Другой текст.".into(), ..grant.candidate.clone()},
+        ] {
+            assert!(!check(&Grant{candidate,..grant.clone()}, &scope, FIXTURE_BYTES, &policy, now(at, 110)));
+        }
+        for changed in [
+            AmbientConsentScope {profile:"other".into(),..scope.clone()},
+            AmbientConsentScope {engine:"other".into(),..scope.clone()},
+            AmbientConsentScope {route_generation:103,..scope.clone()},
+            AmbientConsentScope {audience_generation:scope.audience_generation+2,..scope.clone()},
+        ] {
+            assert!(!check(&grant, &changed, FIXTURE_BYTES, &policy, now(at, 110)));
+        }
+        // Every proposed chunk/drain must recheck the same scope and local
+        // gate. Exercise the real policy gate without any Player or lease.
+        policy.silencers.dnd = true;
+        assert!(!check(&grant, &scope, FIXTURE_BYTES, &policy, now(at, 111)));
+        policy.silencers.dnd = false;
+        assert!(!check(&grant, &scope, FIXTURE_BYTES, &policy, now(at, 2000)));
+        assert!(check(&grant, &scope, FIXTURE_BYTES, &policy, now(at, 112)));
+        policy.set_audience(Audience::Guest);
+        policy.set_audience(Audience::OwnerOnly);
+        assert!(!check(&grant, &scope, FIXTURE_BYTES, &policy, now(at, 113)));
+        assert!(!policy.grant.enabled);
+        assert_eq!(policy.budget.comments_completed_today, 0);
+        assert!(policy.continuation().is_none());
+        // The shipping catalog contains only system status clips, never this
+        // synthetic conversational fact. No event or diagnostic ticket minted.
+        let catalog = serde_json::to_value(crate::proactive_events::audio_catalog()).unwrap();
+        assert!(catalog["phrases"].as_array().unwrap().iter().all(|p|
+            p["text"].as_str() != Some(grant.candidate.line.as_str())));
+    }
+}

@@ -1869,6 +1869,8 @@ impl Engine {
                     }
                     if (live.is_some() || holding) && !mic_muted {
                         let vp = voice_proc.get_or_insert_with(VoiceProcessor::new);
+                        vp.set_echo_probe(e.store.voice_barge_in()
+                            && live.as_ref().is_some_and(|s| s.confirms_barge_in_before_cloud()));
                         let (rgen, is_playing) = e.player.take_render(&mut render_chunk);
                         playing_voice = is_playing;
                         if rgen != last_render_gen {
@@ -2186,7 +2188,14 @@ impl Engine {
                                 } else {
                                     double_talk.observe(&clean, human, proc_stats)
                                 };
-                                if confirmed {
+                                let coherent_echo = confirmed && confirm_before_cloud && echo
+                                    && voice_proc.as_mut().is_some_and(|vp| vp.residual_echo_coherent(proc_stats.delay_ms));
+                                if coherent_echo {
+                                    double_talk.reject_coherent_echo();
+                                    playback_input.reset();
+                                    log::debug!("перебивание: остаточный звук согласован с референсом ответа");
+                                }
+                                if confirmed && !coherent_echo {
                                     log::info!(
                                         "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
                                         proc_stats.erle_db,
@@ -2200,7 +2209,9 @@ impl Engine {
                                         live.speech_onset();
                                     }
                                 }
-                                if confirm_before_cloud {
+                                if coherent_echo {
+                                    feed_silence(&*live, clean.len());
+                                } else if confirm_before_cloud {
                                     use voice_input::GatedInput;
                                     match playback_input.feed(&clean, confirmed) {
                                         GatedInput::Voice(pcm) => feed_voice(&*live, pcm, boost_db),
@@ -5415,7 +5426,7 @@ impl Engine {
             );
             let mut home_to_alice = false;
             if to_alice.is_none() && s_snap.use_home("alice") {
-                to_alice = rt.block_on(self.tools.home_command(&cmd));
+                to_alice = rt.block_on(self.tools.home_command(&cmd, text, &profile.engine));
                 home_to_alice = to_alice.is_some();
             }
             if let Some(a) = to_alice {

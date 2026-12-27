@@ -113,6 +113,7 @@ pub struct VoiceProcessor {
     aec_running: bool,
     echo_tail_frames: u16,
     echo_frames: u32,
+    echo_probe: Option<crate::echo_coherence::RenderCoherence>,
 }
 
 impl Default for VoiceProcessor {
@@ -149,6 +150,7 @@ impl VoiceProcessor {
             aec_running: false,
             echo_tail_frames: 0,
             echo_frames: 0,
+            echo_probe: None,
         }
     }
 
@@ -173,6 +175,26 @@ impl VoiceProcessor {
     /// Сбрасывает очередь референса при новом потоке ответа, сохраняя сходимость AEC3.
     pub fn reset_playback(&mut self) {
         self.render_q.clear();
+        if let Some(probe) = self.echo_probe.as_mut() {
+            probe.clear();
+        }
+    }
+
+    /// Only the foreground provider awaiting local speech confirmation needs
+    /// residual-echo evidence. Other DSP consumers (e.g. intercom) stay unchanged.
+    pub fn set_echo_probe(&mut self, enabled: bool) {
+        if enabled {
+            self.echo_probe.get_or_insert_with(Default::default);
+        } else {
+            self.echo_probe = None;
+        }
+    }
+
+    /// Called only on an otherwise-confirmed local interruption candidate.
+    /// No audio delay, no raw capture logging and no change to AEC/NS gains.
+    pub fn residual_echo_coherent(&mut self, delay_ms: i32) -> bool {
+        let dsp_delay_ms = (AEC_DELAY + OVERLAP_SIZE) as f32 * 1000.0 / SAMPLE_RATE_HZ as f32;
+        self.echo_probe.as_mut().is_some_and(|probe| probe.likely_echo(delay_ms, dsp_delay_ms))
     }
 
     /// Передаёт внешнюю оценку задержки тракта в AEC3 (в миллисекундах).
@@ -272,6 +294,20 @@ impl VoiceProcessor {
                 let s = f32::from(clamped);
                 out_pow += s * s;
                 out.push(clamped);
+            }
+            if let Some(probe) = self.echo_probe.as_mut() {
+                if active {
+                    let mut capture = [0.; FRAME_SAMPLES];
+                    for (dst, sample) in capture.iter_mut().zip(&out[out.len() - FRAME_SAMPLES..]) {
+                        *dst = f32::from(*sample);
+                    }
+                    // Use the exact render tick consumed by AEC, not asynchronous
+                    // player writes or a speculative network audio chunk.
+                    let reference = render.map_or([0.; FRAME_SAMPLES], |(f, _)| f);
+                    probe.push(&reference, &capture);
+                } else {
+                    probe.clear();
+                }
             }
             out_pow_sum += out_pow / FRAME_SAMPLES as f32;
             frames_processed += 1;

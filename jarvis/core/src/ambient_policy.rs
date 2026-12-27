@@ -1078,9 +1078,14 @@ pub fn validate_decision_response(
             if cid.is_empty() || req.candidates.len() > MAX_CANDIDATES {
                 return ValidatedDecision::reject(ReasonCode::InvalidCandidateId);
             }
-            let Some(candidate) = req.candidates.iter().find(|c| c.id == cid) else {
+            let mut candidates = req.candidates.iter().filter(|c| c.id == cid);
+            let Some(candidate) = candidates.next() else {
                 return ValidatedDecision::reject(ReasonCode::InvalidCandidateId);
             };
+            // A duplicated ID would make the exact public line ambiguous.
+            if candidates.next().is_some() {
+                return ValidatedDecision::reject(ReasonCode::InvalidCandidateId);
+            }
             ValidatedDecision {
                 accepted: true,
                 decision: Decision::Comment,

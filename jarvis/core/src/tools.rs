@@ -886,16 +886,18 @@ impl Tools {
     }
 
     /// Короткая команда умного дома или фраза сценария — её можно отдать Алисе целиком.
-    pub async fn home_command(&self, text: &str) -> Option<String> {
+    pub async fn home_command(&self, text: &str, raw: &str, engine: &str) -> Option<String> {
         if fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
             return None;
         }
         if self.direct_home_owns(text).await {
             return None;
         }
-        if let Some(b) = fastcmd::home_command_local(text) {
+        if let Some(b) = fastcmd::home_command_local_for(engine, raw, text) {
             return Some(b);
         }
+        // A real configured scenario name/phrase remains authoritative, even
+        // when the generic verb rule yielded to an assistant-specific phrase.
         let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
         if bare.is_empty() || bare.split_whitespace().count() > 9 || !self.has_token() {
             return None;

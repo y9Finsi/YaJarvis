@@ -250,6 +250,19 @@ impl DoubleTalkDetector {
         false
     }
 
+    /// A locally detected pulse was convincingly correlated with playback.
+    /// Re-arm for fresh evidence instead of letting stale voiced frames
+    /// immediately retry; keep the noise floor and per-session metrics.
+    pub(super) fn reject_coherent_echo(&mut self) {
+        if self.triggered {
+            self.triggers = self.triggers.saturating_sub(1);
+        }
+        self.triggered = false;
+        self.recent.clear();
+        self.frames.clear();
+        self.samples = 0;
+    }
+
     pub(super) fn reset(&mut self) -> Option<EchoSummary> {
         let summary = (self.frames_seen >= 100).then(|| {
             let n = f64::from(self.frames_seen);
@@ -456,6 +469,22 @@ mod tests {
         assert!(!bio_stop_confirmed(false, ms(300), ms(949)));
         assert!(bio_stop_confirmed(false, ms(300), ms(950)));
         assert!(bio_stop_confirmed(true, ms(0), ms(0)));
+    }
+
+
+    #[test]
+    fn coherent_echo_rejection_rearms_for_a_fresh_quiet_utterance() {
+        let mut d=DoubleTalkDetector::default();
+        let frame:Vec<i16>=(0..160).map(|k|speech(k,440.)).collect();
+        let stats=converged_stats(600.,rms(&frame) as f32);
+        for _ in 0..15 {
+            if d.observe_playback(&frame,true,stats) {break;}
+        }
+        assert!(d.is_triggered());
+        d.reject_coherent_echo();
+        assert!(!d.is_triggered());
+        assert!(!d.observe_playback(&frame,true,stats),"old coherent evidence was reused");
+        assert!((0..15).any(|_|d.observe_playback(&frame,true,stats)), "fresh voice should rearm");
     }
 
 }

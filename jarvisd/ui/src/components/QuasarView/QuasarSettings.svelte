@@ -19,9 +19,23 @@
     updateModelPrefs,
   } from "./viewMode.js";
 
-  let { sidebar, logout } = $props();
+  let { sidebar, logout, inDialog = false, onNavigate } = $props();
   const tabs = sectionTabs("/speaker", SETTINGS_SECTIONS);
-  let category = $derived(selectedSection(page.url, SETTINGS_SECTIONS));
+  let dialogCategory = $state("general");
+  let category = $derived(inDialog ? dialogCategory : selectedSection(page.url, SETTINGS_SECTIONS));
+
+  function handleDialogClick(event) {
+    if (!inDialog) return;
+    const link = event.target.closest?.("a[href]");
+    if (!link) return;
+    const url = new URL(link.href, location.origin);
+    if (url.origin === location.origin && url.pathname === "/speaker" && !url.hash) {
+      event.preventDefault();
+      dialogCategory = selectedSection(url, SETTINGS_SECTIONS);
+      return;
+    }
+    onNavigate?.();
+  }
   let state = $derived($speaker || S);
   let sys = $derived(state?.sys || {});
   let sp = $derived(state?.speaker || {});
@@ -71,6 +85,7 @@
   ];
 
   function openQuickFind() {
+    onNavigate?.();
     const ev = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true });
     window.dispatchEvent(ev);
   }
@@ -116,7 +131,8 @@
     <PinButton {href} {label}/>
   </div>
 {/snippet}
-<div class="q-pane-inner q-inner-columns">
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+<div class="q-pane-inner q-inner-columns" class:q-in-dialog={inDialog} onclick={handleDialogClick}>
   <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
   <div class="q-inner-content">
   <div class="q-settings-head">
@@ -414,6 +430,8 @@
 </div>
 
 <style>
+  .q-in-dialog { gap: 16px; }
+  .q-in-dialog .q-settings-head { padding-bottom: 4px; }
   .q-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .q-settings-title { font-size: 20px; line-height: 26px; font-weight: 600; color: var(--q-text); }
   .q-settings-search { min-height: 36px; gap: 6px; padding-inline: 12px; }

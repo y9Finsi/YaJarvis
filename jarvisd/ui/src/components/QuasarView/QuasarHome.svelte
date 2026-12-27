@@ -377,35 +377,36 @@
   }
   .q-chat-card :global(.tg-h .ib.lg) {
     position: absolute;
-    top: 8px;
-    right: 112px;
+    top: 12px;
+    right: 92px;
     z-index: 2;
   }
   .q-chat-tools {
     position: absolute;
-    top: 8px;
-    right: 8px;
+    top: 12px;
+    right: 12px;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 4px;
     z-index: 2;
   }
   .q-chat-tools :is(a, button) {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-    border-radius: 10px;
-    border: 1px solid var(--q-border-strong);
-    background: var(--q-elevated);
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 999px;
+    border: 0;
+    background: transparent;
     color: var(--q-text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease);
   }
   .q-chat-tools :is(a, button):hover {
     color: var(--q-text);
-    background: var(--q-hover);
+    background: rgba(255, 255, 255, 0.06);
   }
   .q-chat-tools :global(.ic) {
     width: 16px;
@@ -447,18 +448,18 @@
   }
   @media (max-width: 600px) {
     .q-chat-card :global(.tg-h) {
-      padding: 0 148px 0 12px;
+      padding: 0 132px 0 12px;
     }
     .q-chat-card :global(.tg-h .ib.lg) {
-      right: 100px;
+      right: 88px;
     }
     .q-chat-tools {
-      gap: 4px;
-      right: 6px;
+      gap: 2px;
+      right: 8px;
     }
     .q-chat-tools :is(a, button) {
-      width: 42px;
-      min-width: 42px;
+      width: 36px;
+      min-width: 36px;
     }
     .q-chat-full :global(.tg) {
       height: min(560px, calc(100dvh - 120px));

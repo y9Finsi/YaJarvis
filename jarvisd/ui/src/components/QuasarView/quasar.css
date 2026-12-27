@@ -321,18 +321,19 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .q-nav-edit-btn:hover { color: var(--q-text); }
 .q-nav-edit-btn.active { color: var(--q-accent); background: var(--q-accent-soft); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }
 .q-nav-edit-btn .ic { width: 16px; height: 16px; }
-.q-header-gear {
+.qview .q-header-gear {
   position: relative;
   width: 36px;
   height: 36px;
   min-width: 36px;
   min-height: 36px;
   color: var(--q-text-2);
-  border: 1px solid transparent;
+  background: transparent;
+  border: 0;
   border-radius: 999px;
   transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), transform 140ms var(--q-ease);
 }
-.q-header-gear.active {
+.qview .q-header-gear.active {
   color: var(--q-accent);
   background: var(--q-accent-soft);
 }
@@ -1091,16 +1092,32 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 
 .qview .q-settings-dialog {
-  width: min(460px, calc(100% - 20px));
+  width: min(980px, calc(100% - 24px));
   max-width: none;
-  max-height: 85dvh;
+  max-height: 88dvh;
   margin: auto;
   padding: 0;
   border: 1px solid var(--q-border-strong);
   border-radius: 20px;
-  background: var(--q-card);
+  background: var(--q-bg);
   color: var(--q-text);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px rgba(0, 0, 0, 0.65);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px rgba(0, 0, 0, 0.72);
+}
+.qview .q-sd-body-full {
+  padding: 20px;
+  max-height: calc(88dvh - 60px);
+  overflow-y: auto;
+}
+@media (max-width: 760px) {
+  .qview .q-settings-dialog {
+    width: calc(100% - 12px);
+    max-height: 92dvh;
+    border-radius: 18px;
+  }
+  .qview .q-sd-body-full {
+    padding: 14px;
+    max-height: calc(92dvh - 56px);
+  }
 }
 .qview .q-settings-dialog[open],
 .qview .q-pin-dialog[open] {
@@ -1245,7 +1262,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview .q-native-widget .tg-h {
   border-bottom: 1px solid var(--q-border);
-  padding: 0 164px 0 16px;
+  padding: 0 136px 0 16px;
   gap: 8px;
 }
 .qview .q-native-widget .tg-msg time,
@@ -1307,24 +1324,35 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview .q-native-widget .tg-h .ib.lg,
 .qview .q-native-widget .tg-f .ib.lg {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
-  border-radius: 10px;
-  border: 1px solid var(--q-border-strong);
-  background: var(--q-elevated);
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
   color: var(--q-text-2);
+  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease);
 }
 .qview .q-native-widget .tg-h .ib.lg:hover,
 .qview .q-native-widget .tg-f .ib.lg:hover {
   color: var(--q-text);
-  background: var(--q-hover);
+  background: rgba(255, 255, 255, 0.06);
 }
 .qview .q-native-widget .tg-f .ib.lg.on {
   color: var(--q-accent);
-  border-color: rgba(106, 169, 255, 0.35);
   background: var(--q-accent-soft);
+}
+.qview .q-native-widget .tg-msg.out .b,
+.qview .q-native-widget .b.out {
+  background: rgba(106, 169, 255, 0.14);
+  color: var(--q-text);
+  border: 1px solid rgba(106, 169, 255, 0.18);
+}
+.qview .q-native-widget .b.in {
+  background: var(--q-elevated);
+  color: var(--q-text);
+  border: 1px solid var(--q-border);
 }
 .qview .q-native-widget .agenda {
   justify-content: flex-start;

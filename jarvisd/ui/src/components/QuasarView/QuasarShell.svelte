@@ -28,7 +28,7 @@
   import QuasarSettings from "./QuasarSettings.svelte";
   import QuasarPinned from "./QuasarPinned.svelte";
   import AmbientStatusLink from "./AmbientStatusLink.svelte";
-  import { LITE_COLORS, quasarModel, requestModelReset, setUiView, uiView, updateModelPrefs } from "./viewMode.js";
+  import { setUiView } from "./viewMode.js";
   import "./quasar.css";
 
   let { logout, sidebar, orb, navigation, children } = $props();
@@ -59,11 +59,6 @@
     set editing(v) { homeEditing = Boolean(v); },
     toggle() { homeEditing = !homeEditing; },
   });
-
-  function openQuickFind() {
-    settingsDialog?.close();
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
-  }
 
   function openSettingsDialog() {
     if (!settingsDialog) return;
@@ -339,7 +334,7 @@
   </div>
 
   <dialog
-    class="q-settings-dialog"
+    class="q-settings-dialog q-settings-dialog-full"
     bind:this={settingsDialog}
     aria-labelledby="q-settings-dlg-title"
     onclick={(e) => { if (e.target === settingsDialog) closeSettingsDialog(); }}
@@ -347,49 +342,11 @@
   >
     <div class="q-sd-inner">
       <div class="q-sd-head">
-        <h2 id="q-settings-dlg-title">Настройки панели</h2>
+        <h2 id="q-settings-dlg-title">Настройки</h2>
         <button type="button" class="q-icon-btn-sm" aria-label="Закрыть" onclick={closeSettingsDialog}>{@html icon("x")}</button>
       </div>
-      <div class="q-sd-body">
-        <div class="q-sd-group">
-          <span class="q-sd-label">Оформление</span>
-          <div class="q-segmented q-sd-seg" role="group" aria-label="Выбор вида панели">
-            <button type="button" class:active={$uiView === "stock"} onclick={() => setUiView("stock")}>Штатный вид</button>
-            <button type="button" class:active={$uiView === "quasar"} onclick={() => setUiView("quasar")}>Quasar Bridge</button>
-          </div>
-        </div>
-        <div class="q-sd-group">
-          <span class="q-sd-label">3D-модель</span>
-          <div class="q-chip-row" role="group" aria-label="Цвет корпуса">
-            {#each LITE_COLORS as c (c.id)}
-              <button
-                type="button"
-                class="q-chip q-pill-btn"
-                class:active={$quasarModel.color === c.id}
-                onclick={() => updateModelPrefs({ color: c.id })}
-              >
-                <span class={"q-swatch q-swatch-" + c.id} aria-hidden="true"></span>
-                <span>{c.label}</span>
-              </button>
-            {/each}
-          </div>
-          <div class="q-sd-actions">
-            <button type="button" class="q-pill-btn" aria-pressed={$quasarModel.autoRotate} onclick={() => updateModelPrefs({ autoRotate: !$quasarModel.autoRotate })}>
-              {$quasarModel.autoRotate ? "Стоп вращение" : "Автовращение"}
-            </button>
-            <button type="button" class="q-pill-btn" aria-pressed={$quasarModel.fallbackOnly} onclick={() => updateModelPrefs({ fallbackOnly: !$quasarModel.fallbackOnly })}>
-              {$quasarModel.fallbackOnly ? "Включить 3D" : "Статичная схема"}
-            </button>
-            <button type="button" class="q-pill-btn" onclick={requestModelReset}>Сбросить ракурс</button>
-          </div>
-        </div>
-        <div class="q-sd-group">
-          <div class="q-sd-links">
-            <button type="button" class="q-pill-btn" onclick={openQuickFind}>{@html icon("search")} <span>Поиск</span></button>
-            <a class="q-pill-btn" href="/speaker" onclick={closeSettingsDialog}>{@html icon("tune")} <span>Все настройки</span>{#if sidebar?.updateAvailable}<span class="q-sd-dot" aria-label="Есть обновления"></span>{/if}</a>
-            <button type="button" class="q-pill-btn q-pill-danger" onclick={() => { closeSettingsDialog(); logout?.(); }}>{@html icon("x")} <span>Выйти</span></button>
-          </div>
-        </div>
+      <div class="q-sd-body q-sd-body-full">
+        <QuasarSettings {sidebar} {logout} inDialog onNavigate={closeSettingsDialog} />
       </div>
     </div>
   </dialog>

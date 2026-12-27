@@ -5,6 +5,8 @@
 
 <script>
   // Каталог плагинов: всё бесплатно, ставится в одно нажатие.
+  import { page } from "$app/state";
+  import { EXTENSION_SECTIONS, selectedSection, catalogFilter } from "#components/QuasarView/subcategories.js";
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { uiView } from "#components/QuasarView/viewMode.js";
@@ -22,12 +24,18 @@
 
   let { catalog } = $props();
   let filters = $derived($uiView === "quasar" ? quasarFilters : stockFilters);
+  let extensionSection = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
+  let selectedStatus = $derived($uiView === "quasar" ? catalogFilter(extensionSection, filters.status) : filters.status);
+  let statusOptions = $derived($uiView === "quasar"
+    ? (extensionSection === "catalog" ? statuses.filter(([id]) => id === "all" || id === "available") : [])
+    : statuses);
   let busy = $state("");
   let filePicker = $state();
 
   const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
   let items = $derived.by(() => {
-    const { query, status, source, category, sort } = filters;
+    const { query, source, category, sort } = filters;
+    const status = selectedStatus;
     const words = norm(query).split(/\s+/).filter(Boolean);
     const list = (catalog?.plugins || []).filter((plugin) => {
       const x = plugin.x;
@@ -53,11 +61,11 @@
   let initialLoading = $derived(!$pluginInventory.hasData && !$pluginInventory.error);
   let emptyMessage = $derived(
     filters.query || filters.category || filters.source !== "all" ? "Ничего не найдено."
-    : filters.status === "installed" ? "Установленных плагинов пока нет."
+    : selectedStatus === "installed" ? "Установленных плагинов пока нет."
     : loadingCatalog ? "Загружаю каталог…"
     : catalog?.officialError || catalog?.communityError ? "Не удалось получить полный каталог."
-    : filters.status === "updates" ? "Доступных обновлений нет."
-    : filters.status === "available" ? "Доступных плагинов пока нет."
+    : selectedStatus === "updates" ? "Доступных обновлений нет."
+    : selectedStatus === "available" ? "Доступных плагинов пока нет."
     : "Каталог пуст."
   );
 
@@ -85,7 +93,7 @@
   };
 </script>
 
-<header class="ph"><h1>{$uiView === "quasar" ? "Плагины и инструменты" : "Каталог"}</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
+<header class="ph"><h1>{$uiView === "quasar" ? (extensionSection === "catalog" ? "Каталог" : extensionSection === "updates" ? "Обновления" : "Установленные плагины") : "Каталог"}</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
 
 <div class="cat-bar">
   <div class="cat-tools">
@@ -100,13 +108,15 @@
       {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
   </div>
+  {#if statusOptions.length}
   <div class="seg cat-sources" role="group" aria-label="Статус плагинов">
-    {#each statuses as [id, name] (id)}
-      <button type="button" aria-pressed={filters.status === id} class:on={filters.status === id} onclick={() => filters.status = id}>
+    {#each statusOptions as [id, name] (id)}
+      <button type="button" aria-pressed={selectedStatus === id} class:on={selectedStatus === id} onclick={() => filters.status = id}>
         {name}{#if id === "installed" && installedCount}<small>{installedCount}</small>{/if}
       </button>
     {/each}
   </div>
+  {/if}
 </div>
 
 {#if $pluginInventory.error}
@@ -120,7 +130,7 @@
   <p class="muted" role="status">Загружаю список плагинов…</p>
 {:else if $pluginInventory.hasData}
 <section class="sec cat-sec" aria-label="Список плагинов" aria-busy={$pluginInventory.loading}>
-  <div class="sec-h"><h2>{filters.status === "all" ? "Плагины" : statuses.find(([id]) => id === filters.status)[1]}</h2>{#if items.length}<p>Показано: {items.length}</p>{/if}</div>
+  <div class="sec-h"><h2>{selectedStatus === "all" ? "Плагины" : statuses.find(([id]) => id === selectedStatus)[1]}</h2>{#if items.length}<p>Показано: {items.length}</p>{/if}</div>
   <div class="sec-b cat-list">
     {#each items as plugin (plugin.key)}
       {@const x = plugin.x}

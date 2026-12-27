@@ -1,5 +1,8 @@
 <script>
   import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import QuasarSubnav from "./QuasarSubnav.svelte";
+  import { HOME_SECTIONS, homeSection, sectionTabs, widgetsForSection } from "./subcategories.js";
   import { api, icon, toast } from "#helpers/core.js";
   import { plCatalog, plHasUpdate, plLoad } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
@@ -66,8 +69,11 @@
 
   let layout = $state.raw(normalizeHomeLayout());
   let editing = $state(false);
-  let ordered = $derived(layout.order.filter((id) =>
+  const homeTabs = sectionTabs("/", HOME_SECTIONS);
+  let category = $derived(homeSection(page.url));
+  let availableWidgets = $derived(layout.order.filter((id) =>
     (id !== "events" || neutralEvents.length) && (id !== "updates" || showUpdates)));
+  let ordered = $derived(widgetsForSection(category, availableWidgets));
 
   function setLayout(next) {
     layout = next;
@@ -173,6 +179,9 @@
   </aside>
 {/snippet}
 
+<div class="q-home-group">
+  <QuasarSubnav tabs={homeTabs} active={category} label="Главная: разделы" />
+  {#if category === "overview"}
 <div class="q-home-layout">
   <button type="button" class="q-btn" aria-expanded={editing} onclick={() => editing = !editing}>
     {editing ? "Готово" : "Настроить сетку"}
@@ -188,11 +197,13 @@
     </div>
   {/if}
 </div>
+  {/if}
+</div>
 
 <div class="q-home-grid" data-columns={layout.columns}>
   {#each ordered as id, i (id)}
-    <div class="q-home-widget" data-widget={id} class:full={layout.full.includes(id)}>
-      {#if editing}
+    <div class="q-home-widget" data-widget={id} class:full={layout.full.includes(id) || ordered.length === 1}>
+      {#if editing && category === "overview"}
         <div class="q-widget-tools" role="group" aria-label={"Раскладка: " + HOME_WIDGETS[id]}>
           <span>{HOME_WIDGETS[id]}</span>
           <div class="q-section-actions">
@@ -213,3 +224,7 @@
     </div>
   {/each}
 </div>
+
+<style>
+  .q-home-group {display:grid;gap:12px;min-width:0}
+</style>

@@ -1,6 +1,7 @@
 <script>
   import { untrack, getContext } from "svelte";
   const choose = getContext("openAssistantPicker");
+  import { uiView } from "#components/QuasarView/viewMode.js";
   import { api, tip } from "#helpers/core.js";
   import { avatar, profileWakeWords } from "#state/panelState.js";
   import styles from "./ProfileBasics.module.css";
@@ -124,6 +125,24 @@
   }
 </script>
 
+{#snippet colorField()}
+    <div class="f">
+      <label for="p-color">Цвет {@html tip("Цвет значка в списке и кольца колонки, когда этот ассистент слушает и отвечает. Нажмите цвет — колонка покажет его на 3 секунды.")}</label>
+      <div class="ctl colors" id="p-color" role="group" aria-label="Цвет ассистента">
+        {#each colors as [color, hex] (color)}
+          <button class={"av c" + color} class:on={draft.color === color && (!ringColor || ringColor === hex)} data-c={color} type="button"
+            aria-label={"Цвет " + color} aria-pressed={draft.color === color} onclick={() => chooseColor(color, hex)}></button>
+        {/each}
+        <label class="swatch custom" class:on={!!ringColor && !colors.some(([, hex]) => hex === ringColor)} style:--c={ringColor || "#ffffff"}
+          title="Свой цвет кольца">
+          <input type="color" aria-label="Свой цвет кольца" value={ringColor || "#ffffff"}
+            oninput={(event) => chooseRing(event.currentTarget.value, false)}
+            onchange={(event) => chooseRing(event.currentTarget.value, true)}>
+        </label>
+      </div>
+    </div>
+{/snippet}
+
 <header class="ph who" class:selectable={!isNew}>
   {#if !isNew}<button class="profile-picker" type="button" aria-label="Выбрать ассистента" aria-haspopup="dialog" onclick={choose}></button>{/if}
   <span id="pav" class="ringbox">{@html avatar(draft, true)}</span>
@@ -145,21 +164,7 @@
       <input id="p-name" type="text" maxlength="40" value={draft.name} placeholder="Например, Джарвис"
         oninput={(event) => edit("name", event.currentTarget.value)}>
     </div>
-    <div class="f">
-      <label for="p-color">Цвет {@html tip("Цвет значка в списке и кольца колонки, когда этот ассистент слушает и отвечает. Нажмите цвет — колонка покажет его на 3 секунды.")}</label>
-      <div class="ctl colors" id="p-color" role="group" aria-label="Цвет ассистента">
-        {#each colors as [color, hex] (color)}
-          <button class={"av c" + color} class:on={draft.color === color && (!ringColor || ringColor === hex)} data-c={color} type="button"
-            aria-label={"Цвет " + color} aria-pressed={draft.color === color} onclick={() => chooseColor(color, hex)}></button>
-        {/each}
-        <label class="swatch custom" class:on={!!ringColor && !colors.some(([, hex]) => hex === ringColor)} style:--c={ringColor || "#ffffff"}
-          title="Свой цвет кольца">
-          <input type="color" aria-label="Свой цвет кольца" value={ringColor || "#ffffff"}
-            oninput={(event) => chooseRing(event.currentTarget.value, false)}
-            onchange={(event) => chooseRing(event.currentTarget.value, true)}>
-        </label>
-      </div>
-    </div>
+    {#if $uiView !== "quasar"}{@render colorField()}{/if}
     <div class="f">
       <label for="p-prompt">Характер {@html tip("Системный промпт: кто такой Джарвис и как он общается. Характеры редактируются в разделе «Характеры».")}</label>
       <select id="p-prompt" disabled={dot} aria-describedby={dot ? "dot-prompt-note" : undefined} value={draft.prompt} onchange={(event) => edit("prompt", event.currentTarget.value)}>
@@ -171,6 +176,7 @@
         <p id="dot-prompt-note" class="muted">У Dot свой характер в ChatGPT. Чтобы использовать выбранный здесь характер, откройте вкладку «Модель» и выберите GPT-Live.</p>
       {/if}
     </div>
+    {#if $uiView === "quasar"}{@render colorField()}{/if}
     <div class="f">
       <span class="lbl">Слова активации {@html tip("Отметьте одно или несколько слов для этого ассистента. Одно слово нельзя назначить сразу двум ассистентам.")}</span>
       <div class={styles.wakeList} id="p-wake-words" role="group" aria-label="Слова активации">

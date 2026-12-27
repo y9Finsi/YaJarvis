@@ -1,11 +1,16 @@
 <script>
   import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import QuasarSubnav from "./QuasarSubnav.svelte";
+  import { EXTENSION_SECTIONS, sectionTabs, selectedSection } from "./subcategories.js";
   import { api, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import QuasarCommitments from "./QuasarCommitments.svelte";
   import { hasCapability } from "./ambientApi.js";
 
   let { children } = $props();
+  const tabs = sectionTabs("/plugins", EXTENSION_SECTIONS);
+  let category = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
   let hasMac = $derived(hasCapability($speaker, "mac"));
   let macTasks = $derived($speaker?.audience === "owner_only" && Array.isArray($speaker?.mac?.tasks) ? $speaker.mac.tasks : []);
   let scenarios = $state.raw([]);
@@ -53,6 +58,8 @@
 </script>
 
 <div class="q-pane-inner">
+  <QuasarSubnav {tabs} active={category} label="Расширения: разделы" />
+  {#if category === "scenarios"}
   <section class="q-section" aria-label="Сценарии">
     <div class="q-section-head">
       <h2 class="q-section-title">Сценарии</h2>
@@ -106,10 +113,7 @@
     <p class="q-muted">Студия нод и YAM относятся к старому Go-мосту (нет аналога в API YaJarvis).</p>
   </section>
 
-  <section class="q-section q-reused" id="q-catalog" aria-label="Плагины и инструменты">
-    {@render children?.()}
-  </section>
-
+  {:else if category === "tasks"}
   <QuasarCommitments />
 
   <section class="q-section" aria-label="Задачи Mac">
@@ -140,4 +144,10 @@
     </div>
   </section>
 
+  {:else}
+  <section class="q-section q-reused" id="q-catalog" aria-label="Плагины и инструменты">
+    {@render children?.()}
+  </section>
+
+  {/if}
 </div>

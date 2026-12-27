@@ -11,6 +11,7 @@
   import { reload } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
   import LiteModel from "./LiteModel.svelte";
+  import QuasarSubnav from "./QuasarSubnav.svelte";
   import QuasarHome from "./QuasarHome.svelte";
   import QuasarExtensions from "./QuasarExtensions.svelte";
   import QuasarSettings from "./QuasarSettings.svelte";
@@ -61,6 +62,15 @@
   let isTabExtLanding = $derived(route.url.pathname === "/plugins");
   let isTabSettingsLanding = $derived(route.url.pathname === "/speaker" && !route.url.hash);
   let isAiRoute = $derived(activeTab === "ai");
+  let aiCategory = $derived(route.url.pathname.startsWith("/connections") ? "providers"
+    : route.url.pathname === "/characters" ? "characters"
+    : route.url.pathname === "/memory" ? "memory" : "profiles");
+  let aiTabs = $derived([
+    { id: "profiles", label: "Ассистенты", href: profilePath(activeProfileId) },
+    { id: "providers", label: "Провайдеры", href: "/connections" },
+    { id: "characters", label: "Характеры", href: "/characters" },
+    { id: "memory", label: "Память", href: "/memory" },
+  ]);
 
   let statusMeta = $derived.by(() => {
     const st = orb?.state || "idle";
@@ -238,31 +248,31 @@
         {:else if isAiRoute}
           <div class="q-pane-inner">
             <section class="q-section" aria-label="Разделы настройки ИИ">
-              <div class="q-chip-row">
-                {#each profiles as p (p.id)}
-                  <a
-                    class="q-chip"
-                    class:active={route.url.pathname === profilePath(p.id)}
-                    href={profilePath(p.id)}
-                  >
-                    {p.name}{p.active ? " · актив." : ""}
-                  </a>
-                {/each}
-                <a class="q-chip" class:active={route.url.pathname === "/profiles/new"} href="/profiles/new">+ Новый</a>
-                <a class="q-chip" class:active={route.url.pathname.startsWith("/connections")} href="/connections">Провайдеры</a>
-                <a class="q-chip" class:active={route.url.pathname === "/characters"} href="/characters">Характеры</a>
-                <a class="q-chip" class:active={route.url.pathname === "/memory"} href="/memory">Память</a>
-              </div>
+              <QuasarSubnav tabs={aiTabs} active={aiCategory} label="Настройка ИИ" />
+              {#if aiCategory === "profiles"}
+                <div class="q-chip-row" aria-label="Ассистенты">
+                  {#each profiles as p (p.id)}
+                    <a class="q-chip" class:active={route.url.pathname === profilePath(p.id)} href={profilePath(p.id)}>
+                      {p.name}{p.active ? " · актив." : ""}
+                    </a>
+                  {/each}
+                  <a class="q-chip" class:active={route.url.pathname === "/profiles/new"} href="/profiles/new">+ Новый</a>
+                </div>
+              {/if}
               {@render subbar()}
             </section>
-            <div class="q-reused">
+            <div class="q-reused q-ai-fields">
               {@render children?.()}
             </div>
-            <QuasarAmbientCard showFacts={route.url.pathname === "/memory"} />
-            <QuasarPersonaPrivate />
-            <p class="q-muted">
-              Свой Silero/Uniproxy TTS, классификатор маршрутов и CRUD OpenAI-совместимых провайдеров — функции старого Go-моста (нет аналога в API YaJarvis).
-            </p>
+            {#if aiCategory === "profiles" || aiCategory === "memory"}
+              <QuasarAmbientCard showFacts={aiCategory === "memory"} />
+            {/if}
+            {#if aiCategory === "profiles" || aiCategory === "characters"}
+              <QuasarPersonaPrivate />
+            {/if}
+            {#if aiCategory === "providers"}
+              <p class="q-muted">Свой Silero/Uniproxy TTS, классификатор маршрутов и CRUD OpenAI-совместимых провайдеров — функции старого Go-моста (нет аналога в API YaJarvis).</p>
+            {/if}
           </div>
         {:else}
           <div class="q-pane-inner">
@@ -321,3 +331,20 @@
     </a>
   </dialog>
 </div>
+
+<style>
+  /* Group only the short fields of the AI profile; use their existing controls
+     and keep Stock, full-width prompts, groups and the outer shell unchanged. */
+  .q-ai-fields :global(.sec-b > .f > input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file])),
+  .q-ai-fields :global(.sec-b > .f > select) {max-width:min(100%,440px)}
+  @media(min-width:861px) {
+    .q-ai-fields :global(#profile-basics > .sec-b) {grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-wake-words)) {grid-column:1/-1}
+    .q-ai-fields :global(#profile-basics #p-color) {max-width:100%;flex-wrap:wrap}
+  }
+  @media(min-width:681px) and (max-width:860px) {
+    .q-ai-fields :global(#profile-basics > .sec-b) {grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-wake-words)),
+    .q-ai-fields :global(#profile-basics > .sec-b > .f:has(#p-color)) {grid-column:1/-1}
+  }
+</style>

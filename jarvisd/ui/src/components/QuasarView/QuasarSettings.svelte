@@ -1,5 +1,8 @@
 <script>
   import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import QuasarSubnav from "./QuasarSubnav.svelte";
+  import { SETTINGS_SECTIONS, sectionTabs, selectedSection } from "./subcategories.js";
   import { api, copyText, icon, toast } from "#helpers/core.js";
   import { S, speaker } from "#state/panelState.js";
   import QuasarPinned from "./QuasarPinned.svelte";
@@ -15,6 +18,8 @@
   } from "./viewMode.js";
 
   let { sidebar, logout } = $props();
+  const tabs = sectionTabs("/speaker", SETTINGS_SECTIONS);
+  let category = $derived(selectedSection(page.url, SETTINGS_SECTIONS));
   let state = $derived($speaker || S);
   let sys = $derived(state?.sys || {});
   let sp = $derived(state?.speaker || {});
@@ -30,16 +35,16 @@
     ["Системные звуки", "/speaker#sounds", "speaker", "Мелодии и отклики"],
     ["Режимы", "/speaker#modes", "moon", "DND, ночной режим, кнопки"],
     ["Микрофоны и биометрия", "/speaker#wake", "mic", "Активация, отклик, голоса"],
+    ["Свет и часы", "/speaker#light", "sun", "Существующие настройки экрана"],
   ];
 
-  const hardwareLinks = [
+  const networkLinks = [
     ["Сеть и Bluetooth", "/speaker#bluetooth", "wifi", "Wi-Fi точка доступа, BT"],
     ["Колонки дома", "/speaker#house", "home", "Мультирум, стереопара"],
-    ["Свет и часы", "/speaker#light", "sun", "Существующие настройки экрана"],
-    ["Система и регион", "/speaker#system", "tune", "Город, часовой пояс, язык"],
   ];
 
   const maintenanceLinks = [
+    ["Система и регион", "/speaker#system", "tune", "Город, часовой пояс, язык"],
     ["Безопасность", "/security", "shield", "Пароль, доступ, службы"],
     ["Обновления", "/security#updates", "bolt", "Версия и обновления"],
     ["Резервная копия", "/security#backup", "read", "Архив и восстановление"],
@@ -82,6 +87,8 @@
 </script>
 
 <div class="q-pane-inner">
+  <QuasarSubnav {tabs} active={category} label="Настройки: разделы" />
+  {#if category === "general"}
   <QuasarPinned training={sidebar?.training} />
   <QuasarStats />
 
@@ -144,52 +151,11 @@
     </div>
   </section>
 
+  {:else if category === "device"}
   <section class="q-section" aria-label="Поведение и звук">
     <h2 class="q-section-title">Поведение и звук</h2>
     <div class="q-grid-2">
       {#each behaviorLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href}>
-          <span class="q-card-link-ic">{@html icon(ic)}</span>
-          <span class="q-card-link-body">
-            <b>{label}</b>
-            <small>{desc}</small>
-          </span>
-        </a>
-      {/each}
-    </div>
-    <p class="q-muted">Настройки старого Go-моста (SIGHUP, перезапуск моста, «Слушать после ответа») не имеют аналога в YaJarvis.</p>
-  </section>
-
-  <section class="q-section" aria-label="Оборудование и сеть">
-    <h2 class="q-section-title">Оборудование и сеть</h2>
-    <div class="q-spec-grid">
-      <div class="q-spec-card">
-        <div class="lbl">Устройство</div>
-        <div class="val">{sp.model || "Яндекс Станция"}</div>
-        <div class="sub">{sp.local_domain || "yajarvis.local"}</div>
-      </div>
-      <div class="q-spec-card">
-        <div class="lbl">Версия YaJarvis</div>
-        <div class="val">{state?.version ? `v${state.version}` : "—"}</div>
-        <div class="sub">{sp.mic_why || (sp.mic ? "Микрофон подключён" : "Нет микрофона")}</div>
-      </div>
-      <div class="q-spec-card">
-        <div class="lbl">Память RAM</div>
-        <div class="val">
-          {sys.mem_total_mb && sys.mem_avail_mb != null
-            ? `${sys.mem_total_mb - sys.mem_avail_mb} / ${sys.mem_total_mb} МБ`
-            : "—"}
-        </div>
-        <div class="sub">{sys.temp_c ? `CPU ${Math.round(sys.temp_c)}°C` : "Температура н/д"}</div>
-      </div>
-      <div class="q-spec-card">
-        <div class="lbl">Wi-Fi</div>
-        <div class="val">{sys.wifi_dbm ? `${sys.wifi_dbm} дБм` : "—"}</div>
-        <div class="sub">{sp.muted ? "Микрофон выкл." : "Активно"}</div>
-      </div>
-    </div>
-    <div class="q-grid-2">
-      {#each hardwareLinks as [label, href, ic, desc] (href)}
         <a class="q-card-link" {href}>
           <span class="q-card-link-ic">{@html icon(ic)}</span>
           <span class="q-card-link-body">
@@ -208,7 +174,26 @@
         </a>
       {/if}
     </div>
+    <p class="q-muted">Настройки старого Go-моста (SIGHUP, перезапуск моста, «Слушать после ответа») не имеют аналога в YaJarvis.</p>
   </section>
+
+  {:else if category === "network"}
+  <section class="q-section" aria-label="Сеть и подключённые устройства">
+    <h2 class="q-section-title">Сеть и подключённые устройства</h2>
+    <div class="q-grid-2">
+      {#each networkLinks as [label, href, ic, desc] (href)}
+        <a class="q-card-link" {href}>
+          <span class="q-card-link-ic">{@html icon(ic)}</span>
+          <span class="q-card-link-body">
+            <b>{label}</b>
+            <small>{desc}</small>
+          </span>
+        </a>
+      {/each}
+    </div>
+  </section>
+
+  {:else if category === "ambient"}
 
   <section class="q-section" aria-label="Агрегаты фона">
     <h2 class="q-section-title">Фоновое участие — статистика</h2>
@@ -262,6 +247,36 @@
     </div>
   </section>
 
+  {:else if category === "system"}
+  <section class="q-section" aria-label="Оборудование и сеть">
+    <h2 class="q-section-title">Оборудование и сеть</h2>
+    <div class="q-spec-grid">
+      <div class="q-spec-card">
+        <div class="lbl">Устройство</div>
+        <div class="val">{sp.model || "Яндекс Станция"}</div>
+        <div class="sub">{sp.local_domain || "yajarvis.local"}</div>
+      </div>
+      <div class="q-spec-card">
+        <div class="lbl">Версия YaJarvis</div>
+        <div class="val">{state?.version ? `v${state.version}` : "—"}</div>
+        <div class="sub">{sp.mic_why || (sp.mic ? "Микрофон подключён" : "Нет микрофона")}</div>
+      </div>
+      <div class="q-spec-card">
+        <div class="lbl">Память RAM</div>
+        <div class="val">
+          {sys.mem_total_mb && sys.mem_avail_mb != null
+            ? `${sys.mem_total_mb - sys.mem_avail_mb} / ${sys.mem_total_mb} МБ`
+            : "—"}
+        </div>
+        <div class="sub">{sys.temp_c ? `CPU ${Math.round(sys.temp_c)}°C` : "Температура н/д"}</div>
+      </div>
+      <div class="q-spec-card">
+        <div class="lbl">Wi-Fi</div>
+        <div class="val">{sys.wifi_dbm ? `${sys.wifi_dbm} дБм` : "—"}</div>
+        <div class="sub">{sp.muted ? "Микрофон выкл." : "Активно"}</div>
+      </div>
+    </div>
+  </section>
   <section class="q-section" aria-label="Обслуживание">
     <h2 class="q-section-title">Обслуживание</h2>
     <div class="q-grid-2">
@@ -304,4 +319,5 @@
     </div>
     <pre class="q-log-viewer">{logText}</pre>
   </section>
+  {/if}
 </div>

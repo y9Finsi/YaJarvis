@@ -1141,4 +1141,258 @@ mod tests {
         assert!(json.contains("\"production_ready\":false"));
         assert!(json.contains("dedicated_input_output_not_verified"));
     }
+
+
+    // Process/filesystem test of the existing isolated runner, not production
+    // ingress or hardware. Synthetic values only; no Player, Mic, or network.
+    #[cfg(unix)]
+    mod process_leak_fixture {
+        use super::*;
+        use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio},
+            time::{Duration, Instant}};
+
+        const CHILD_TEST: &str = "private_session::tests::process_leak_fixture::isolated_child";
+        const MODE_ENV: &str = "JARVIS_W10_FIXTURE_MODE";
+        const ROOT_ENV: &str = "JARVIS_W10_FIXTURE_ROOT";
+        const BASELINE: &str = "fixture-normal-journal-baseline";
+        const LOG_BASELINE: &str = "fixture-local-log-baseline";
+        const PCM_IN: &[u8] = b"CANARY-PCM-IN-7B9E-0001X";
+        const PCM_OUT: &[u8] = b"CANARY-PCM-OUT-7B9E-0001";
+
+        fn samples(bytes: &[u8]) -> Vec<i16> {
+            assert_eq!(bytes.len() % 2, 0);
+            bytes.chunks_exact(2).map(|p| i16::from_le_bytes([p[0],p[1]])).collect()
+        }
+
+        fn no_canary(bytes: &[u8]) {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let mut needles=vec![CANARY_IN.as_bytes().to_vec(),CANARY_OUT.as_bytes().to_vec(),PCM_IN.to_vec(),PCM_OUT.to_vec()];
+            for marker in [PCM_IN,PCM_OUT] {
+                needles.push(serde_json::to_vec(&samples(marker)).unwrap());
+                needles.push(STANDARD.encode(marker).into_bytes());
+            }
+            for needle in needles {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+                    "synthetic canary found in a tested persistence surface");
+            }
+        }
+
+        // Real isolated runner, dedicated deterministic test provider only.
+        struct ProcessRoute { config: PrivateRouteConfig, calls: std::sync::Mutex<Vec<&'static str>> }
+        impl IsolatedProvider for ProcessRoute {
+            fn config(&self) -> &PrivateRouteConfig { &self.config }
+            fn stt<'a>(&'a self, pcm: &'a [i16]) -> PrivateStage<'a,String> {
+                Box::pin(async move {
+                    assert!(pcm==samples(PCM_IN).as_slice());
+                    self.calls.lock().unwrap().push("stt");
+                    Ok(CANARY_IN.into())
+                })
+            }
+            fn llm<'a>(&'a self,prompt:&'static str,text:&'a str) -> PrivateStage<'a,String> {
+                Box::pin(async move {
+                    assert_eq!(prompt,PRIVATE_PROMPT);
+                    no_canary(prompt.as_bytes());
+                    assert!(text == CANARY_IN);
+                    self.calls.lock().unwrap().push("llm");
+                    Ok(CANARY_OUT.into())
+                })
+            }
+            fn tts<'a>(&'a self,text:&'a str) -> PrivateStage<'a,PrivateAudio> {
+                Box::pin(async move {
+                    assert!(text == CANARY_OUT);
+                    self.calls.lock().unwrap().push("tts");
+                    Ok(PrivateAudio { rate:16_000,pcm:samples(PCM_OUT) })
+                })
+            }
+        }
+
+        fn inventory(dir:&Path) -> BTreeMap<PathBuf,Vec<u8>> {
+            fn walk(dir:&Path, root:&Path, out:&mut BTreeMap<PathBuf,Vec<u8>>) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry=entry.unwrap();
+                    let ty=entry.file_type().unwrap();
+                    let path=entry.path();
+                    assert!(!ty.is_symlink(),"fixture must not follow symlinks");
+                    if ty.is_dir() {
+                        walk(&path,root,out);
+                    } else if ty.is_file() {
+                        let bytes=fs::read(&path).unwrap();
+                        no_canary(bytes.as_slice());
+                        no_canary(path.strip_prefix(root).unwrap().to_string_lossy().as_bytes());
+                        out.insert(path.strip_prefix(root).unwrap().to_owned(),bytes);
+                    }
+                }
+            }
+            let mut out=BTreeMap::new();
+            walk(dir,dir,&mut out);
+            out
+        }
+
+        fn wait_for_file(path:&Path) {
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while !path.is_file() {
+                assert!(Instant::now()<deadline,"fixture handshake timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+        struct FixtureChild(Child);
+        impl Drop for FixtureChild {
+            fn drop(&mut self) { let _=self.0.kill(); let _=self.0.wait(); }
+        }
+        impl FixtureChild {
+            fn marker(&mut self,path:&Path) {
+                let deadline=Instant::now()+Duration::from_secs(10);
+                while !path.is_file() {
+                    assert!(self.0.try_wait().unwrap().is_none(),"fixture child exited before handshake");
+                    assert!(Instant::now()<deadline,"fixture child handshake timed out");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            fn finish(&mut self) -> std::process::ExitStatus {
+                let deadline=Instant::now()+Duration::from_secs(10);
+                loop {
+                    if let Some(status)=self.0.try_wait().unwrap() { return status; }
+                    assert!(Instant::now()<deadline,"fixture child did not exit");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        fn spawn(root:&Path, mode:&str) -> FixtureChild {
+            let stdout=fs::File::create(root.join(format!("{mode}.stdout"))).unwrap();
+            let stderr=fs::File::create(root.join(format!("{mode}.stderr"))).unwrap();
+            FixtureChild(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact",CHILD_TEST,"--ignored","--nocapture","--test-threads=1"])
+                .current_dir(root).env_clear().env("HOME",root).env("TMPDIR",root)
+                .env(MODE_ENV,mode).env(ROOT_ENV,root)
+                .stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr))
+                .spawn().unwrap())
+        }
+
+        // Ignored in ordinary discovery; invoked only by our test binary
+        // parent with a fresh temp directory and a cleared environment.
+        #[test]
+        #[ignore = "isolated W10 subprocess helper"]
+        fn isolated_child() {
+            let mode=std::env::var(MODE_ENV).expect("fixture subprocess only");
+            assert!(matches!(mode.as_str(),"clean"|"cancel"|"crash"|"restart"));
+            let root=PathBuf::from(std::env::var_os(ROOT_ENV).expect("fixture root"));
+            assert_eq!(fs::canonicalize(&root).unwrap(),fs::canonicalize(std::env::current_dir().unwrap()).unwrap());
+            assert!(root.file_name().unwrap().to_string_lossy().starts_with("w10-fixture-"));
+            let data=root.join("data");
+            fs::create_dir_all(&data).unwrap();
+            let _store=crate::settings::Store::open(data.join("settings.json")).unwrap();
+            let memory=crate::memory::Memory::load(data.join("chatgpt-chat.json"),Box::new(||true),
+                Box::new(||jiff::Timestamp::from_second(1_800_000_000).unwrap().to_zoned(jiff::tz::TimeZone::UTC)));
+            if mode=="restart" {
+                assert!(!PrivateSessionManager::new().is_active());
+                let context=memory.context(4000);
+                assert!(context.contains(BASELINE),"ordinary baseline still readable after restart");
+                no_canary(context.as_bytes());
+                inventory(&data);
+                return;
+            }
+
+            // Prove the real normal journal→memory persistence path and logging
+            // are working, not mocked/empty. The private runner receives none
+            // of these handles and may not alter their baseline.
+            let journal=crate::journal::Journal::default();
+            let memory_hook=memory.clone();
+            *journal.on_remember.lock().unwrap()=Some(Box::new(move |turn|memory_hook.add(&turn.text,&turn.answer)));
+            journal.note("fixture",BASELINE,"ordinary fixture response");
+            assert!(memory.context(4000).contains(BASELINE));
+            assert_eq!(journal.history().len(),1);
+            crate::logkeep::start(&data);
+            crate::logkeep::push(log::Level::Info,&format!("{LOG_BASELINE}\n"));
+            crate::logkeep::flush();
+            let tape=crate::heard::store().open();
+            crate::heard::store().push(tape,&[17,23]);
+            let normal_journal=serde_json::to_vec(&journal.items(100)).unwrap();
+            let normal_history=serde_json::to_vec(&journal.history()).unwrap();
+            let normal_context=memory.context(4000);
+            fs::write(root.join("baseline-ready"),b"ready").unwrap();
+            wait_for_file(&root.join("go"));
+
+            let mgr=entered();
+            let adapter=ProcessRoute{config:route(),calls:Default::default()};
+            let pcm=samples(PCM_IN);
+            let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            rt.block_on(async {
+                let reply=run_isolated_turn(&mgr,"owner",&pcm,&adapter,&||3_000).await.unwrap();
+                assert_eq!(*adapter.calls.lock().unwrap(),["stt","llm","tts"]);
+                assert_eq!(crate::heard::store().pos(tape),2);
+                assert_eq!(crate::heard::store().open(),tape+1);
+                assert!(normal_journal==serde_json::to_vec(&journal.items(100)).unwrap());
+                assert!(normal_history==serde_json::to_vec(&journal.history()).unwrap());
+                assert!(normal_context==memory.context(4000));
+                if mode=="crash" {
+                    // Hold an outstanding output lease and synthetic bytes in
+                    // memory. Parent kills only this test subprocess, never
+                    // a real service. No destructors run in the crash branch.
+                    fs::write(root.join("private-ready"),b"ready").unwrap();
+                    std::thread::sleep(Duration::from_secs(10));
+                    drop(reply);
+                    panic!("parent failed to terminate isolated fixture");
+                }
+                if mode=="cancel" {
+                    mgr.lock().unwrap().exit(ExitReason::UserExit).unwrap();
+                    let mut frames=0;
+                    assert!(matches!(reply.consume_fixture(|_,_|frames+=1),Err(PrivateTurnError::NotAuthorized)));
+                    assert_eq!(frames,0);
+                } else {
+                    let mut actual=Vec::new();
+                    reply.consume_fixture(|rate,chunk|{
+                        assert_eq!(rate,16_000);
+                        actual.extend_from_slice(chunk);
+                    }).unwrap();
+                    assert!(actual==samples(PCM_OUT));
+                    mgr.lock().unwrap().exit(ExitReason::UserExit).unwrap();
+                }
+                assert!(!mgr.lock().unwrap().is_active());
+                no_canary(&serde_json::to_vec(&mgr.lock().unwrap().panel_status()).unwrap());
+            });
+            assert!(normal_journal==serde_json::to_vec(&journal.items(100)).unwrap());
+            assert!(normal_history==serde_json::to_vec(&journal.history()).unwrap());
+            assert!(normal_context==memory.context(4000));
+            no_canary(memory.context(4000).as_bytes());
+            crate::logkeep::flush();
+        }
+
+        #[test]
+        fn private_runner_process_filesystem_canaries_clean_cancel_crash_and_restart() {
+            let temp=TempRoot(std::env::temp_dir().join(format!("w10-fixture-{}",crate::settings::rand_hex(8))));
+            fs::create_dir(&temp.0).unwrap();
+            for mode in ["clean","cancel","crash"] {
+                let root=temp.0.join(format!("w10-fixture-{mode}"));
+                fs::create_dir(&root).unwrap();
+                let mut child=spawn(&root,mode);
+                child.marker(&root.join("baseline-ready"));
+                let baseline=inventory(&root.join("data"));
+                assert!(baseline.keys().any(|p|p.ends_with("settings.json")));
+                assert!(baseline.values().any(|b|b.windows(BASELINE.len()).any(|w|w==BASELINE.as_bytes())));
+                assert!(baseline.values().any(|b|b.windows(LOG_BASELINE.len()).any(|w|w==LOG_BASELINE.as_bytes())));
+                fs::write(root.join("go"),b"go").unwrap();
+                if mode=="crash" {
+                    child.marker(&root.join("private-ready"));
+                    child.0.kill().unwrap();
+                    assert!(!child.finish().success());
+                } else {
+                    assert!(child.finish().success(),"clean/cancel fixture failed");
+                }
+                let after=inventory(&root.join("data"));
+                assert!(baseline==after,"private fixture unexpectedly changed persisted baseline");
+                // Includes captured stdout/stderr and binary file bytes, not
+                // just JSON fields or file names.
+                inventory(&root);
+                if mode=="crash" {
+                    let mut restart=spawn(&root,"restart");
+                    assert!(restart.finish().success(),"restart fixture failed");
+                    inventory(&root);
+                }
+            }
+        }
+    }
 }

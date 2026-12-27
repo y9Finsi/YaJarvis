@@ -630,6 +630,8 @@ pub struct Engine {
     pub raw_mic: Arc<crate::audio::RawMicBuf>,
     pub ambient_audio: Mutex<crate::ambient_audio::AmbientAudio>,
     pub ambient_policy: Mutex<crate::ambient_policy::AmbientPolicy>,
+    proactive_events: Mutex<crate::proactive_events::Events>,
+    proactive_lease: Mutex<Option<crate::audio::IdlePlaybackLease>>,
     pub(crate) ambient_pilot: Mutex<crate::ambient_pilot::Pilot>,
     pub(crate) commitment_lock: tokio::sync::Mutex<()>,
     pub ambient_speech: Mutex<crate::ambient_speech::AmbientSpeechController>,
@@ -1285,6 +1287,8 @@ impl Engine {
             store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic,
             ambient_audio: Mutex::new(crate::ambient_audio::AmbientAudio::disabled()),
             ambient_policy: Mutex::new(ambient_policy),
+            proactive_events: Mutex::default(),
+            proactive_lease: Mutex::default(),
             ambient_pilot: Mutex::default(),
             commitment_lock: tokio::sync::Mutex::default(),
             ambient_speech: Mutex::new(crate::ambient_speech::AmbientSpeechController::new()),
@@ -1547,6 +1551,7 @@ impl Engine {
 
     /// Слушать микрофон в своём потоке: слово, звук в разговор, перебивание.
     pub fn run(self: &Arc<Self>, mut det: Detector) {
+        self.start_proactive_events();
         let w = Arc::downgrade(self);
         if let Some(c) = crate::cmdspot::CmdSpotter::new(
             &self.data,
@@ -3938,6 +3943,9 @@ impl Engine {
 
     /// Запомнить отказ. Возвращает запасного, если вопрос можно отдать ему.
     fn assistant_failed(&self, id: &str, failure: &crate::voice_error::VoiceFailure) -> Option<String> {
+        if !failure.expected {
+            self.observe_proactive_voice(id, false);
+        }
         let s = self.store.get();
         self.pauses.failed(&s, id, failure, Instant::now(), &|p| profile_missing(&self.host, &s, p).is_empty())
     }
@@ -4483,6 +4491,7 @@ impl Engine {
                         if is_loud {
                             if !answered {
                                 self.pauses.answered(&p.id);
+                                self.observe_proactive_voice(&p.id, true);
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
                                 st.replay = None;
@@ -5617,6 +5626,173 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    fn proactive_scope(&self) -> (String, String, bool) {
+        let (profile, engine) = self.store.with(|s| {
+            s.active_profile_ref().map(|p| (p.id.clone(), p.engine.clone()))
+                .unwrap_or_default()
+        });
+        (profile, engine, self.is_private_mode())
+    }
+
+    pub(crate) fn proactive_snapshot(&self) -> crate::proactive_events::Snapshot {
+        let (profile, engine, private) = self.proactive_scope();
+        let mut events = self.proactive_events.lock().unwrap();
+        events.synchronize(&profile, &engine, private, Instant::now());
+        events.snapshot()
+    }
+
+    pub(crate) fn set_proactive_events(
+        &self, enabled: bool, expected_profile: Option<&str>, consent: bool, minutes: u32, audible: bool,
+    ) -> Result<crate::proactive_events::Snapshot, &'static str> {
+        if !enabled {
+            self.cancel_proactive_audio();
+            let mut events = self.proactive_events.lock().unwrap();
+            events.clear();
+            return Ok(events.snapshot());
+        }
+        let (profile, engine, private) = self.proactive_scope();
+        let mut events = self.proactive_events.lock().unwrap();
+        let now = Instant::now();
+        events.synchronize(&profile, &engine, private, now);
+        if private || expected_profile != Some(profile.as_str()) {
+            return Err("Профиль сменился или включён приватный режим. Повторите подтверждение.");
+        }
+        events.enable(&profile, &engine, consent, minutes, now, Self::now_ms(), audible)?;
+        Ok(events.snapshot())
+    }
+
+    fn observe_proactive_voice(&self, profile_id: &str, success: bool) {
+        let (profile, engine, private) = self.proactive_scope();
+        let mut events = self.proactive_events.lock().unwrap();
+        events.synchronize(&profile, &engine, private, Instant::now());
+        events.voice(profile_id, &engine, success, Self::now_ms());
+    }
+
+    fn start_proactive_events(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(e) = weak.upgrade() else { return };
+                let (profile, engine, private) = e.proactive_scope();
+                let ticket = {
+                    let mut events = e.proactive_events.lock().unwrap();
+                    events.synchronize(&profile, &engine, private, Instant::now());
+                    if events.enabled() && !crate::plugin_voice::RESERVED.contains(&engine.as_str()) {
+                        // Metadata only: never a provider RPC or connection probe.
+                        events.runtime(e.host.supports_realtime(&engine), Self::now_ms());
+                    }
+                    events.take_audio(Instant::now())
+                };
+                if let Some(ticket) = ticket {
+                    let _ = tokio::task::spawn_blocking(move || e.play_proactive_audio(ticket)).await;
+                }
+            }
+        });
+    }
+
+    fn cancel_proactive_audio(&self) {
+        let mut events = self.proactive_events.lock().unwrap();
+        events.cancel_audio();
+        if let Some(lease) = self.proactive_lease.lock().unwrap().take() {
+            self.player.interrupt_idle(lease);
+        }
+    }
+
+    fn proactive_audio_allowed(&self, epoch: u64, owns_output: bool) -> bool {
+        if self.speech_generation() != epoch || self.mic.is_muted() || self.is_private_mode()
+            || self.actively_talking() || self.music.playing() || self.music.alice_playing()
+            || self.timers.is_ringing() || crate::multiroom::house::on_call()
+            || self.error_speaking.load(Ordering::Acquire)
+            || (!owns_output && (self.saying.load(Ordering::Acquire) || self.player.playing()))
+            || self.store.is_night()
+            || self.store.with(|s| s.dnd() || s.ambient.night_paused_at(Self::now_ms()))
+        { return false; }
+        let policy = self.ambient_policy.lock().unwrap();
+        !policy.silencers.focus
+            && !policy.grant.is_active(Self::now_ms())
+            && policy.audience != crate::ambient_policy::Audience::Guest
+    }
+
+    fn play_proactive_audio(&self, ticket: crate::proactive_events::AudioTicket) {
+        let epoch = self.speech_generation();
+        let Some(pcm) = ticket.samples() else { return };
+        if !self.proactive_audio_allowed(epoch, false)
+            || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
+        { return; }
+        struct Speaking<'a>(&'a AtomicBool);
+        impl Drop for Speaking<'_> {
+            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        }
+        let _speaking = Speaking(&self.saying);
+        if !self.proactive_audio_allowed(epoch, true)
+            || !self.proactive_events.lock().unwrap().audio_current(ticket, Instant::now())
+        { return; }
+        let Ok(lease) = self.player.try_start_idle(16000) else { return };
+        let attached = {
+            let events = self.proactive_events.lock().unwrap();
+            if !events.audio_current(ticket, Instant::now()) || self.speech_generation() != epoch {
+                false
+            } else {
+                *self.proactive_lease.lock().unwrap() = Some(lease);
+                true
+            }
+        };
+        if !attached {
+            self.player.interrupt_idle(lease);
+            return;
+        }
+        let started = Instant::now();
+        let mut first = true;
+        let mut completed = true;
+        let mut sent = 0usize;
+        for chunk in pcm.chunks(320) {
+            if !self.proactive_audio_allowed(epoch, true) || started.elapsed() > Duration::from_secs(4) {
+                completed = false;
+                break;
+            }
+            {
+                let (profile, engine, private) = self.proactive_scope();
+                let mut events = self.proactive_events.lock().unwrap();
+                let now = Instant::now();
+                events.synchronize(&profile, &engine, private, now);
+                if self.speech_generation() != epoch || !events.audio_current(ticket, now)
+                    || self.player.write_idle(lease, chunk).is_err()
+                {
+                    completed = false;
+                    break;
+                }
+                if first {
+                    events.charge_audio(ticket, now);
+                    first = false;
+                }
+            }
+            sent += chunk.len();
+            // Keep at most a short lead; cancellation must not leave seconds of PCM queued.
+            let pacing = Duration::from_secs_f64(sent as f64 / 16000.0)
+                .saturating_sub(Duration::from_millis(40));
+            std::thread::sleep(pacing.saturating_sub(started.elapsed()));
+        }
+        // Drain (max 1s) only our own generation. Wake/stop invalidates the lease.
+        if completed && self.proactive_audio_allowed(epoch, true) {
+            let _ = self.player.finish_idle_guarded(lease, Duration::from_secs(1), || {
+                if !self.proactive_audio_allowed(epoch, true) { return false; }
+                let (profile, engine, private) = self.proactive_scope();
+                let mut events = self.proactive_events.lock().unwrap();
+                events.synchronize(&profile, &engine, private, Instant::now());
+                events.audio_current(ticket, Instant::now())
+            });
+        } else {
+            self.player.interrupt_idle(lease);
+        }
+        let mut events = self.proactive_events.lock().unwrap();
+        events.finish_audio(ticket);
+        let mut slot = self.proactive_lease.lock().unwrap();
+        if *slot == Some(lease) { *slot = None; }
+    }
+
     pub(crate) fn current_audience(&self) -> crate::ambient_policy::Audience {
         self.ambient_policy.lock().unwrap().audience
     }
@@ -5626,6 +5802,7 @@ impl Engine {
     }
 
     pub(crate) fn cancel_ambient(&self, reason: crate::ambient_speech::CancelReason) {
+        self.cancel_proactive_audio();
         let mut pol = self.ambient_policy.lock().unwrap();
         match reason {
             crate::ambient_speech::CancelReason::Wakeword => pol.on_wakeword(),

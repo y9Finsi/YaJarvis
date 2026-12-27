@@ -459,8 +459,13 @@ const LIVE_LAG_MAX: f64 = 0.45;
 const LIVE_LAG_OK: f64 = 0.2;
 
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdlePlaybackLease(u64);
+
 pub struct Player {
     cur: Mutex<Option<Playing>>,
+    // Serialize output-device creation across foreground and opportunistic starts.
+    start_lock: Mutex<()>,
     // finish_checked removes Playing before the pump finishes draining. Keep
     // its reference available to the mic until the last write reaches ALSA.
     reference: Arc<Mutex<PlaybackReference>>,
@@ -479,6 +484,7 @@ impl Player {
         let mini1_pcm = helper.is_file().then_some(helper);
         Arc::new(Player {
             cur: Mutex::default(),
+            start_lock: Mutex::default(),
             reference: Arc::default(),
             closing: Arc::new((Mutex::new(0), Condvar::new())),
             generation: AtomicU64::new(0),
@@ -541,13 +547,38 @@ impl Player {
 
     /// Открыть плеер для конкретной роли (голос или системный сигнал) с учётом Bluetooth-гарнитуры.
     pub fn start_with_role(&self, rate: usize, role: crate::bluetooth::AudioRole) -> std::io::Result<()> {
+        let _start = self.start_lock.lock().unwrap();
         self.stop(true);
         self.wait_released(Duration::from_millis(1500));
         let generation = self.generation.load(Ordering::Acquire);
+        self.open_generation(rate, role, generation, true)
+    }
+
+    /// Opportunistic output: no stop(), release wait, or replacement of a
+    /// foreground stream. An in-progress normal start wins over this request.
+    pub(crate) fn try_start_idle(&self, rate: usize) -> std::io::Result<IdlePlaybackLease> {
+        let _start = self.start_lock.try_lock().map_err(|_| std::io::ErrorKind::WouldBlock)?;
+        let generation = {
+            let current = self.cur.lock().unwrap();
+            let (closing, _) = &*self.closing;
+            if current.is_some() || *closing.lock().unwrap() != 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            // Reserve a new generation while the output slot is empty.
+            self.cancel_generation();
+            self.generation.load(Ordering::Acquire)
+        };
+        self.open_generation(rate, crate::bluetooth::AudioRole::Voice, generation, false)?;
+        Ok(IdlePlaybackLease(generation))
+    }
+
+    fn open_generation(
+        &self, rate: usize, role: crate::bluetooth::AudioRole, generation: u64, duck: bool,
+    ) -> std::io::Result<()> {
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
-            if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
+            if duck && role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None
@@ -604,7 +635,7 @@ impl Player {
             .stack_size(128 * 1024)
             .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency))?;
         let mut current = self.cur.lock().unwrap();
-        if self.generation.load(Ordering::Acquire) != generation {
+        if self.generation.load(Ordering::Acquire) != generation || current.is_some() {
             drop(tx);
             {
                 let (lock, _) = &*self.closing;
@@ -656,6 +687,14 @@ impl Player {
     }
 
     pub fn write(&self, pcm: &[i16]) -> Result<(), &'static str> {
+        self.write_for(None, pcm)
+    }
+
+    pub(crate) fn write_idle(&self, lease: IdlePlaybackLease, pcm: &[i16]) -> Result<(), &'static str> {
+        self.write_for(Some(lease), pcm)
+    }
+
+    fn write_for(&self, lease: Option<IdlePlaybackLease>, pcm: &[i16]) -> Result<(), &'static str> {
         let direct = self.cur.lock().unwrap().as_ref().ok_or("плеер не запущен")?.direct;
         let base_g = if direct {
             1.0
@@ -663,6 +702,11 @@ impl Player {
             (self.volume)() as f64 / 50.0 * PLAY_GAIN * (self.trim)()
         };
         let mut cur = self.cur.lock().unwrap();
+        // Lease comparison and queue admission share one output-slot lock.
+        // Old background writes must never enter a newly opened conversation.
+        if lease.is_some_and(|l| self.generation.load(Ordering::Acquire) != l.0) {
+            return Err("воспроизведение заменено");
+        }
         let p = cur.as_mut().ok_or("плеер не запущен")?;
         p.shaped.clear();
         p.shaped.reserve(pcm.len());
@@ -768,14 +812,38 @@ impl Player {
     }
 
     pub fn finish_checked(&self, timeout: Duration) -> std::io::Result<()> {
-        let (mut p, generation) = {
+        self.finish_for(None, timeout, || true)
+    }
+
+    pub(crate) fn finish_idle(&self, lease: IdlePlaybackLease, timeout: Duration) -> std::io::Result<()> {
+        self.finish_for(Some(lease), timeout, || true)
+    }
+
+    pub(crate) fn finish_idle_guarded(
+        &self, lease: IdlePlaybackLease, timeout: Duration, keep_playing: impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        self.finish_for(Some(lease), timeout, keep_playing)
+    }
+
+    fn finish_for(
+        &self, lease: Option<IdlePlaybackLease>, timeout: Duration, keep_playing: impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        let (mut p, generation, _draining) = {
             let mut current = self.cur.lock().unwrap();
+            let generation = self.generation.load(Ordering::Acquire);
+            if lease.is_some_and(|l| l.0 != generation) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             let Some(p) = current.take() else {
                 return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "воспроизведение уже остановлено"));
             };
-            (p, self.generation.load(Ordering::Acquire))
+            // Draining is still playback. Prevent an idle reservation from
+            // assuming a temporarily empty cur slot means the output is free.
+            let (closing, _) = &*self.closing;
+            *closing.lock().unwrap() += 1;
+            (p, generation, ClosingGuard(self.closing.clone()))
         };
-        let cancelled = || self.generation.load(Ordering::Acquire) != generation;
+        let cancelled = || self.generation.load(Ordering::Acquire) != generation || !keep_playing();
         p.queue.take();
         let start = Instant::now();
         let pump = p.pump.take().ok_or_else(|| std::io::Error::other("поток вывода уже завершён"))?;
@@ -797,16 +865,28 @@ impl Player {
 
     /// Незамедлительно остановить звук. Ожидание aplay идёт в фоне (wait_released ждёт завершения).
     pub fn interrupt_now(&self) {
+        self.interrupt_for(None);
+    }
+
+    pub(crate) fn interrupt_idle(&self, lease: IdlePlaybackLease) {
+        self.interrupt_for(Some(lease));
+    }
+
+    fn interrupt_for(&self, lease: Option<IdlePlaybackLease>) {
         let playing = {
             let mut current = self.cur.lock().unwrap();
+            if lease.is_some_and(|l| l.0 != self.generation.load(Ordering::Acquire)) {
+                return; // Cannot interrupt a replacement foreground stream.
+            }
             self.cancel_generation();
-            current.take()
-        };
-        if let Some(mut p) = playing {
-            {
+            let taken = current.take();
+            if taken.is_some() {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
             }
+            taken
+        };
+        if let Some(mut p) = playing {
             p.exited.store(true, Ordering::Release);
             p.queue.take();
             interrupt(&p.child);
@@ -823,17 +903,18 @@ impl Player {
         let playing = {
             let mut current = self.cur.lock().unwrap();
             if now { self.cancel_generation(); }
-            current.take()
-        };
-        let Some(mut p) = playing else { return };
-        p.exited.store(true, Ordering::Release);
-        p.queue.take();
-        if now {
-            {
+            let taken = current.take();
+            if taken.is_some() {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
             }
-            let _g = ClosingGuard(self.closing.clone());
+            taken
+        };
+        let Some(mut p) = playing else { return };
+        let _g = ClosingGuard(self.closing.clone());
+        p.exited.store(true, Ordering::Release);
+        p.queue.take();
+        if now {
             interrupt(&p.child);
             reap_interrupted(&mut p.child);
             return;
@@ -1314,6 +1395,48 @@ mod tests {
             }
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_playback_lease_never_overwrites_or_stops_replacement_foreground() {
+        use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+        let dir = std::env::temp_dir().join(format!("jarvis-idle-lease-{}", crate::settings::rand_hex(6)));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("mini1-pcm");
+        fs::write(&helper, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let player = super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0));
+        // A held start reservation simulates a concurrent foreground open.
+        let opening = player.start_lock.lock().unwrap();
+        assert_eq!(player.try_start_idle(16000).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(opening);
+        player.start(16000).unwrap();
+        assert_eq!(player.try_start_idle(16000).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        player.write(&[1000; 320]).unwrap();
+        player.finish_checked(Duration::from_secs(2)).unwrap();
+
+        let lease = player.try_start_idle(16000).unwrap();
+        player.write_idle(lease, &[1000; 320]).unwrap();
+        // Normal voice is allowed to preempt the idle lease at any time.
+        player.start(16000).unwrap();
+        assert!(player.write_idle(lease, &[1000; 320]).is_err());
+        assert_eq!(player.finish_idle(lease, Duration::from_secs(1)).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        player.interrupt_idle(lease);
+        assert!(player.playing());
+        player.write(&[1000; 320]).unwrap();
+        player.finish_checked(Duration::from_secs(2)).unwrap();
+
+        // Simulate an empty slot which still has draining/closing output.
+        let (closing, _) = &*player.closing;
+        *closing.lock().unwrap() += 1;
+        assert_eq!(player.try_start_idle(16000).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        *closing.lock().unwrap() -= 1;
+        let lease = player.try_start_idle(16000).unwrap();
+        player.interrupt_idle(lease);
+        assert!(player.write_idle(lease, &[1000; 320]).is_err());
+        assert!(player.wait_released(Duration::from_secs(2)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -60,6 +60,16 @@ export function acceptAmbientSetupState(result) {
   return true;
 }
 
+export function acceptProactiveEvents(result) {
+  if (!S || result?.ok !== true || S.capabilities?.proactive_events?.version !== "1.0" ||
+      typeof result.proactive_events?.enabled !== "boolean") return false;
+  reloadApplied = ++reloadRequest;
+  stateRevision++;
+  S.proactive_events = result.proactive_events;
+  speaker.set({ ...S });
+  return true;
+}
+
 export async function readJournal(signal) {
   const revision = stateRevision;
   const request = ++journalRequest;
@@ -99,7 +109,7 @@ export async function readJournal(signal) {
   }
   // Existing authenticated journal poll supplies only redacted mode snapshots.
   // Older cores omit them; no second timer or read request is added.
-  for (const key of ["ambient", "private_mode"]) {
+  for (const key of ["ambient", "private_mode", "proactive_events"]) {
     if (S.capabilities?.[key]?.version !== "1.0") continue;
     const snapshot = data[key];
     if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) &&

@@ -1,5 +1,6 @@
 <script>
   import { icon } from "#helpers/core.js";
+  import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import { engineName, isClassicProfile, voiceEnabled, voiceName, speaker } from "#state/panelState.js";
   import { readOverview } from "../../routes/components/HomeOverview/overview.js";
 
@@ -88,6 +89,7 @@
       <span class="q-stat-label">{deviceCaption}</span>
     </div>
   </div>
+  <ProactiveEvents compact />
 </section>
 
 <style>

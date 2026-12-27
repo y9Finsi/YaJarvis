@@ -149,6 +149,7 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
                "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version(),
                "ambient": crate::ambient_pilot::snapshot(e),
+               "proactive_events": e.proactive_snapshot(),
                "private_mode": e.private_session.lock().unwrap().panel_status()}),
     )
 }

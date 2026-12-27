@@ -75,6 +75,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
+  import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import { setUiView, uiView } from "#components/QuasarView/viewMode.js";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
@@ -695,6 +696,7 @@
   <Lighting {clockFields} clockOn={modes.clock} brightness={rangesInEdit.clock ?? modes.brightness ?? 100} />
 
 {:else if section==="modes"}
+  <ProactiveEvents />
   {@render settingSection("Кнопки и уведомления","Ограничения и расписание",modeFields)}
 <NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
 

@@ -348,6 +348,7 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
+        .route("/api/proactive/events", post(proactive_events))
         .route("/api/ambient/status", get(ambient_status))
         .route("/api/ambient/enable", post(ambient_enable))
         .route("/api/ambient/vosk-lan", put(ambient_vosk_lan))
@@ -882,6 +883,34 @@ pub fn empty(code: StatusCode) -> Response {
     Response::builder().status(code).body(Body::empty()).unwrap()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProactiveEventsRequest {
+    enabled: bool,
+    profile: Option<String>,
+    #[serde(default)]
+    consent_ack: bool,
+    #[serde(default)]
+    ttl_minutes: u32,
+    #[serde(default)]
+    audible: bool,
+}
+
+async fn proactive_events(
+    State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<ProactiveEventsRequest>,
+) -> Response {
+    if body.enabled && !local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Согласие доступно только из домашней сети."}));
+    }
+    match app.engine.set_proactive_events(
+        body.enabled, body.profile.as_deref(), body.consent_ack, body.ttl_minutes, body.audible,
+    ) {
+        Ok(snapshot) => reply(StatusCode::OK, json!({"ok":true,"proactive_events":snapshot})),
+        Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
+    }
+}
+
 async fn ambient_status(State(app): State<App>) -> Response {
     reply(StatusCode::OK, json!(crate::ambient_pilot::snapshot(&app.engine)))
 }
@@ -1137,6 +1166,29 @@ mod tests {
         assert_eq!(status["active"], false);
         assert_eq!(status["pending_panel_confirm"], false);
         assert!(!status.to_string().contains("synthetic-canary-token"));
+        let events_path = "/api/proactive/events";
+        let profile = engine.store.with(|s| s.active_profile().id);
+        let explicit = json!({"enabled":true,"profile":profile,"consent_ack":true,"ttl_minutes":10});
+        let missing_auth = send(reqwest::Method::POST, events_path).header("X-Jarvis","1").json(&explicit).send().await.unwrap();
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+        let missing_csrf = send(reqwest::Method::POST, events_path).header(header::COOKIE,&cookie).json(&explicit).send().await.unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+        let mut no_ack = explicit.clone();
+        no_ack["consent_ack"] = json!(false);
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&no_ack).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut foreign_profile = explicit.clone();
+        foreign_profile["profile"] = json!("foreign-fixture");
+        assert_eq!(request(reqwest::Method::POST, events_path).json(&foreign_profile).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let enabled = request(reqwest::Method::POST, events_path).json(&explicit).send().await.unwrap();
+        assert_eq!(enabled.status(), StatusCode::OK);
+        let snapshot: Value = enabled.json().await.unwrap();
+        assert_eq!(snapshot["proactive_events"]["enabled"], true);
+        assert!(snapshot["proactive_events"]["last_event"].is_null());
+        // Enabling system metadata does not enable room audio or any STT.
+        assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
+        let stopped = request(reqwest::Method::POST, events_path).json(&json!({"enabled":false})).send().await.unwrap();
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert_eq!(stopped.json::<Value>().await.unwrap()["proactive_events"]["enabled"], false);
         let w8 = request(reqwest::Method::GET, "/api/commitments").send().await.unwrap();
         assert_eq!(w8.status(), StatusCode::SERVICE_UNAVAILABLE);
         server.abort();

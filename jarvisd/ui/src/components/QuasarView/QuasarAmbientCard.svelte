@@ -1,5 +1,6 @@
 <script>
   import { untrack } from "svelte";
+  import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import { toast } from "#helpers/core.js";
   import { ambientStopPending, stopAmbientFromPanel } from "#state/ambientControl.js";
   import { trackDraft } from "#helpers/drafts.js";
@@ -236,6 +237,7 @@
   }
 </script>
 
+<ProactiveEvents />
 <section class="q-section" aria-label="Участие в разговоре">
   <div class="q-section-head">
     <h2 class="q-section-title">Участие в разговоре</h2>

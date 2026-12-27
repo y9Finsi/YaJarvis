@@ -1,5 +1,6 @@
 <script>
   import { onMount } from "svelte";
+  import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import { api, icon, TELEGRAM_URL } from "#helpers/core.js";
   import { plCatalog, plHasUpdate, plLoad } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
@@ -93,6 +94,7 @@
     {@html icon("tune")}
   </a>
 </header>
+<ProactiveEvents compact />
 <div class="dashboard">
   <HomeMetrics bind:this={metrics} />
   <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">

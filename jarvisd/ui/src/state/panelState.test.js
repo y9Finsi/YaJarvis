@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { get } from "svelte/store";
-import { acceptAmbientSetupState, readJournal, readOrb, reload, speaker, speakerState } from "./panelState.js";
+import { acceptAmbientSetupState, acceptProactiveEvents, readJournal, readOrb, reload, speaker, speakerState } from "./panelState.js";
 
 test("the existing journal poll refreshes policy statuses, without undoing a newer state fetch", async (t) => {
   const state = {
@@ -155,4 +155,23 @@ test("speakerState and readOrb distinguish physical mute, missing mic, disabled 
   assert.equal(readOrb().state, "speaking");
   assert.equal(readOrb().micState, "talking");
   assert.equal(readOrb().statusLabel, "Говорит");
+});
+
+
+test("proactive event opt-in and stop are published immediately and stale polling cannot revive them", async (t) => {
+  const state = { version: "fixture", speaker: {}, settings: {}, capabilities: { proactive_events: { version: "1.0", available: true, audible: true, uses_microphone: false } }, proactive_events: { enabled: false, audible: false, last_event: null } };
+  let delay;
+  let reply = { version: "fixture", proactive_events: { enabled: true, audible: true, last_event: { sequence: 1, kind: "voice_reply_recovered" } } };
+  t.mock.method(globalThis, "fetch", async url => url === "/api/state" ? Response.json(state) : delay ? delay.promise : Response.json(reply));
+  await reload();
+  assert.equal(acceptProactiveEvents({ ok: true, proactive_events: { enabled: true, audible: true, last_event: null } }), true);
+  await readJournal();
+  assert.equal(get(speaker).proactive_events.last_event.kind, "voice_reply_recovered");
+  delay = Promise.withResolvers();
+  const stalePoll = readJournal();
+  assert.equal(acceptProactiveEvents({ ok: true, proactive_events: { enabled: false, audible: false, last_event: null } }), true);
+  delay.resolve(Response.json(reply));
+  await stalePoll;
+  assert.equal(get(speaker).proactive_events.enabled, false);
+  assert.equal(get(speaker).proactive_events.last_event, null);
 });

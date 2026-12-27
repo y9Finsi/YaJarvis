@@ -1,0 +1,69 @@
+<script>
+  import { api, toast } from "#helpers/core.js";
+  import { acceptProactiveEvents, speaker } from "#state/panelState.js";
+  let { compact = false } = $props();
+  let state = $derived($speaker);
+  let cap = $derived(state?.capabilities?.proactive_events);
+  let supported = $derived(cap?.version === "1.0" && cap.available === true && cap.uses_microphone === false);
+  let snapshot = $derived(state?.proactive_events);
+  let active = $derived(snapshot?.enabled === true);
+  let profile = $derived(state?.active || "");
+  let busy = $state(false);
+  let error = $state("");
+  let minutes = $state(60);
+  let audible = $state(false);
+  const eventLabels = {
+    local_provider_unavailable: "Локальный голосовой плагин перестал быть доступен.",
+    local_provider_available: "Локальный голосовой плагин снова доступен.",
+    voice_reply_failed: "Последний голосовой запрос завершился сбоем.",
+    voice_reply_recovered: "После сбоя снова получен голосовой ответ.",
+  };
+  let line = $derived(eventLabels[snapshot?.last_event?.kind] || "");
+  async function toggle(enabled) {
+    if (busy || (enabled && (!supported || !profile))) return;
+    busy = true;
+    error = "";
+    try {
+      const result = await api("POST", "/api/proactive/events", enabled
+        ? { enabled: true, profile, ttl_minutes: minutes, consent_ack: true, audible: cap?.audible === true && audible }
+        : { enabled: false });
+      if (!acceptProactiveEvents(result)) throw new Error("Не удалось подтвердить состояние режима");
+      // Every future enable requires a fresh explicit sound choice.
+      audible = false;
+      toast(enabled ? "Отслеживание событий включено" : "Отслеживание событий остановлено");
+    } catch (e) {
+      error = e.message;
+    } finally { busy = false; }
+  }
+</script>
+
+{#if supported && (!compact || active)}
+  <section class="proactive-events" aria-label="События без фонового микрофона">
+    {#if !compact}<h2>События без фонового микрофона</h2>{/if}
+    {#if !compact}
+      <p>Показывает сбои и восстановление голоса, а также доступность локального голосового плагина текущего профиля. Ничего не прослушивает, не отправляет дополнительных запросов. Звук по умолчанию выключен; при отдельном выборе доступны только локальные заранее записанные системные фразы. Хранит только последний нейтральный статус до остановки или истечения срока.</p>
+    {/if}
+    {#if active}
+      <p><b>События включены.</b> {line || "Новых изменений пока нет."} {snapshot?.audible ? "Локальные голосовые уведомления включены." : "Без звука."}</p>
+      {#if snapshot?.expires_at_ms && !compact}<small>До {new Date(snapshot.expires_at_ms).toLocaleString("ru-RU")}</small>{/if}
+      <button type="button" class="btn" disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
+    {:else if !compact}
+      <label>Срок
+        <select bind:value={minutes} disabled={busy}>
+          <option value={30}>30 минут</option><option value={60}>1 час</option>
+          <option value={120}>2 часа</option><option value={480}>8 часов</option>
+        </select>
+      </label>
+      {#if cap?.audible === true}
+        <label><input type="checkbox" bind:checked={audible} disabled={busy} /> Разрешить короткие системные голосовые фразы без микрофона и облака</label>
+      {/if}
+      <button type="button" class="btn" disabled={busy || !profile} onclick={() => toggle(true)}>Разрешить отслеживание событий</button>
+    {/if}
+    {#if error}<p role="alert">{error}</p>{/if}
+  </section>
+{/if}
+
+<style>
+  .proactive-events {display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;padding:12px;border:1px solid var(--q-border,var(--soft-line));border-radius:var(--q-radius-ctl,12px);margin-block:8px}
+  h2 {font-size:15px;line-height:20px;margin:0} p {margin:0;font-size:13px;overflow-wrap:anywhere} small {opacity:.75} label {display:flex;align-items:center;gap:8px} button {white-space:normal;max-width:100%}
+</style>

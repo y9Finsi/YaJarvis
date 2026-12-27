@@ -4,6 +4,7 @@
 
 mod alice;
 mod alice_music;
+mod proactive_events;
 mod ambient_audio;
 mod ambient_policy;
 mod ambient_pilot;

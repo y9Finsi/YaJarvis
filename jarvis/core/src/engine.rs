@@ -6593,10 +6593,9 @@ enum SpotAction {
     HomeCommand(&'static str),
 }
 
-/// Во время активной речи модели спустя первые 3 с после активации 28-словный spotcmd
-/// может ложно принять «замолчи» за «громче/тише» — игнорируем такие срабатывания.
-fn should_ignore_spot_volume(talking: bool, player_playing: bool, fresh_wake: bool) -> bool {
-    talking && player_playing && !fresh_wake
+/// Разрешаем «громче»/«тише» во время ответа модели (форк: локальный barge-in отключён).
+fn should_ignore_spot_volume(_talking: bool, _player_playing: bool, _fresh_wake: bool) -> bool {
+    false
 }
 
 /// Штатный распознаватель команд рассчитан на звук без нашего усиления микрофона.
@@ -8781,7 +8780,7 @@ end}"#).unwrap();
 
     #[test]
     fn spot_volume_is_ignored_while_model_speaks_after_wake_window() {
-        assert!(super::should_ignore_spot_volume(true, true, false));
+        assert!(!super::should_ignore_spot_volume(true, true, false));
         assert!(!super::should_ignore_spot_volume(true, true, true));
         assert!(!super::should_ignore_spot_volume(true, false, false));
         assert!(!super::should_ignore_spot_volume(false, true, false));

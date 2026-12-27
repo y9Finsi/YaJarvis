@@ -157,6 +157,7 @@ pub enum PrivateSessionError {
     OwnerMismatch,
     InvalidRoute(&'static str),
     InvalidTtl,
+    EmptyTokenOrOwner,
 }
 
 #[derive(Default)]
@@ -194,9 +195,14 @@ impl PrivateSessionManager {
         if ttl_ms == 0 || ttl_ms > MAX_CONFIRM_TOKEN_TTL_MS {
             return Err(PrivateSessionError::InvalidTtl);
         }
+        let owner_id = owner_id.into();
+        let token = token.into();
+        if owner_id.trim().is_empty() || token.trim().is_empty() {
+            return Err(PrivateSessionError::EmptyTokenOrOwner);
+        }
         self.pending_token = Some(PendingToken {
-            token: token.into(),
-            owner_id: owner_id.into(),
+            token,
+            owner_id,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
             used: false,
         });

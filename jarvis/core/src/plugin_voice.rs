@@ -36,6 +36,30 @@ const MAX_AUDIO_B64: usize = 400 * 1024;
 pub const RESERVED: &[&str] = &["", "live", "openai", "gemini", "grok", "eleven_realtime", "elevenlabs", "chatgpt", "classic"];
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<PluginVoice>>>> = LazyLock::new(Mutex::default);
+type AudienceCb = Arc<dyn Fn(crate::ambient_policy::Audience) + Send + Sync>;
+static AUDIENCE_CB: LazyLock<Mutex<Option<AudienceCb>>> = LazyLock::new(Mutex::default);
+
+/// Регистрирует обработчик смены аудитории/говорящего (событие `speaker_changed` от W6).
+pub fn set_audience_callback(cb: AudienceCb) {
+    *AUDIENCE_CB.lock().unwrap() = Some(cb);
+}
+
+fn parse_speaker_changed_audience(v: &Value) -> Option<crate::ambient_policy::Audience> {
+    use crate::ambient_policy::Audience;
+    match v["audience"].as_str()? {
+        "owner" => Some(Audience::OwnerOnly),
+        "guest" => Some(Audience::Guest),
+        "known_speaker" => {
+            if v["is_owner"].as_bool() == Some(true) {
+                Some(Audience::OwnerOnly)
+            } else {
+                Some(Audience::Household)
+            }
+        }
+        "unknown" => Some(Audience::Unknown),
+        _ => None,
+    }
+}
 
 pub struct Open {
     pub host: Arc<Host>,
@@ -47,6 +71,7 @@ pub struct Open {
     pub model: String,
     pub language: String,
     pub speaker: Option<crate::bio::Speaker>,
+    pub audience: crate::ambient_policy::Audience,
 }
 
 pub struct PluginVoice {
@@ -65,6 +90,7 @@ pub struct PluginVoice {
     interrupted: AtomicBool,
     first_audio: AtomicBool,
     output_overflow: AtomicUsize,
+    audience: Mutex<crate::ambient_policy::Audience>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -95,6 +121,7 @@ impl PluginVoice {
             interrupted: AtomicBool::new(false),
             first_audio: AtomicBool::new(false),
             output_overflow: AtomicUsize::new(0),
+            audience: Mutex::new(o.audience),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             last_failure: Mutex::new(None),
@@ -124,8 +151,12 @@ impl PluginVoice {
         };
         *self.provider.lock().unwrap() = Some(n.clone());
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
-        let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
-        let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
+        let (context, tools) = self
+            .tools
+            .prepare_except_for_audience(Some(&self.plugin), o.audience)
+            .await;
+        let mut instructions =
+            crate::ambient_policy::filter_instructions_for_audience(&o.instructions, &context, o.audience);
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
         let open = n.request(
             "realtime.open",
@@ -259,6 +290,23 @@ pub fn on_event(plugin: &str, p: Value) {
             s.dialog.finish_turn(text);
         }
         "closed" => s.cancel(),
+        "speaker_changed" => {
+            if let Some(next) = parse_speaker_changed_audience(&p["value"]) {
+                let prev = {
+                    let mut g = s.audience.lock().unwrap();
+                    let prev = *g;
+                    *g = next;
+                    prev
+                };
+                if let Some(cb) = AUDIENCE_CB.lock().unwrap().clone() {
+                    cb(next);
+                }
+                if crate::ambient_policy::should_close_live_on_audience_change(prev, next) {
+                    log::info!("{plugin}: смена аудитории ({prev:?} → {next:?}) — закрываю личную сессию");
+                    s.cancel();
+                }
+            }
+        }
         _ => {}
     }
 }

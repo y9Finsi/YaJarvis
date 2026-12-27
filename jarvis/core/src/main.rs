@@ -4,6 +4,9 @@
 
 mod alice;
 mod alice_music;
+mod ambient_audio;
+mod ambient_policy;
+mod ambient_speech;
 mod phrasespot;
 mod launchpatch;
 mod audio;
@@ -63,6 +66,7 @@ mod classic_voice;
 mod net;
 mod plugins;
 mod quasar_state;
+mod private_session;
 mod rules;
 mod session;
 mod settings;
@@ -696,7 +700,11 @@ async fn run(f: Flags, store: settings::Store) {
         *journal.speaker.lock().unwrap() = Some(Box::new(move || {
             who_store.dialog_profile_id().unwrap_or_else(|| who_store.with(|s| s.active_profile().id))
         }));
+        let journal_guard = journal.clone();
         *journal.on_remember.lock().unwrap() = Some(Box::new(move |t: journal::Turn| {
+            if journal_guard.is_private() {
+                return;
+            }
             let m = m.scoped(t.memory_scope.as_deref());
             if !t.model.is_empty() {
                 m.add(&t.text, &t.answer);
@@ -824,6 +832,66 @@ async fn run(f: Flags, store: settings::Store) {
     speakervol::watch_night(store.clone(), engine.leds.clone());
     quasar_state::spawn(music.clone());
     let _ = engine_cell.set(Arc::downgrade(&engine));
+    {
+        let e_aud = Arc::downgrade(&engine);
+        plugin_voice::set_audience_callback(Arc::new(move |next| {
+            if let Some(e) = e_aud.upgrade() {
+                e.on_speaker_audience_changed(next);
+            }
+        }));
+    }
+    {
+        let e_np = Arc::downgrade(&engine);
+        let e_br = Arc::downgrade(&engine);
+        let e_say_out = Arc::downgrade(&engine);
+        let st_dnd = store.clone();
+        let _ = home::scenarios::set_ext_hooks(home::scenarios::ScenarioExtHooks {
+            night_pause: Arc::new(move |enabled, respect_dnd| {
+                let Some(e) = e_np.upgrade() else {
+                    return Err("движок недоступен".into());
+                };
+                if respect_dnd && !enabled && st_dnd.with(|s| s.dnd()) {
+                    // В DND снимаем собственную ночную паузу, но озвучка/музыка остаются тихими.
+                    log::info!("сценарий: DND активен при снятии night_pause");
+                }
+                let mut pol = e.ambient_policy.lock().unwrap();
+                pol.silencers.night_pause = enabled;
+                if enabled {
+                    pol.bump_generation();
+                }
+                drop(pol);
+                if enabled {
+                    e.cancel_ambient(ambient_speech::CancelReason::AmbientDisabled);
+                }
+                Ok(())
+            }),
+            briefing: Arc::new(move |sources, _async_mode| {
+                let Some(e) = e_br.upgrade() else {
+                    return Err("движок недоступен".into());
+                };
+                if e.store.with(|s| s.dnd()) {
+                    return Err("DND активен — брифинг отложен".into());
+                }
+                // Асинхронный многоисточниковый сборщик подключается с jarvis-brain-ext в фазе C.
+                Ok(home::scenarios::BriefingReport {
+                    status: vec!["Система работает штатно.".into()],
+                    changes: vec![],
+                    risk: vec![],
+                    needs_confirm: vec![],
+                    failed_sources: sources,
+                })
+            }),
+            say_with_outcome: Arc::new(move |text| {
+                let Some(e) = e_say_out.upgrade() else {
+                    return Err("движок недоступен".into());
+                };
+                if e.store.with(|s| s.dnd()) {
+                    return Err("DND активен — озвучка пропущена".into());
+                }
+                e.say_aloud(&text, std::time::Duration::from_secs(18))
+            }),
+        });
+    }
     {
         let home = home::Home::open(f.data.clone());
         let (st_now, st_room) = (store.clone(), store.clone());

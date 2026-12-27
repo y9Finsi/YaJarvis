@@ -3,7 +3,10 @@
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -56,11 +59,21 @@ pub struct Journal {
     /// Чей это разговор: ассистент, вызванный словом активации, иначе выбранный по умолчанию.
     pub speaker: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
     st: Mutex<St>,
+    /// Когда включён приватный режим (W10), `note` и `remember` ничего не сохраняют.
+    private_mode: AtomicBool,
     /// Реплика закончилась (общий чат ChatGPT, память).
     pub on_remember: Mutex<Option<Box<dyn Fn(Turn) + Send + Sync>>>,
 }
 
 impl Journal {
+    pub fn set_private_mode(&self, active: bool) {
+        self.private_mode.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private_mode.load(Ordering::Acquire)
+    }
+
     pub fn new_turn(&self, route: &str, model: &str) -> i64 {
         let memory_scope = self.scope.lock().unwrap().as_ref().and_then(|f| f());
         let profile = self.speaker.lock().unwrap().as_ref().map(|f| f()).unwrap_or_default();
@@ -87,6 +100,9 @@ impl Journal {
     }
 
     pub fn remember(&self, id: i64) {
+        if self.is_private() {
+            return;
+        }
         let done = {
             let mut st = self.st.lock().unwrap();
             let Some(t) = st.items.iter().find(|t| t.id == id).cloned() else { return };
@@ -125,6 +141,9 @@ impl Journal {
 
     /// Реплика, выполненная без разговора с моделью (стоп, команда Алисе, умный дом).
     pub fn note(&self, route: &str, text: &str, answer: &str) {
+        if self.is_private() {
+            return;
+        }
         let id = self.new_turn(route, "");
         self.update(id, |t| {
             t.text = text.into();

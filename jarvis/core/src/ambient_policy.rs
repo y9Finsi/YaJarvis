@@ -862,7 +862,7 @@ pub struct ValidatedDecision {
 }
 
 impl ValidatedDecision {
-    fn reject(reason_code: ReasonCode) -> Self {
+    pub fn reject(reason_code: ReasonCode) -> Self {
         Self {
             accepted: false,
             decision: Decision::Silence,

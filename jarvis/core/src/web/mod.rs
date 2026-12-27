@@ -348,6 +348,15 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
+        .route("/api/ambient/status", get(ambient_status))
+        .route("/api/ambient/enable", post(ambient_enable))
+        .route("/api/ambient/stop", post(ambient_stop))
+        .route("/api/ambient/facts", get(ambient_facts_list).post(ambient_facts_upsert).delete(ambient_facts_delete))
+        .route("/api/ambient/feedback", post(ambient_feedback))
+        .route("/api/private/status", get(private_status))
+        .route("/api/private/request", post(private_request))
+        .route("/api/private/confirm", post(private_confirm))
+        .route("/api/private/exit", post(private_exit))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
     let ha_bridge = Router::new()
         .route("/api/ha/status", get(ha_bridge::status))
@@ -868,6 +877,153 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
 
 pub fn empty(code: StatusCode) -> Response {
     Response::builder().status(code).body(Body::empty()).unwrap()
+}
+
+async fn ambient_status(State(app): State<App>) -> Response {
+    let now_ms = crate::engine::Engine::now_ms();
+    let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
+    reply(StatusCode::OK, json!(snap))
+}
+
+async fn ambient_enable(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let consent_ack = body["consent_ack"].as_bool() == Some(true);
+    let ttl_minutes = body["ttl_minutes"].as_u64().unwrap_or(0) as u32;
+    let stt_provider = body["stt_provider"].as_str().unwrap_or("").trim().to_string();
+    let now_ms = crate::engine::Engine::now_ms();
+    let res = app.engine.ambient_policy.lock().unwrap().enable_grant(
+        crate::ambient_policy::EnableGrantRequest {
+            ttl_minutes,
+            consent_ack,
+            stt_provider: stt_provider.clone(),
+        },
+        now_ms,
+    );
+    match res {
+        Ok(()) => {
+            app.engine.ambient_audio.lock().unwrap().set_enabled(true);
+            let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
+            reply(StatusCode::OK, json!({"ok": true, "ambient": snap}))
+        }
+        Err(err) => bad(format!("Не удалось включить фоновый режим: {err:?}")),
+    }
+}
+
+async fn ambient_stop(State(app): State<App>) -> Response {
+    app.engine.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+    app.engine.ambient_policy.lock().unwrap().stop_and_revoke();
+    app.engine.ambient_audio.lock().unwrap().stop();
+    let now_ms = crate::engine::Engine::now_ms();
+    let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
+    reply(StatusCode::OK, json!({
+        "ok": true,
+        "state": snap.state,
+        "pause_reason": snap.pause_reason,
+        "grant_active": snap.grant_active,
+        "buffers_cleared": true,
+        "in_flight_cancelled": true,
+    }))
+}
+
+async fn ambient_facts_list(State(app): State<App>) -> Response {
+    let snap = app.engine.ambient_policy.lock().unwrap().facts.snapshot();
+    reply(StatusCode::OK, json!(snap))
+}
+
+async fn ambient_facts_upsert(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let fact: crate::ambient_policy::ApprovedFact = match serde_json::from_value(body) {
+        Ok(f) => f,
+        Err(e) => return bad(format!("Некорректный факт: {e}")),
+    };
+    match app.engine.ambient_policy.lock().unwrap().facts.approve(fact) {
+        Ok(()) => ok(),
+        Err(e) => bad(format!("Факт отклонён: {e:?}")),
+    }
+}
+
+async fn ambient_facts_delete(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    if let Some(id) = body["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let removed = app.engine.ambient_policy.lock().unwrap().revoke_fact(id);
+        return reply(StatusCode::OK, json!({"ok": true, "removed": removed}));
+    }
+    if let Some(src) = body["source_ref"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let ids = app.engine.ambient_policy.lock().unwrap().delete_fact_source(src);
+        return reply(StatusCode::OK, json!({"ok": true, "removed_ids": ids}));
+    }
+    bad("Укажите id или source_ref")
+}
+
+async fn ambient_feedback(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let rating = match body["rating"].as_str() {
+        Some("good") => crate::ambient_policy::FeedbackRating::Good,
+        Some("bad") => crate::ambient_policy::FeedbackRating::Bad,
+        Some("interrupted") => crate::ambient_policy::FeedbackRating::Interrupted,
+        _ => return bad("rating: good | bad | interrupted"),
+    };
+    let ts_ms = body["ts_ms"].as_u64().unwrap_or_else(crate::engine::Engine::now_ms);
+    app.engine.ambient_policy.lock().unwrap().feedback.record(rating, ts_ms);
+    ok()
+}
+
+async fn private_status(State(app): State<App>) -> Response {
+    let st = app.engine.private_session.lock().unwrap().panel_status();
+    reply(StatusCode::OK, json!(st))
+}
+
+async fn private_request(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let now_ms = crate::engine::Engine::now_ms();
+    let owner_id = app.store.with(|s| s.active_profile().id);
+    let token = crate::settings::rand_hex(16);
+    let ttl_ms = body["confirm_ttl_ms"].as_u64().unwrap_or(60_000).clamp(1_000, crate::private_session::MAX_CONFIRM_TOKEN_TTL_MS);
+    let mut mgr = app.engine.private_session.lock().unwrap();
+    let req = mgr.request_entry_from_voice(now_ms);
+    if let Err(e) = mgr.issue_panel_token(&owner_id, &token, ttl_ms, now_ms) {
+        return bad(format!("Не удалось подготовить подтверждение: {e:?}"));
+    }
+    reply(StatusCode::OK, json!({
+        "ok": true,
+        "owner_id": owner_id,
+        "confirm_token": token,
+        "prompt": req.prompt_text,
+    }))
+}
+
+async fn private_confirm(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let token = body["confirm_token"].as_str().unwrap_or("");
+    let owner_id = app.store.with(|s| s.active_profile().id);
+    let route = crate::private_session::PrivateRouteConfig {
+        stt_provider: body["stt_provider"].as_str().unwrap_or("").trim().to_string(),
+        llm_provider: body["llm_provider"].as_str().unwrap_or("").trim().to_string(),
+        llm_model: body["llm_model"].as_str().unwrap_or("").trim().to_string(),
+        tts_provider: body["tts_provider"].as_str().unwrap_or("").trim().to_string(),
+        tts_voice: body["tts_voice"].as_str().unwrap_or("").trim().to_string(),
+    };
+    let ttl_ms = body["ttl_minutes"].as_u64().unwrap_or(30).saturating_mul(60_000);
+    let idle_ms = body["idle_minutes"].as_u64().unwrap_or(5).saturating_mul(60_000);
+    let now_ms = crate::engine::Engine::now_ms();
+    let status = {
+        let mut mgr = app.engine.private_session.lock().unwrap();
+        if let Err(e) = mgr.confirm_from_panel(token, &owner_id, route, ttl_ms, idle_ms, now_ms) {
+            return bad(format!("Вход в приватный режим отклонён: {e:?}"));
+        }
+        mgr.panel_status()
+    };
+    app.engine.journal.set_private_mode(true);
+    app.engine.ambient_policy.lock().unwrap().set_private_mode(true);
+    app.engine.cancel_ambient(crate::ambient_speech::CancelReason::AmbientDisabled);
+    app.engine.ambient_audio.lock().unwrap().stop();
+    reply(StatusCode::OK, json!({"ok": true, "private_mode": status}))
+}
+
+async fn private_exit(State(app): State<App>) -> Response {
+    let report = app
+        .engine
+        .private_session
+        .lock()
+        .unwrap()
+        .exit(crate::private_session::ExitReason::UserExit);
+    app.engine.journal.set_private_mode(false);
+    app.engine.ambient_policy.lock().unwrap().set_private_mode(false);
+    reply(StatusCode::OK, json!({"ok": true, "teardown": report}))
 }
 
 #[cfg(test)]

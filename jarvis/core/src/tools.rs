@@ -464,6 +464,23 @@ impl Tools {
         (context, definitions)
     }
 
+    /// Версия для W2/W10: фильтрует инструменты и личный контекст по аудитории.
+    /// Для `Audience::OwnerOnly` поведение совпадает с `prepare_except`.
+    pub async fn prepare_except_for_audience(
+        &self,
+        skip_plugin: Option<&str>,
+        audience: crate::ambient_policy::Audience,
+    ) -> (String, Vec<Value>) {
+        let (context, definitions) = self.prepare_except(skip_plugin).await;
+        let filtered_tools = crate::ambient_policy::filter_tools_for_audience(definitions, audience);
+        let filtered_ctx = if audience == crate::ambient_policy::Audience::OwnerOnly {
+            context
+        } else {
+            String::new()
+        };
+        (filtered_ctx, filtered_tools)
+    }
+
     /// Запрос к плагину, который даёт возможность cap.
     pub async fn service(&self, cap: &str, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let n = self.host.provider(cap)?;

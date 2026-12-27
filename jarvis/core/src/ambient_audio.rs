@@ -22,7 +22,7 @@
 //! По коду `jarvis/core/src/engine.rs` и `jarvis/core/src/cmdspot.rs`:
 //! 1. **AEC3+NS (`engine.rs:1746`).** `e.player.take_render(&mut render_chunk)` и `VoiceProcessor`
 //!    активны только внутри ветки `if (live.is_some() || holding) && !mic_muted`. В режиме ожидания
-//!    (`live.is_none() && !holding`, `engine.rs:1767`) `voice_proc` сбрасывается в `None`, а
+//!    (`live.is_none() && !holding`, `engine.rs:1770`) `voice_proc` сбрасывается в `None`, а
 //!    `activity_pcm` (`engine.rs:1782`) переключается на `&raw`.
 //! 2. **VAD (`engine.rs:1989`).** `e.human_vad.get()` получает `v.feed_multi(&clean, ...)` только при
 //!    `live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty()`. В простое

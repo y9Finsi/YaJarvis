@@ -103,6 +103,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "bt_route_voice",
         "bt_route_music",
         "bt_route_sounds",
+        "ambient",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {
@@ -111,6 +112,30 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         }
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
+        }
+        if k == "ambient" {
+            // Через PUT /api/settings разрешены только некритичные лимиты/паузы.
+            // Включение гранта и отзыв — строго через POST /api/ambient/{enable,stop}.
+            let Some(obj) = v.as_object() else {
+                return Err(invalid("ambient должен быть объектом"));
+            };
+            const SAFE_AMBIENT: &[&str] = &[
+                "window_seconds",
+                "pause_trigger_ms",
+                "candidate_ttl_ms",
+                "min_interval_seconds",
+                "max_comments_per_hour",
+                "topic_cooldown_seconds",
+                "stt_minutes_cap_today",
+                "cost_usd_cap_today",
+            ];
+            for (ak, av) in obj {
+                if !SAFE_AMBIENT.contains(&ak.as_str()) {
+                    return Err(invalid(format!("Настройка ambient.{ak} меняется только через /api/ambient/*")));
+                }
+                out["ambient"][ak] = av.clone();
+            }
+            continue;
         }
         if k == "radio" {
             out["radio_off"] = (!v

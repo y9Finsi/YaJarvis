@@ -140,7 +140,7 @@ impl Dialog {
 
     /// Звук, который движок только что отправил модели (16 кГц) — для «Послушать» в журнале.
     pub fn sent_audio(&self, pcm: &[i16]) {
-        if pcm.is_empty() {
+        if pcm.is_empty() || self.journal.is_private() {
             return;
         }
         let mut tape = self.tape.load(Ordering::Acquire);

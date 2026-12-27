@@ -858,6 +858,8 @@ pub struct Settings {
     #[serde(default)]
     pub train_voice_review: bool,
     pub train_limit_mb: i64,
+    #[serde(default)]
+    pub ambient: crate::ambient_policy::AmbientSettings,
 
     pub update_repo: String,
     pub update_check: bool,
@@ -1000,6 +1002,7 @@ impl Default for Settings {
             train_mode: false,
             train_voice_review: false,
             train_limit_mb: 2,
+            ambient: crate::ambient_policy::AmbientSettings::default(),
             update_repo: String::new(),
             update_check: true,
             update_auto: true,

@@ -240,6 +240,58 @@ impl Host {
         }
         reply(&request_id, started, result)
     }
+
+    /// Адресный вызов `ambient.decide` в один назначенный плагин решения (без broadcast).
+    /// Любой сбой, таймаут, невалидный JSON или чужой ID приводят к `Silence` (fail-closed).
+    pub async fn call_ambient_decide(
+        &self,
+        plugin_id: &str,
+        req: &crate::ambient_policy::DecisionRequest,
+        current_generation: u64,
+        now_ms: u64,
+    ) -> crate::ambient_policy::ValidatedDecision {
+        use crate::ambient_policy::{
+            ReasonCode, ValidatedDecision, validate_decision_response,
+        };
+        if req.candidates.is_empty() {
+            return ValidatedDecision::reject(ReasonCode::NoRelevantCandidate);
+        }
+        let rt = {
+            let g = self.inner.lock().unwrap();
+            g.plugins.get(plugin_id).and_then(|p| p.rt.clone()).filter(|rt| rt.running())
+        };
+        let Some(rt) = rt else {
+            return ValidatedDecision::reject(ReasonCode::PluginUnavailable);
+        };
+        let timeout_ms = req.remaining_ms.clamp(1, 4_000);
+        let deadline_ms = now_ms.saturating_add(timeout_ms);
+        let params = match serde_json::to_value(req) {
+            Ok(v) => v,
+            Err(_) => return ValidatedDecision::reject(ReasonCode::MalformedReply),
+        };
+        let call = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            rt.request("ambient.decide", params, Duration::from_millis(timeout_ms)),
+        )
+        .await;
+        let raw = match call {
+            Err(_) => {
+                return validate_decision_response(
+                    req,
+                    None,
+                    current_generation,
+                    deadline_ms.saturating_add(1),
+                    deadline_ms,
+                );
+            }
+            Ok(Err(_)) => return ValidatedDecision::reject(ReasonCode::PluginUnavailable),
+            Ok(Ok(value)) => match serde_json::to_string(&value) {
+                Ok(s) => s,
+                Err(_) => return ValidatedDecision::reject(ReasonCode::MalformedReply),
+            },
+        };
+        validate_decision_response(req, Some(&raw), current_generation, now_ms, deadline_ms)
+    }
 }
 
 impl Host {

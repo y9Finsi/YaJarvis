@@ -628,6 +628,10 @@ pub struct Engine {
     pub timers: Arc<crate::timers::Timers>,
     pub bio: Arc<crate::bio::BioStore>,
     pub raw_mic: Arc<crate::audio::RawMicBuf>,
+    pub ambient_audio: Mutex<crate::ambient_audio::AmbientAudio>,
+    pub ambient_policy: Mutex<crate::ambient_policy::AmbientPolicy>,
+    pub ambient_speech: Mutex<crate::ambient_speech::AmbientSpeechController>,
+    pub private_session: Mutex<crate::private_session::PrivateSessionManager>,
     pub rt: tokio::runtime::Handle,
     st: Mutex<St>,
     reset_wake: AtomicBool,
@@ -1267,8 +1271,21 @@ impl Engine {
     ) -> Arc<Engine> {
         let gemini_pool = crate::gemini_pool::GeminiPool::load(data.join("gemini-quota.json"));
         let _ = tools.gemini_pool.set(gemini_pool.clone());
+        let (amb_settings, active_profile, mem_enabled) = store.with(|s| {
+            (s.ambient.clone(), s.active_profile().id, !s.memory.off)
+        });
+        let ambient_policy = crate::ambient_policy::AmbientPolicy::from_settings(
+            &amb_settings,
+            active_profile,
+            mem_enabled,
+        );
         Arc::new(Engine {
-            store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic, rt,
+            store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic,
+            ambient_audio: Mutex::new(crate::ambient_audio::AmbientAudio::disabled()),
+            ambient_policy: Mutex::new(ambient_policy),
+            ambient_speech: Mutex::new(crate::ambient_speech::AmbientSpeechController::new()),
+            private_session: Mutex::new(crate::private_session::PrivateSessionManager::new()),
+            rt,
             cues: Arc::default(),
             st: Mutex::default(), reset_wake: AtomicBool::new(false),
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
@@ -2851,6 +2868,8 @@ impl Engine {
         if self.mic.is_muted() {
             return;
         }
+        // Любая активация по имени немедленно отменяет фоновый кандидат (W4/W5).
+        self.cancel_ambient(crate::ambient_speech::CancelReason::Wakeword);
         if crate::multiroom::house::in_call() {
             if matches!(source, "слово" | "алиса" | "яндекс")
                 && !self.recording_word.load(Ordering::Acquire) {
@@ -3151,7 +3170,7 @@ impl Engine {
                 text += " Если вопрос требует глубокого исследования, аналитики или работы подключённого агента Gemini, передай задачу инструменту ask_gemini_agent и кратко озвучь результат своими словами.";
             }
         }
-        if include_memory {
+        if include_memory && !self.is_private_mode() {
             match &self.tools.memory {
                 Some(m) => text += &crate::memory::instructions(
                     &m.scoped(s.memory.separate.then_some(p.id.as_str())), p.engine == "chatgpt"),
@@ -3179,7 +3198,19 @@ impl Engine {
 поиск, погода, таймеры, будильники, напоминания) — передаёшь бэкенду, он делает: {sched_hint}. Твой характер:\n{persona}"
             );
         }
-        text + rules::SPEAKER_CONTENT_RULES + rules::SPEAKER_WAIT_RULES + &rules::identity(phrase)
+        let mut out = text + rules::SPEAKER_CONTENT_RULES + rules::SPEAKER_WAIT_RULES + &rules::identity(phrase);
+        if !self.is_private_mode() {
+            let now_ms = Self::now_ms();
+            let cont = self
+                .ambient_policy
+                .lock()
+                .unwrap()
+                .format_continuation_block(now_ms, self.current_audience());
+            if let Some(block) = cont {
+                out.push_str(&block);
+            }
+        }
+        out
     }
 
     fn voice_instructions(&self, s: &Settings, p: &Profile) -> String {
@@ -3280,7 +3311,7 @@ impl Engine {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
                     proxy: Some(self.proxy.clone()),
-                    allow_failover: true,
+                    allow_failover: !self.is_private_mode(),
                     eleven_fallbacks,
                     speaker,
                 },
@@ -3299,6 +3330,7 @@ impl Engine {
                     model: p.live_model.clone(),
                     language: "ru".into(),
                     speaker,
+                    audience: self.current_audience(),
                 },
             );
         }
@@ -5234,7 +5266,9 @@ impl Engine {
     /// Озвучка короткого ответа (плагины, команды, музыка); не вышло — звуком «готово».
     fn say_hook(&self) -> impl Fn(String) + '_ {
         move |answer: String| {
-            log::info!("Джарвис: ответ «{}»", crate::plugins::clip(&answer, 200));
+            if !self.is_private_mode() {
+                log::info!("Джарвис: ответ «{}»", crate::plugins::clip(&answer, 200));
+            }
             if let Err(e) = self.say_aloud(&answer, Duration::from_secs(18)) {
                 log::info!("озвучка: {e}");
                 if e != INTERRUPTED {
@@ -5277,7 +5311,7 @@ impl Engine {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
                     proxy: Some(self.proxy.clone()),
-                    allow_failover: true,
+                    allow_failover: !self.is_private_mode(),
                     eleven_fallbacks: Vec::new(),
                     speaker: None,
                 },
@@ -5534,6 +5568,295 @@ impl Engine {
         }
         self.player.finish_checked(Duration::from_secs(1)).is_ok()
     }
+    pub(crate) fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn current_audience(&self) -> crate::ambient_policy::Audience {
+        self.ambient_policy.lock().unwrap().audience
+    }
+
+    pub(crate) fn is_private_mode(&self) -> bool {
+        self.private_session.lock().unwrap().is_active()
+    }
+
+    pub(crate) fn cancel_ambient(&self, reason: crate::ambient_speech::CancelReason) {
+        let mut pol = self.ambient_policy.lock().unwrap();
+        match reason {
+            crate::ambient_speech::CancelReason::Wakeword => pol.on_wakeword(),
+            crate::ambient_speech::CancelReason::VoiceStop
+            | crate::ambient_speech::CancelReason::UiStop => pol.on_voice_stop(),
+            crate::ambient_speech::CancelReason::MicMuted => pol.set_muted(true),
+            crate::ambient_speech::CancelReason::AmbientDisabled => pol.stop_and_revoke(),
+            _ => {
+                pol.bump_generation();
+            }
+        }
+        drop(pol);
+        if matches!(
+            reason,
+            crate::ambient_speech::CancelReason::MicMuted
+                | crate::ambient_speech::CancelReason::UiStop
+                | crate::ambient_speech::CancelReason::AmbientDisabled
+        ) {
+            self.ambient_audio.lock().unwrap().stop();
+        }
+        let _ = self.ambient_speech.lock().unwrap().cancel(reason);
+    }
+
+    pub(crate) fn on_speaker_audience_changed(&self, next: crate::ambient_policy::Audience) {
+        let prev = {
+            let mut pol = self.ambient_policy.lock().unwrap();
+            let prev = pol.audience;
+            pol.set_audience(next);
+            prev
+        };
+        if prev != next {
+            let _ = self
+                .ambient_speech
+                .lock()
+                .unwrap()
+                .cancel(crate::ambient_speech::CancelReason::AudienceChanged);
+        }
+        if next != crate::ambient_policy::Audience::OwnerOnly {
+            let speaker_key = match next {
+                crate::ambient_policy::Audience::Household => Some("household"),
+                crate::ambient_policy::Audience::Guest => Some("guest"),
+                _ => None,
+            };
+            let torn = self
+                .private_session
+                .lock()
+                .unwrap()
+                .on_speaker_change(speaker_key);
+            if torn.is_some() {
+                self.journal.set_private_mode(false);
+                self.ambient_policy.lock().unwrap().set_private_mode(false);
+            }
+        }
+    }
+
+    /// Голосовые команды управления фоновым участием (W5).
+    /// Отзыв и отключение применяются сразу; расширение прав требует подтверждения в панели.
+    #[allow(dead_code)]
+    pub(crate) fn handle_ambient_voice_command(&self, text: &str) -> Option<&'static str> {
+        let norm = fastcmd::norm_text(text);
+        if norm.contains("не вмешивайся") || norm.contains("хватит вмешиваться") {
+            self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+            self.ambient_policy.lock().unwrap().stop_and_revoke();
+            self.ambient_audio.lock().unwrap().stop();
+            return Some("Понял, фоновое участие выключено.");
+        }
+        if norm.contains("сегодня не отвлекай") {
+            self.cancel_ambient(crate::ambient_speech::CancelReason::AmbientDisabled);
+            self.ambient_policy.lock().unwrap().silencers.focus = true;
+            return Some("Хорошо, включил фокус и остановил фоновые реплики.");
+        }
+        if norm.contains("об этом при других не говори") {
+            let mut pol = self.ambient_policy.lock().unwrap();
+            pol.invalidate_continuation();
+            pol.bump_generation();
+            return Some("Понял, не буду упоминать эту тему при других.");
+        }
+        if norm.contains("можешь участвовать") {
+            return Some("Чтобы включить участие в разговоре, подтвердите согласие и срок в панели.");
+        }
+        None
+    }
+
+    fn ambient_gate_input(&self, fact_id: &str, now_ms: u64) -> crate::ambient_speech::PlaybackGateInput {
+        use crate::ambient_policy::Audience as PolAud;
+        use crate::ambient_speech::Audience as SpAud;
+        let map_aud = |a: PolAud| match a {
+            PolAud::OwnerOnly => SpAud::OwnerOnly,
+            PolAud::Household => SpAud::Household,
+            PolAud::Guest => SpAud::Guest,
+            PolAud::Unknown => SpAud::Unknown,
+        };
+        let pol = self.ambient_policy.lock().unwrap();
+        let fact_valid = pol.facts.memory_enabled()
+            && !fact_id.is_empty()
+            && pol.facts.select_candidates(now_ms).iter().any(|c| c.id == fact_id);
+        let max_hr = pol.limits.max_comments_per_hour;
+        let min_int = pol.limits.min_interval_seconds;
+        let recent_1h = pol
+            .budget
+            .recent_comment_timestamps_ms
+            .iter()
+            .filter(|&&ts| now_ms.saturating_sub(ts) < 3_600_000)
+            .count() as u32;
+        let since_last_s = pol
+            .budget
+            .recent_comment_timestamps_ms
+            .iter()
+            .max()
+            .map(|&ts| now_ms.saturating_sub(ts) / 1000)
+            .unwrap_or(u64::MAX);
+        crate::ambient_speech::PlaybackGateInput {
+            ambient_enabled: pol.grant.enabled,
+            grant_active: pol.grant.is_active(now_ms),
+            grant_expires_at_ms: pol.grant.expires_at_ms,
+            current_generation: pol.generation(),
+            current_speech_epoch: self.speech_epoch.load(Ordering::SeqCst),
+            current_profile: pol.active_profile.clone(),
+            current_audience: map_aud(pol.audience),
+            fact_valid,
+            mic_muted: self.mic.is_muted() || pol.silencers.muted,
+            dnd: self.store.with(|s| s.dnd()) || pol.silencers.dnd,
+            night_mode: self.store.is_night() || pol.silencers.night_pause,
+            focus: pol.silencers.focus,
+            call_active: crate::multiroom::house::on_call() || pol.silencers.in_call,
+            private_mode: self.is_private_mode() || pol.silencers.private_mode,
+            dialog_active: self.dialog_active() || pol.silencers.active_dialog,
+            media_playing: self.music.playing() || pol.silencers.media_playing,
+            own_speech_playing: self.saying.load(Ordering::Acquire) || pol.silencers.own_speech_playing,
+            alarm_ringing: self.timers.is_ringing() || pol.silencers.alarm_active,
+            comments_last_hour: recent_1h,
+            max_comments_per_hour: max_hr,
+            seconds_since_last_comment: since_last_s,
+            min_interval_seconds: min_int,
+        }
+    }
+
+    /// Произносит один фоновый кандидат без записи в кеш/журнал и со списанием лимита
+    /// строго по первому выданному аудиокадру. Стандартный RPC `say` не меняется.
+    #[allow(dead_code)]
+    pub(crate) fn play_ambient(
+        &self,
+        candidate: crate::ambient_speech::NewCandidate,
+    ) -> Option<crate::ambient_speech::PlaybackResult> {
+        let now_ms = Self::now_ms();
+        let fact_id = candidate.fact_id.clone();
+        let topic = candidate.topic.clone();
+        let line = candidate.line.clone();
+        let profile_id = candidate.profile.clone();
+        let cand_gen = candidate.generation;
+        let cand_epoch = candidate.speech_epoch;
+        let utt_end_ms = candidate.utterance_end_ms;
+        let aud = self.current_audience();
+
+        let (attempt_id, _replaced) = match self.ambient_speech.lock().unwrap().install_candidate(candidate, now_ms) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let gate_in = self.ambient_gate_input(&fact_id, now_ms);
+        let plan = match self.ambient_speech.lock().unwrap().begin_synthesis(attempt_id, &gate_in, now_ms) {
+            Ok(plan) => plan,
+            Err(res) => return Some(res),
+        };
+        debug_assert!(plan.skip_say_cache && plan.skip_ha_phrase_cache && plan.skip_journal);
+
+        if self.note_busy()
+            || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
+        {
+            return self
+                .ambient_speech
+                .lock()
+                .unwrap()
+                .cancel_attempt(attempt_id, crate::ambient_speech::CancelReason::AmbientDisabled);
+        }
+        struct Speaking<'a>(&'a AtomicBool);
+        impl Drop for Speaking<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _speaking = Speaking(&self.saying);
+
+        let s = self.store.get();
+        let p = s.find_profile(&profile_id).unwrap_or_else(|| s.active_profile());
+        let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
+        let t0 = Instant::now();
+        let sess = self.open_say_session(&s, &p, READ_ALOUD);
+        if let Err(err) = sess.ready(Duration::from_secs(6)) {
+            sess.close();
+            return self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, err);
+        }
+        let Some(out) = sess.take_audio() else {
+            sess.close();
+            return self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, "no_audio");
+        };
+        let _ = self.ambient_speech.lock().unwrap().mark_synthesis_complete();
+        let mut first_frame_ok = || -> Result<(), String> {
+            let now = Self::now_ms();
+            if !self
+                .ambient_policy
+                .lock()
+                .unwrap()
+                .evaluate_gate(crate::ambient_policy::GateStage::Speak, now)
+                .allowed
+            {
+                return Err(INTERRUPTED.to_string());
+            }
+            let gate = self.ambient_gate_input(&fact_id, now);
+            self.ambient_speech
+                .lock()
+                .unwrap()
+                .try_emit_first_frame(&gate, now)
+                .map_err(|_| INTERRUPTED.to_string())?;
+            if !self
+                .ambient_policy
+                .lock()
+                .unwrap()
+                .on_first_audio_frame(cand_gen, cand_epoch, utt_end_ms, now)
+            {
+                return Err(INTERRUPTED.to_string());
+            }
+            Ok(())
+        };
+        let rx_res = self.play_said_rx_guarded(
+            &*sess,
+            &out,
+            &plan.line,
+            epoch,
+            t0,
+            SayRxOpts {
+                limit: Duration::from_secs(8),
+                retry_after: Duration::from_secs(4),
+                silence_done: Duration::from_millis(900),
+                lead_silence_ms: 100,
+                was_speaking: false,
+                saw_pre_loud: false,
+                max_record_secs: 1,
+            },
+            Some(&mut first_frame_ok),
+        );
+        sess.close();
+        let outcome = match rx_res {
+            Ok(_) => self.ambient_speech.lock().unwrap().complete_attempt(attempt_id),
+            Err(err) if err == INTERRUPTED => self
+                .ambient_speech
+                .lock()
+                .unwrap()
+                .cancel_attempt(attempt_id, crate::ambient_speech::CancelReason::VoiceStop),
+            Err(err) => self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, err),
+        };
+        if let Some(ref res) = outcome {
+            let mapped = match res.outcome {
+                crate::ambient_speech::PlaybackOutcome::Skipped => crate::ambient_policy::PlaybackOutcome::Skipped,
+                crate::ambient_speech::PlaybackOutcome::Expired => crate::ambient_policy::PlaybackOutcome::Expired,
+                crate::ambient_speech::PlaybackOutcome::Error => crate::ambient_policy::PlaybackOutcome::Error,
+                crate::ambient_speech::PlaybackOutcome::Interrupted => crate::ambient_policy::PlaybackOutcome::Interrupted,
+                crate::ambient_speech::PlaybackOutcome::Completed => crate::ambient_policy::PlaybackOutcome::Completed,
+            };
+            self.ambient_policy.lock().unwrap().on_playback_result(
+                mapped,
+                cand_gen,
+                &profile_id,
+                aud,
+                &fact_id,
+                &topic,
+                &line,
+                Self::now_ms(),
+            );
+        }
+        outcome
+    }
+
     pub(crate) fn note_busy(&self) -> bool {
         self.talking() || self.timers.is_ringing() || self.store.with(|s| s.dnd())
             || crate::multiroom::house::on_call() || self.saying.load(Ordering::Acquire)
@@ -5633,7 +5956,7 @@ impl Engine {
         let res = self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6), max_record_secs);
         sess.close();
         let recorded = res?;
-        if !recorded.is_empty() {
+        if !recorded.is_empty() && !self.is_private_mode() {
             if use_ha_phrase_cache {
                 self.store_ha_phrase_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
             } else {
@@ -5770,7 +6093,7 @@ impl Engine {
                 max_record_secs: 5,
             },
         )?;
-        if !was_speaking && !saw_pre_loud && !recorded.is_empty() {
+        if !was_speaking && !saw_pre_loud && !recorded.is_empty() && !self.is_private_mode() {
             self.store_say_cache(profile, answer, sess.rate(), sess.out_boost(), &recorded);
         }
         Ok(())
@@ -5831,6 +6154,20 @@ impl Engine {
         t0: Instant,
         opts: SayRxOpts,
     ) -> Result<Vec<i16>, String> {
+        self.play_said_rx_guarded(sess, out, prompt, epoch, t0, opts, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_said_rx_guarded(
+        &self,
+        sess: &dyn Session,
+        out: &std::sync::mpsc::Receiver<Vec<i16>>,
+        prompt: &str,
+        epoch: u64,
+        t0: Instant,
+        opts: SayRxOpts,
+        mut on_first_frame: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> Result<Vec<i16>, String> {
         let mut led_guard = SayLedGuard { engine: self, active: false };
         if self.speech_epoch.load(Ordering::SeqCst) != epoch {
             return Err(INTERRUPTED.into());
@@ -5888,6 +6225,9 @@ impl Engine {
                     if !started {
                         if !is_loud {
                             continue;
+                        }
+                        if let Some(cb) = on_first_frame.as_mut() {
+                            cb()?;
                         }
                         self.start_voice(sess)?;
                         self.leds.set(Mode::Speaking);
@@ -6265,6 +6605,7 @@ impl Engine {
     }
 
     pub fn end_chat(&self, reason: &str) {
+        self.cancel_ambient(crate::ambient_speech::CancelReason::VoiceStop);
         let alice = reason.to_lowercase().contains("алис");
         let allow_cue = !self.timers.is_ringing() && !alice;
         self.speech_epoch.fetch_add(1, Ordering::SeqCst);

@@ -4,6 +4,7 @@
   import { QUESTION, trackDraft } from "#helpers/drafts.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
+  import { removeUnusedTemplateLights, scenarioTemplateDraft } from "./scenarioTemplate.js";
 
   let { data, reload, requestedScenario = "" } = $props();
 
@@ -101,11 +102,10 @@
   }
 
   function fromTemplate(t) {
-    const s = { ...blank(), ...JSON.parse(JSON.stringify(t)) };
-    for (const a of s.actions) if (a.type === "device" && !a.devices.length) a.devices = powered.filter((d) => d.kind === "light").map((d) => d.id);
-    // Своих ламп нет — в заготовке появятся устройства Home Assistant, отметить останется вручную.
-    if (!powered.length && haEntities.length) s.actions = s.actions.map((a) => a.type === "device" ? { type: "ha", entities: [], command: a.command } : a);
-    open(s);
+    open({ ...blank(), ...scenarioTemplateDraft(t, scenarios, {
+      nativeLights: powered.some((device) => device.kind === "light"),
+      haLights: haEntities.some((entity) => domainOf(entity.entity_id) === "light"),
+    }) });
   }
 
   function newTrigger(type) {
@@ -166,6 +166,7 @@
     saving = true;
     try {
       const s = JSON.parse(JSON.stringify(draft));
+      s.actions = removeUnusedTemplateLights(s.actions);
       for (const t of s.triggers) if (t.type === "phrase") t.phrases = t.phrases.flatMap((p) => p.split("\n")).map((p) => p.trim()).filter(Boolean);
       for (const t of s.triggers) if (t.type === "device" && typeof t.value === "string" && t.value !== "" && !Number.isNaN(Number(t.value))) t.value = Number(t.value);
       for (const t of s.triggers) if (t.type === "device") { const n = Number(t.for); t.for = Number.isFinite(n) && n > 0 ? n : 0; }
@@ -183,7 +184,7 @@
   async function run(s) {
     try {
       await api("POST", `/api/home/scenarios/${s.id}/run`);
-      toast(`«${s.name}» запущен`);
+      toast(`Запуск «${s.name}» запрошен`);
       setTimeout(reload, 800);
     } catch (e) {
       toast(e.message, true);
@@ -262,7 +263,7 @@
             {#if s.last_run}<small>Запускался {ago(s.last_run)}</small>{/if}
           </div>
           <div class="sc-a">
-            <button type="button" class="btn sm" onclick={() => run(s)}>{@html svg("play", "ti")} Запустить</button>
+            <button type="button" class="btn sm" disabled={!s.enabled} onclick={() => run(s)}>{@html svg("play", "ti")} Запустить</button>
             <label class="sw" title={s.enabled ? "Выключить" : "Включить"}>
               <input type="checkbox" checked={s.enabled} aria-label={(s.enabled ? "Выключить " : "Включить ") + s.name} onchange={() => toggle(s)}><span class="tr"></span>
             </label>
@@ -390,6 +391,7 @@
               <button type="button" class="x" aria-label="Убрать" onclick={() => draft.actions.splice(i, 1)}>{@html svg("x")}</button>
             </span>
           </div>
+          {#if a.optionalTemplateLight}<small>Необязательно. Без выбранных устройств освещение не изменится.</small>{/if}
           {#if a.type === "device"}
             <div class="checks">
               {#each powered as d (d.id)}
@@ -467,7 +469,7 @@
     {/if}
 
     <div class="row end">
-      {#if draft.id}
+      {#if draft.id && scenarios.some((s) => s.id === draft.id)}
         <button type="button" class="btn ghost sm danger" onclick={() => remove(draft)}>{@html svg("trash", "ti")} Удалить</button>
       {:else}<span></span>{/if}
       <div class="row">

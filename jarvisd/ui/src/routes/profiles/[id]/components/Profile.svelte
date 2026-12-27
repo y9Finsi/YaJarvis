@@ -13,7 +13,7 @@
   let { base, isNew } = $props();
   const initial = createProfile(untrack(() => base), S);
   let active = $derived(!isNew && initial.id === $speaker?.active);
-  const engines = availableEngines();
+  let engines = $derived(availableEngines($speaker, initial.engine));
   const controller = new AbortController();
   const { signal } = controller;
   let profile = $state({ ...initial, led: { ...initial.led } });
@@ -27,7 +27,7 @@
   let draftPayload = $derived(brain ? JSON.stringify(profilePayload(profile, brain.getValues())) : null);
   let dirty = $derived(savedPayload !== null && draftPayload !== savedPayload);
   let ttsProvider = $derived(profile.engine === "classic" ? profile.tts_engine : profile.engine === "eleven_realtime" ? "elevenlabs" : profile.engine);
-  let engineReady = $derived(engines.some(({ id }) => id === profile.engine));
+  let engineReady = $derived(engines.some(({ id, unavailable }) => id === profile.engine && !unavailable));
 
   onMount(() => () => controller.abort());
 
@@ -150,7 +150,7 @@
 {/snippet}
 <ProfileBasics {tabs} dot={profile.engine === "chatgpt" && profile.chatgpt_dot} visible={tab==="main"} bind:this={basics}
   initial={{ name: initial.name, color: initial.color, prompt: initial.prompt, wake_words: profileWakeWords(initial) }}
-  prompts={S.prompts} wakeProfiles={S.wake_profiles || []} allProfiles={S.profiles || []}
+  prompts={$speaker?.prompts || S.prompts} wakeProfiles={$speaker?.wake_profiles || []} allProfiles={$speaker?.profiles || []}
   profileId={isNew ? "" : initial.id} standalone={S.standalone || {}}
   wakeTraining={Boolean(S.settings.wake_training)} {isNew} {active} onedit={edit}
   ring={initial.led?.listening || ""} previewAvailable={Boolean(S.speaker.leds)} onlight={editLighting} />
@@ -160,11 +160,10 @@
 </div>
 <div hidden={tab!=="voice"}>
 <ProfileVoice bind:this={voice} initial={{
-  voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
+  engine: initial.engine, voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
   volume: initial.volume,
   elevenVolumeBoost: initial.eleven_volume_boost ?? true,
-  elevenOutput: profile.engine === "eleven_realtime" || ttsProvider === "elevenlabs",
 }} onedit={edit} {previewModels} {dirty} profileId={isNew ? "" : initial.id} />
 </div>
 <div class="savebar" class:hidden={!dirty && !isNew && active}>

@@ -202,19 +202,21 @@ impl PluginVoice {
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
-        let open = n.request(
-            "realtime.open",
-            json!({
-                "id": self.id,
-                "instructions": instructions,
-                "voice": o.voice,
-                "model": o.model,
-                "language": o.language,
-                "input_rate": 16000,
-                "tools": tools,
-            }),
-            OPEN_TIMEOUT,
-        );
+        let mut args = json!({
+            "id": self.id,
+            "instructions": instructions,
+            "voice": o.voice,
+            "model": o.model,
+            "language": o.language,
+            "input_rate": 16000,
+            "tools": tools,
+        });
+        // The built-in Bio integration keys optional persona preferences on
+        // this ID. Unselected/third-party sessions must not receive it.
+        if self.plugin == "gemini-live-bio" && let Some(profile) = &self.foreground_profile {
+            args["profile"] = json!(profile);
+        }
+        let open = n.request("realtime.open", args, OPEN_TIMEOUT);
         let res = tokio::select! {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),

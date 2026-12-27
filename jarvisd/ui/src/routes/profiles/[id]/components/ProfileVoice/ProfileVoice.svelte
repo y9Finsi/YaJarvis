@@ -52,13 +52,14 @@
   import { reload, S } from "#state/panelState.js";
   import styles from "./ProfileVoice.module.css";
   import { ageRanges, searchVoices, voiceAge } from "./voiceSearch.js";
+  import { GEMINI_BIO, hasLiveVoicePicker, usesTtsVoice, voiceSelectionKey, voiceSelections } from "../profileProviders.js";
 
   let { initial, onedit, previewModels, dirty = false, profileId = "" } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   const initialProfile = untrack(() => initial);
   let draft = $state({ ...initialProfile });
-  const ttsSelections = new Map([[initialProfile.ttsProvider, initialProfile.ttsVoice || ""]]);
+  const selections = voiceSelections(initialProfile);
   const pluginVoices = new SvelteMap();
   const geminiTtsDefaultVoice = "Kore";
   const geminiTtsVoices = [
@@ -185,9 +186,10 @@
     ready = available;
     hasOptions = optionsExist;
     if (!available) return;
-    if (nextEngine === "classic" || nextEngine === "eleven_realtime") {
-      choose(ttsSelections.get(provider) || "", false);
-    }
+    const saved = selections.get(voiceSelectionKey(nextEngine, provider));
+    if (usesTtsVoice(nextEngine) || saved !== undefined) choose(saved || "", false);
+    else if (!hasLiveVoicePicker(nextEngine)) choose("", false);
+    else choose(defaultVoices[voiceEngine(nextEngine)] || "cedar", false);
     if (provider === "elevenlabs") {
       if (elevenVoices === null && !elevenError) void refreshEleven();
       return;
@@ -203,7 +205,7 @@
       void loadPluginVoices(provider);
       return;
     }
-    selectDefaultVoice(false);
+    if (nextEngine === "classic" && !draft.ttsVoice) choose("alloy", false);
   }
 
   function selectDefaultVoice(dirty) {
@@ -251,8 +253,8 @@
   }
 
   function choose(id, dirty = true) {
-    if (engine === "classic" || engine === "eleven_realtime") {
-      ttsSelections.set(ttsProvider, id);
+    selections.set(voiceSelectionKey(engine, ttsProvider), id);
+    if (usesTtsVoice(engine)) {
       if (draft.ttsVoice === id) return;
       draft.ttsVoice = id;
       onedit({ tts_voice: id }, dirty);
@@ -347,7 +349,10 @@
     try {
       await api("DELETE", "/api/voices?id=" + encodeURIComponent(id), undefined, { signal });
       customVoices = customVoices.filter((item) => item.id !== id);
-      if (engine === "openai" && draft.voice === id) selectDefaultVoice(true);
+      if (selections.get(voiceSelectionKey("openai")) === id) {
+        selections.delete(voiceSelectionKey("openai"));
+        if (engine === "openai" && draft.voice === id) selectDefaultVoice(true);
+      }
       await syncCustomVoices();
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
@@ -543,7 +548,7 @@
   <div class="sec-b">
     <div id="voices" class="vgroups">
       {#if !ready}
-        <p class="note">{hasOptions ? "Выберите движок в разделе «Мозг»." : "Голос появится после настройки плагина."}</p>
+        <p class="note">{hasOptions ? "Выберите доступный движок в разделе «Модель»." : "Голос появится после настройки плагина."}</p>
       {:else if eleven}
         {#if elevenLoading}
           <p class="note" role="status">Загружаю голоса вашего аккаунта ElevenLabs…</p>
@@ -560,6 +565,8 @@
         <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
       {:else if geminiTts}
         {@render options(geminiTtsVoices)}
+      {:else if !classic && !hasLiveVoicePicker(engine)}
+        <p class="note">Голос задаётся в настройках Realtime-плагина.</p>
       {:else if pluginTts}
         {#if !pluginVoicesState || pluginVoicesState.loading}
           <p class="note" role="status">Загружаю голоса плагина…</p>
@@ -577,6 +584,9 @@
         {#if gemini && likedItems.length}
           <div class="vgroup"><div class="gh">Понравившиеся · Gemini 4 Live</div>{@render options(likedItems)}</div>
         {/if}
+        {#if engine === GEMINI_BIO}
+          <p class="note">Голос из <a href="/plugins/gemini-live-bio">настроек плагина</a> или голос, заданный командой смены стиля, может переопределить выбор профиля. Проба звучит через штатный Gemini.</p>
+        {/if}
         {#if gemini}
           <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>
             {@render options(catalogPick ? [catalogPick] : [], true)}
@@ -590,7 +600,7 @@
         {/if}
       {/if}
     </div>
-    {#if ready && gemini}
+    {#if ready && engine === "gemini"}
       <div class="f">
         <label for="p-voice-fallback">Голос на Gemini 3.x и 2.5 {@html tip("Когда у Gemini 4 Live кончится лимит, Джарвис перейдёт на следующую отмеченную модель и будет говорить этим голосом. Русские голоса там не работают.")}</label>
         <span class="ctl">
@@ -688,7 +698,7 @@
         <b id="p-vol-v" class="val">{draft.volume}%</b>
       </span>
     </div>
-    {#if initial.elevenOutput}
+    {#if ready && eleven}
       <div class="f">
         <label for="p-eleven-boost">Усиление ElevenLabs ×2</label>
         <SettingSelect id="p-eleven-boost" label="Усиление ElevenLabs ×2" value={Boolean(draft.elevenVolumeBoost ?? initial.elevenVolumeBoost)}

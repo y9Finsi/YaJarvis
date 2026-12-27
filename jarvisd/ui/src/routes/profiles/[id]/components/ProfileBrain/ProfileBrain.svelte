@@ -5,6 +5,7 @@
   import { S } from "#state/panelState.js";
   import { spareAssistants, usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
+  import { GEMINI_BIO, liveModelFor, modelValue } from "../profileProviders.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
@@ -30,6 +31,7 @@
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
+  let engineOptions = $derived([["", "Выберите движок", true], ...engines.map(item => [item.id, item.name, item.unavailable])]);
   let modelEfforts = $derived(S.model_efforts?.[draft.backend] || S.efforts || []);
   let efforts = $derived(subscription ? modelEfforts.filter(key => key !== "none") : modelEfforts);
   let effort = $derived(efforts.includes(requestedEffort) ? requestedEffort : efforts.includes("low") ? "low" : efforts[0] || "low");
@@ -77,8 +79,9 @@
   export function getValues() {
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
     return {
-      backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
-      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "gemini-live-bio" ? (profile.live_model || geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
+      backend: draft.backend, stt: modelValue(draft.stt, profile.stt_engine).trim(),
+      tts: modelValue(draft.tts, profile.tts_engine).trim(), customLlm: modelValue(draft.customLlm, profile.llm_engine).trim(),
+      live: liveModelFor(profile.engine, original, draft, geminiModels),
       geminiModels,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
@@ -99,12 +102,13 @@
   {/each}
 {/snippet}
 
-{#snippet stageModel(stage, label, kind, items)}
+{#snippet stageModel(stage, label, provider, kind, items)}
   {@const id = `p-${stage}-model-${kind === "elevenlabs" ? "el" : kind === "openai" ? "oa" : kind === "gemini" ? "gm" : "custom"}`}
   <div class="f">
     <label for={id}>{label}</label>
     {#if kind === "custom"}
-      <input {id} type="text" maxlength="160" bind:value={draft[stage].custom} oninput={onchange}
+      <input {id} type="text" maxlength="160" value={modelValue(draft[stage], provider)}
+        oninput={(event) => { draft[stage][provider] = event.currentTarget.value; onchange(); }}
         placeholder="По умолчанию плагина" autocomplete="off">
     {:else}
       <select {id} bind:value={draft[stage][kind]} onchange={onchange}>
@@ -124,7 +128,7 @@
       <div class="f">
         <label for="p-engine">Голосовой режим</label>
         <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
-          options={engines.map(item => [item.id, item.name])} onchange={(engine) => onedit({ engine })} />
+          options={engineOptions} onchange={(engine) => onedit({ engine })} />
         <small class="meta">{engines.find(item => item.id === profile.engine)?.description || ""}</small>
       </div>
     {:else}
@@ -166,7 +170,7 @@
           {@render options(providers.stt)}
         </select>
       </div>
-      {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+      {@render stageModel("stt", "Модель STT", profile.stt_engine, sttKind, models.stt[sttKind])}
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
@@ -176,7 +180,8 @@
       {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
         <div class="f" id="p-llm-custom-box">
           <label for="p-llm-model-custom">Модель (необязательно)</label>
-          <input id="p-llm-model-custom" type="text" maxlength="160" bind:value={draft.customLlm} oninput={onchange}
+          <input id="p-llm-model-custom" type="text" maxlength="160" value={modelValue(draft.customLlm, profile.llm_engine)}
+            oninput={(event) => { draft.customLlm[profile.llm_engine] = event.currentTarget.value; onchange(); }}
             placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
         </div>
       {/if}
@@ -197,6 +202,12 @@
           {@render options(models.live)}
         </select>
         <small class="meta">Ведёт разговор голосом. Поиск, музыку и поручения выполняет текстовая модель ниже.</small>
+      </div>
+    {:else if engineReady && profile.engine === GEMINI_BIO}
+      <div class="f">
+        <span class="lbl">Модель, поиск и стиль Gemini Live + Bio</span>
+        <a class="btn" href="/plugins/gemini-live-bio">Настройки плагина</a>
+        <small>Здесь задаётся характер профиля; юмор, прямота, эмпатия, подробность и настроение подключаются отдельно в плагине. Модель и Google Search тоже задаются там.</small>
       </div>
     {:else if engineReady && profile.engine === "gemini"}
       <div class="f wide">
@@ -293,7 +304,7 @@
         </select>
       </div>
       {#if profile.tts_engine !== "none"}
-        {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+        {@render stageModel("tts", "Модель озвучки", profile.tts_engine, ttsKind, models.tts[ttsKind])}
       {/if}
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
@@ -303,7 +314,7 @@
         <small>Голос выбирается на вкладке «Голос» из вашего аккаунта ElevenLabs.</small>
       </div>
     {/if}
-    {#if !(classic && profile.llm_engine === "local")}
+    {#if profile.engine !== GEMINI_BIO && !(classic && profile.llm_engine === "local")}
       <div class="f">
         <label for="p-web">Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить.")}</label>
         <SettingSelect label="Поиск в интернете" id="p-web" value={profile.web_search} onchange={(next) => onedit({ web_search: next })} />

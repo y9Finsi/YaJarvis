@@ -65,15 +65,23 @@ const noneTtsProvider = ["none", "Без озвучки (только сигна
 
 export const modelKind = (provider) => ["elevenlabs", "openai", "gemini"].includes(provider) ? provider : "custom";
 
-export function availableEngines() {
-  const builtin = engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
-  // Realtime-провайдеры из плагинов (#137): выключенный остаётся в списке, чтобы профиль его не потерял.
-  const plugins = (S?.realtime_plugins || []).map(({ id, name, running }) => ({
+export function availableEngines(state = S, current = "") {
+  const builtin = engines.flatMap((item) => {
+    if (item.id === "classic" ? classicEnabled() : voiceEnabled(item.id)) return [item];
+    return item.id === current ? [{ ...item, name: `${item.name} (выключен)`, unavailable: true }] : [];
+  });
+  // Realtime-провайдер остаётся виден в сохранённом профиле, даже если его выключили.
+  const plugins = (state?.realtime_plugins || []).map(({ id, name, running }) => ({
     id,
     name: running ? `${name} — Realtime-плагин` : `${name} — Realtime-плагин (выключен)`,
-    description: "Разговор через сторонний плагин: модель, голос и ключи настраиваются в карточке плагина",
+    description: "Модель, ключи и общие параметры задаются в карточке плагина.",
+    unavailable: !running,
   }));
-  return [...builtin, ...plugins];
+  const items = [...builtin, ...plugins];
+  if (current && !items.some(({ id }) => id === current)) {
+    items.push({ id: current, name: `${current} (не установлен)`, unavailable: true });
+  }
+  return items;
 }
 
 function optionsWithCurrent(options, current, label = current) {
@@ -93,7 +101,7 @@ function providerOptions(builtins, plugins = [], current, { prefix = [], suffix 
 
 function modelOptions(models, defaults, provider, current) {
   const options = {};
-  const values = { custom: modelKind(provider) === "custom" ? current || "" : "" };
+  const values = { [provider]: current || "" };
   for (const [id, list] of Object.entries(models)) {
     const saved = provider === id ? current : "";
     options[id] = optionsWithCurrent(list, saved);
@@ -111,10 +119,13 @@ export function brainOptions(state, profile) {
     ? state.gemini_model_info.map(({ id, name, note }) => ({ id, name: name || id, note: note || "" }))
     : (state.gemini_models || []).map((id) => ({ id, name: id, note: "" }));
   const gemini = geminiInfo.map(({ id, name, note }) => [id, note ? `${name} — ${note}` : name]);
-  const backend = state.backend_models.map((id) => [id, id]);
+  const backend = optionsWithCurrent(state.backend_models.map((id) => [id, id]),
+    // Keep an explicitly stored OpenAI model visible even if the catalog was updated.
+    (profile.engine === "openai" || profile.engine === "chatgpt" ||
+      (profile.engine === "classic" && usesOpenAiModel(profile.llm_engine))) ? profile.backend_model : "");
   const stt = modelOptions(sttModels, defaultStt, profile.stt_engine, profile.stt_model);
   const tts = modelOptions(ttsModels, defaultTts, profile.tts_engine, profile.tts_model);
-  const defaultGemini = chosen(gemini, profile.live_model);
+  const defaultGemini = chosen(gemini, profile.engine === "gemini" ? profile.live_model : "");
   const knownGemini = new Set(geminiInfo.map(({ id }) => id));
   const savedGemini = Array.isArray(profile.gemini_models)
     ? profile.gemini_models.filter((id) => typeof id === "string" && id.trim() && knownGemini.has(id.trim()))
@@ -128,16 +139,16 @@ export function brainOptions(state, profile) {
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },
-    models: { backend, gemini, geminiInfo, realtime: realtimeModels, live: optionsWithCurrent(liveModels, profile.engine === "openai" ? profile.live_model : ""), stt: stt.options, tts: tts.options },
+    models: { backend, gemini, geminiInfo, realtime: optionsWithCurrent(realtimeModels, profile.engine === "eleven_realtime" ? profile.live_model : ""), live: optionsWithCurrent(liveModels, profile.engine === "openai" ? profile.live_model : ""), stt: stt.options, tts: tts.options },
     initial: {
       backend: chosen(backend, profile.backend_model),
       gemini: defaultGemini,
       geminiModels,
-      realtime: chosen(realtimeModels, profile.live_model),
+      realtime: (profile.engine === "eleven_realtime" && profile.live_model) || realtimeModels[0][0],
       live: (profile.engine === "openai" && profile.live_model) || liveModels[0][0],
       stt: stt.values,
       tts: tts.values,
-      customLlm: usesOpenAiModel(profile.llm_engine) ? "" : profile.llm_model,
+      customLlm: usesOpenAiModel(profile.llm_engine) ? {} : { [profile.llm_engine]: profile.llm_model || "" },
     },
   };
 }

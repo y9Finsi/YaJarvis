@@ -3170,7 +3170,9 @@ impl Engine {
         } else {
             s.prompt_text(&p.prompt)
         };
-        if use_default_prompt || p.prompt == "jarvis" || p.prompt == "bro" {
+        if use_default_prompt || p.prompt == "jarvis" || p.prompt == "bro"
+            || !s.prompts.iter().any(|prompt| prompt.id == p.prompt)
+        {
             text = text.replacen("Ты — Джарвис", &format!("Ты — «{phrase}»"), 1);
         }
         let persona = text.clone();
@@ -8479,6 +8481,7 @@ pub(crate) mod tests {
         let session = engine.new_session_with_wake(&settings, &profile, "Алиса", None);
         let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
         let instructions = open["instructions"].as_str().unwrap();
+        assert_eq!(open["profile"], "alice");
         assert!(instructions.contains("Отвечай с доброй иронией.") && instructions.contains("Твоё имя «Алиса»"));
         assert!(!open.to_string().contains("PRIVATE-") && !open.to_string().contains("FORGED"));
         let call = |name: &'static str, args| engine.host.plugin_rpc(&manifest, "realtime.tool",
@@ -8570,6 +8573,7 @@ pub(crate) mod tests {
             let (method, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
             assert_eq!(method, "realtime.open");
             let payload = open.to_string();
+            assert!(open.get("profile").is_none());
             assert!(!payload.contains("PRIVATE-"), "{payload}");
             assert!(open["instructions"].as_str().unwrap().contains("с юмором и подколами"));
             let tool_list = open["tools"].as_array().unwrap();

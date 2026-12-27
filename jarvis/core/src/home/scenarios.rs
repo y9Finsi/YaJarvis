@@ -285,6 +285,16 @@ fn ran_on_local_date(s: &Scenario, now: &jiff::Zoned) -> bool {
         .is_some_and(|ts| ts.to_zoned(now.time_zone().clone()).date() == now.date())
 }
 
+pub(crate) fn can_request_run(s: &Scenario, now: &jiff::Zoned) -> Result<(), &'static str> {
+    if !s.enabled {
+        return Err("Сценарий выключен");
+    }
+    if s.once_per_day && ran_on_local_date(s, now) {
+        return Err("Сценарий уже запускался сегодня");
+    }
+    Ok(())
+}
+
 /// Проверяет, совпадает ли `Trigger::Time` с текущим временем, и защищает от повторного
 /// запуска в ту же локальную минуту после перезапуска через персистентный `last_run`.
 pub fn time_trigger_due(s: &Scenario, now: &jiff::Zoned) -> bool {
@@ -669,6 +679,21 @@ pub(crate) fn queued_voice_reply(scenario: &Scenario, accepted: bool) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_run_rejects_disabled_or_already_run_in_station_day() {
+        let mut s: Scenario = serde_json::from_value(json!({
+            "id": "morning", "name": "Утро", "enabled": false, "once_per_day": true
+        })).unwrap();
+        let now: jiff::Zoned = "2026-12-27T01:15:00+03:00[Europe/Moscow]".parse().unwrap();
+        assert_eq!(can_request_run(&s, &now), Err("Сценарий выключен"));
+        s.enabled = true;
+        let earlier: jiff::Timestamp = "2026-12-26T21:40:00Z".parse().unwrap();
+        s.last_run = Some(earlier.as_second());
+        assert_eq!(can_request_run(&s, &now), Err("Сценарий уже запускался сегодня"));
+        s.last_run = Some(earlier.as_second() - 3_600);
+        assert!(can_request_run(&s, &now).is_ok());
+    }
 
     #[test]
     fn scenario_commands_become_home_assistant_actions() {

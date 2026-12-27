@@ -40,7 +40,9 @@ export function createProfile(base, state) {
   if (profile.engine === "classic" && usesOpenAiModel(profile.llm_engine)) {
     profile.backend_model = profile.llm_model || state.backend_models[0] || "";
   }
-  if (!state.prompts.some(({ id }) => id === profile.prompt)) profile.prompt = state.prompts[0]?.id || "";
+  // An existing blank/missing reference means the core's built-in style;
+  // never replace it with an unrelated first item during another edit.
+  profile.prompt ??= "";
   return profile;
 }
 

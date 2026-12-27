@@ -365,6 +365,18 @@ fn save_profile_in_store(
     data_dir: &std::path::Path,
     p: &mut Profile,
 ) -> Result<(), std::io::Error> {
+    let previous = s.profiles.iter().find(|old| !p.id.is_empty() && old.id == p.id);
+    if !p.id.is_empty() && previous.is_none() {
+        return Err(invalid("Ассистент больше не существует. Обновите страницу."));
+    }
+    // Blank uses the built-in style. A legacy missing reference can be kept
+    // during an unrelated edit, but a stale draft cannot create a new orphan.
+    if !p.prompt.is_empty()
+        && !s.prompts.iter().any(|prompt| prompt.id == p.prompt)
+        && !previous.is_some_and(|old| old.prompt == p.prompt)
+    {
+        return Err(invalid("Выбранный характер больше не существует. Выберите другой."));
+    }
     p.normalize_wake_words();
     p.wake_words = crate::wake_profiles::validate_wake_words(data_dir, &p.wake_words)
         .map_err(invalid)?;
@@ -590,24 +602,30 @@ pub async fn order(State(app): State<App>, Json(v): Json<Value>) -> Response {
         Err(e) => bad(e.to_string()),
     }
 }
-pub async fn prompt(State(app): State<App>, Json(mut p): Json<Prompt>) -> Response {
+const PROMPT_MAX_BYTES: usize = 20000;
+
+fn save_prompt_in_store(s: &mut Settings, p: &mut Prompt) -> Result<(), std::io::Error> {
     p.name = p.name.trim().into();
-    if p.name.is_empty() || p.text.trim().is_empty() || p.text.len() > 20000 {
-        return bad("Нужны название и текст до 20000 байт");
+    p.text = p.text.trim().into();
+    if p.name.is_empty() || p.name.chars().count() > 40 {
+        return Err(invalid("Название характера — от 1 до 40 символов"));
     }
-    match app.store.update(|s| -> Result<(), std::io::Error> {
-        if let Some(old) = s
-            .prompts
-            .iter_mut()
-            .find(|x| !p.id.is_empty() && x.id == p.id)
-        {
-            *old = p.clone();
-        } else {
-            p.id = format!("c{}", crate::settings::rand_hex(4));
-            s.prompts.push(p.clone());
-        }
-        Ok(())
-    }) {
+    if p.text.is_empty() || p.text.len() > PROMPT_MAX_BYTES {
+        return Err(invalid(format!("Текст характера — от 1 до {PROMPT_MAX_BYTES} байт")));
+    }
+    if p.id.is_empty() {
+        p.id = format!("c{}", crate::settings::rand_hex(4));
+        s.prompts.push(p.clone());
+    } else {
+        let old = s.prompts.iter_mut().find(|x| x.id == p.id)
+            .ok_or_else(|| invalid("Характер больше не существует. Обновите страницу."))?;
+        *old = p.clone();
+    }
+    Ok(())
+}
+
+pub async fn prompt(State(app): State<App>, Json(mut p): Json<Prompt>) -> Response {
+    match app.store.update(|s| save_prompt_in_store(s, &mut p)) {
         Ok(()) => reply(StatusCode::OK, json!({"ok":true,"id":p.id})),
         Err(e) => bad(e.to_string()),
     }
@@ -681,6 +699,50 @@ mod tests {
         crate::fallback::forget(&mut s, "two");
         assert_eq!(s.profiles[0].fallback, "");
         assert!(!serde_json::to_string(&s.profiles[0]).unwrap().contains("\"fallback\""), "старые настройки не меняются");
+    }
+
+    #[test]
+    fn profiles_keep_their_character_and_reject_stale_new_assignments() {
+        let dir = std::env::temp_dir();
+        let mut s = Settings::default();
+        let mut character = Prompt { id: String::new(), name: " Тест ".into(), text: " Стиль ".into() };
+        save_prompt_in_store(&mut s, &mut character).unwrap();
+        let first = s.profiles[0].clone();
+        let mut second = Profile { name: "Второй".into(), prompt: character.id.clone(), ..Default::default() };
+        save_profile_in_store(&mut s, &dir, &mut second).unwrap();
+        assert_eq!(s.profiles[0].prompt, first.prompt);
+        assert_eq!(s.prompt_text(&second.prompt), "Стиль");
+        character.text = "Новый стиль".into();
+        save_prompt_in_store(&mut s, &mut character).unwrap();
+        assert_eq!(s.prompt_text(&second.prompt), "Новый стиль");
+        let mut stale = first.clone();
+        stale.prompt = "c-deleted".into();
+        assert!(save_profile_in_store(&mut s, &dir, &mut stale).is_err());
+        assert_eq!(s.profiles[0].prompt, first.prompt);
+        stale = second.clone();
+        s.profiles.retain(|p| p.id != second.id);
+        assert!(save_profile_in_store(&mut s, &dir, &mut stale).is_err());
+        assert_eq!(s.profiles.len(), 1);
+        let mut cleared = first;
+        cleared.prompt.clear();
+        save_profile_in_store(&mut s, &dir, &mut cleared).unwrap();
+        assert!(s.profiles[0].prompt.is_empty());
+    }
+
+    #[test]
+    fn character_edit_never_recreates_a_removed_item_and_limit_is_utf8() {
+        let mut s = Settings::default();
+        let mut p = Prompt { id: String::new(), name: "Своя".into(), text: "я".repeat(10_000) };
+        save_prompt_in_store(&mut s, &mut p).unwrap();
+        let id = p.id.clone();
+        p.text.push('я');
+        assert!(save_prompt_in_store(&mut s, &mut p).is_err());
+        assert_eq!(s.prompt_text(&id).len(), PROMPT_MAX_BYTES);
+        s.prompts.retain(|prompt| prompt.id != id);
+        p.text = "Правка из старой вкладки".into();
+        let n = s.prompts.len();
+        assert!(save_prompt_in_store(&mut s, &mut p).is_err());
+        assert_eq!(s.prompts.len(), n);
     }
 
     #[test]

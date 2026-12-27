@@ -171,6 +171,10 @@
     <div class="f">
       <label for="p-prompt">Характер {@html tip("Системный промпт: кто такой Джарвис и как он общается. Характеры редактируются в разделе «Характеры».")}</label>
       <select id="p-prompt" disabled={dot} aria-describedby={dot ? "dot-prompt-note" : undefined} value={draft.prompt} onchange={(event) => edit("prompt", event.currentTarget.value)}>
+        <option value="">Стандартный стиль</option>
+        {#if draft.prompt && !prompts.some((prompt) => prompt.id === draft.prompt)}
+          <option value={draft.prompt} disabled>Характер недоступен · стандартный стиль</option>
+        {/if}
         {#each prompts as prompt (prompt.id)}
           <option value={prompt.id}>{prompt.name}</option>
         {/each}

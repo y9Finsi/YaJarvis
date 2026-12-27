@@ -465,7 +465,12 @@ impl Home {
 
     pub fn run_scenario(&self, id: &str, reason: &str) -> Result<String, String> {
         let s = self.scenarios.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or("сценарий не найден")?;
-        self.signal(Signal::Run { id: id.into(), reason: reason.into() });
+        let hooks = self.hooks.get().ok_or("Сценарии ещё не готовы")?;
+        scenarios::can_request_run(&s, &(hooks.now)())?;
+        let signals = self.signals.lock().unwrap();
+        signals.as_ref().ok_or("Сценарии ещё не готовы")?
+            .send(Signal::Run { id: id.into(), reason: reason.into() })
+            .map_err(|_| "Не удалось поставить сценарий в очередь")?;
         Ok(s.name)
     }
 

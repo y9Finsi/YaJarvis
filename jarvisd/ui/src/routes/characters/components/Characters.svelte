@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import { api, icon, setDirty, toast } from "#helpers/core.js";
   import { QUESTION } from "#helpers/drafts.js";
-  import { S, reload } from "#state/panelState.js";
+  import { S, reload, speaker } from "#state/panelState.js";
+  import { CHARACTER_MAX_BYTES, canSaveCharacter, characterBytes } from "./characterDraft.js";
   import styles from "./Characters.module.css";
 
   const presets = [
@@ -13,10 +14,10 @@
     ["Детский", "Ты — Джарвис, добрый помощник для ребёнка. Говоришь просто, тепло и весело, без сложных слов и без страшного. Хвалишь за интересные вопросы."],
   ];
 
-  let prompts = $state.raw(S.prompts);
+  let prompts = $derived($speaker?.prompts || S.prompts);
   let query = $state("");
   let filtered = $derived(prompts.filter(item => (item.name+" "+item.text).toLowerCase().includes(query.trim().toLowerCase())));
-  let profiles = $state.raw(S.profiles);
+  let profiles = $derived($speaker?.profiles || S.profiles);
   let editing = $state.raw(null);
   let name = $state("");
   let text = $state("");
@@ -28,7 +29,8 @@
   let disposed = false;
   let used = $derived(editing && profiles.some((profile) => profile.prompt === editing.id));
   let changed = $derived(name.trim() !== (editing?.name || "").trim() || text.trim() !== (editing?.text || "").trim());
-  let canSave = $derived(!busy && changed && Boolean(name.trim()) && Boolean(text.trim()));
+  let bytes = $derived(characterBytes(text));
+  let canSave = $derived(!busy && changed && canSaveCharacter(name, bytes));
 
   $effect(() => {
     if (editorOpen) setDirty(changed);
@@ -87,11 +89,13 @@
     try {
       await write();
       if (!disposed) closeEditor();
-      await reload();
-      if (disposed) return;
-      prompts = S.prompts;
-      profiles = S.profiles;
-      toast(message);
+      try {
+        await reload();
+      } catch {
+        if (!disposed) toast(`${message}. Не удалось обновить список; перезагрузите страницу.`, true);
+        return;
+      }
+      if (!disposed) toast(message);
     } catch (error) {
       if (disposed) return;
       if (dialog.open) errorMessage = error.message;
@@ -166,10 +170,10 @@
     <div class="f">
       <div class={styles.textLabel}>
         <label class="lbl" for="character-text">Как он говорит</label>
-        <span class="meta" id="character-count">{text.length} симв.</span>
+        <span class="meta" id="character-count">{bytes} / {CHARACTER_MAX_BYTES} байт</span>
       </div>
       <textarea class="big" id="character-text" bind:value={text} disabled={busy}
-        aria-describedby="character-count"
+        aria-describedby="character-count" aria-invalid={bytes > CHARACTER_MAX_BYTES}
         placeholder="Ты — Джарвис… Опишите манеру: тон, обращение, длину ответов, любимые словечки"></textarea>
     </div>
     <p class="note">Пишите от второго лица: «Ты — …». Не вставляйте ключи и пароли — текст уходит модели с каждым разговором.</p>

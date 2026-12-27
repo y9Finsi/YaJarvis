@@ -266,12 +266,14 @@ fn answer_query(devices: &[Device], words: &[&str]) -> Option<String> {
 /// Быстрая команда дома без модели. None — это не нам.
 pub fn fast(home: &Home, text: &str, speaker_room: &str) -> Option<Reply> {
     if let Some(s) = super::scenarios::phrase_match(&home.scenarios(), text) {
-        let name = home.run_scenario(&s.id, "голосом").ok()?;
+        let name = match home.run_scenario(&s.id, "голосом") {
+            Ok(name) => name,
+            Err(e) => return Some(Reply { answer: e, ok: false, silent: false }),
+        };
         log::info!("сценарий «{name}» по фразе");
-        return Some(if s.reply.trim().is_empty() {
-            Reply { answer: "Готово.".into(), ok: true, silent: true }
-        } else {
-            Reply { answer: s.reply.clone(), ok: true, silent: false }
+        return Some(match super::scenarios::queued_voice_reply(s, true) {
+            None => Reply { answer: "Запуск запрошен.".into(), ok: true, silent: true },
+            Some(answer) => Reply { answer: answer.into(), ok: true, silent: false },
         });
     }
     // «отключи сценарий …», «удали сценарий …»
@@ -300,7 +302,7 @@ pub fn fast(home: &Home, text: &str, speaker_room: &str) -> Option<Reply> {
 pub fn tool(home: &Home, a: &Value) -> String {
     if let Some(id) = a.get("scenario_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         return match home.run_scenario(id, "по просьбе") {
-            Ok(name) => format!("Сценарий «{name}» запущен."),
+            Ok(name) => format!("Запуск сценария «{name}» запрошен."),
             Err(e) => format!("Не получилось: {e}."),
         };
     }

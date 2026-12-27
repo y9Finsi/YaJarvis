@@ -2,7 +2,6 @@
   import { onMount } from "svelte";
   import { api, copyText, icon, toast } from "#helpers/core.js";
   import { S, speaker } from "#state/panelState.js";
-  import LiteModel from "./LiteModel.svelte";
   import QuasarPinned from "./QuasarPinned.svelte";
   import QuasarStats from "./QuasarStats.svelte";
   import { capabilityReason, hasCapability, summarizeAggregates } from "./ambientApi.js";
@@ -82,12 +81,11 @@
   onMount(() => { void fetchLogs(); });
 </script>
 
-<div class="q-pane-inner q-settings-page">
-  <header class="q-page-heading"><h1>Настройки</h1><p>Колонка, система и оформление панели.</p></header>
+<div class="q-pane-inner">
   <QuasarPinned training={sidebar?.training} />
   <QuasarStats />
 
-  <section class="q-section q-col-4" aria-label="Оформление панели">
+  <section class="q-section" aria-label="Оформление панели">
     <h2 class="q-section-title">Оформление панели</h2>
     <div class="q-panel">
       <div class="q-segmented" role="group" aria-label="Выбор вида панели">
@@ -104,14 +102,12 @@
     </div>
   </section>
 
-  <section class="q-section q-col-8" aria-label="3D-модель">
+  <section class="q-section" aria-label="3D-модель">
     <div class="q-section-head">
       <h2 class="q-section-title">3D-модель</h2>
       <span class="q-muted">YNDX-00025 · MIT</span>
     </div>
-    <div class="q-panel q-model-settings">
-      <div class="q-model-preview"><LiteModel /></div>
-      <div class="q-model-controls">
+    <div class="q-panel">
       <div class="q-chip-row" role="group" aria-label="Цвет корпуса">
         {#each LITE_COLORS as c (c.id)}
           <button
@@ -144,8 +140,7 @@
         </button>
         <button type="button" class="q-btn" onclick={requestModelReset}>Сбросить ракурс</button>
       </div>
-      <p class="q-muted">Цвет и ракурс сохраняются в этом браузере.</p>
-      </div>
+      <p class="q-muted">Загрузка по требованию без Three.js и STL. Галерея концептов (1.6 МБ STL) и эффекты подсветки не перенесены.</p>
     </div>
   </section>
 
@@ -162,6 +157,7 @@
         </a>
       {/each}
     </div>
+    <p class="q-muted">Настройки старого Go-моста (SIGHUP, перезапуск моста, «Слушать после ответа») не имеют аналога в YaJarvis.</p>
   </section>
 
   <section class="q-section" aria-label="Оборудование и сеть">
@@ -214,7 +210,7 @@
     </div>
   </section>
 
-  <section class="q-section q-col-6" aria-label="Агрегаты фона">
+  <section class="q-section" aria-label="Агрегаты фона">
     <h2 class="q-section-title">Фоновое участие — статистика</h2>
     <div class="q-panel">
       {#if !ambientReported}
@@ -246,7 +242,7 @@
     </div>
   </section>
 
-  <section class="q-section q-col-6" aria-label="Тихие часы и фокус">
+  <section class="q-section" aria-label="Тихие часы и фокус">
     <h2 class="q-section-title">Тихие часы и фокус</h2>
     <div class="q-panel">
       {#if !quietSupported}

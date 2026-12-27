@@ -26,7 +26,7 @@
       <ul class="q-pin-list">
         {#each pinned as [, label, href, glyph] (href)}
           <li>
-            <a class="q-pin-link" {href} title={label}>{@html icon(glyph)}<span>{label}</span></a>
+            <a class="q-chip" {href}>{@html icon(glyph)}<span>{label}</span></a>
             <PinButton variant="quasar" {href} {label} />
           </li>
         {/each}
@@ -37,7 +37,7 @@
     {#if choices.length}
       <form class="q-pin-form" onsubmit={add}>
         <select class="q-input" aria-label="Раздел для закрепления" bind:value={selected}>
-          <option value="">Раздел или плагин</option>
+          <option value="">Выберите раздел или плагин</option>
           {#each groups as group (group)}
             <optgroup label={group}>
               {#each choices.filter((entry) => entry[0] === group) as [, label, href] (href)}
@@ -53,16 +53,10 @@
 </section>
 
 <style>
-  .q-pin-list {display:grid;grid-template-columns:repeat(var(--q-pin-cols,3),minmax(0,1fr));gap:8px;list-style:none;padding:0;margin:0}
-  .q-pin-list li {display:flex;align-items:center;gap:4px;min-width:0;min-height:56px;padding:4px 8px;border:1px solid var(--q-border);border-radius:8px;background:var(--q-bg)}
-  .q-pin-link {display:flex;align-items:center;gap:8px;min-width:0;flex:1;padding:8px;color:var(--q-text);text-decoration:none;font-size:13px;font-weight:500;line-height:18px;border-radius:6px;overflow-wrap:anywhere}
-  .q-pin-link:hover {color:var(--q-accent);background:var(--q-hover)}
-  .q-pin-link :global(.ic) {width:16px;height:16px;flex:none;color:var(--q-muted)}
-  .q-pin-list li span {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .q-pin-list :global(.q-pin-button) {min-width:32px;width:32px;min-height:32px;height:32px;padding:0;flex:none;color:var(--q-muted);background:transparent;border:0;border-radius:6px}
-  .q-pin-list :global(.q-pin-button:hover) {color:var(--q-text);background:var(--q-elevated)}
-  .q-pin-list :global(.q-pin-button svg) {fill:none}
-  .q-pin-form {display:flex;align-items:center;gap:8px;min-width:0;max-width:100%}
-  .q-pin-form select {min-width:0;max-width:360px;flex:1}
+  .q-pin-list {display:flex;flex-wrap:wrap;gap:8px 12px;list-style:none;padding:0;margin:0 0 12px}
+  .q-pin-list li,.q-pin-form {display:flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+  .q-pin-list li span {overflow:hidden;text-overflow:ellipsis}
+  .q-pin-list li :global(.ic) {width:15px;height:15px;flex:none}
+  .q-pin-form select {min-width:0;width:min(280px,100%);height:34px}
   .q-pin-form button {flex:none}
 </style>

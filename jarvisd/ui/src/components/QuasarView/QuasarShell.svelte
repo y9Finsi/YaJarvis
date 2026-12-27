@@ -18,7 +18,6 @@
   import QuasarPersonaPrivate from "./QuasarPersonaPrivate.svelte";
   import { setUiView } from "./viewMode.js";
   import "./quasar.css";
-  import "./quasar-layout.css";
 
   let { logout, sidebar, orb, navigation, children } = $props();
   let profiles = $derived(sidebar?.profiles || []);
@@ -185,6 +184,16 @@
       <a class="q-brand" href="/">
         <span>Яндекс Станция</span>
       </a>
+      <div class="q-header-status">
+        <AmbientStatus variant="quasar" />
+        <div class={["q-status", statusMeta.cls]} role="status" title={orb?.text || statusMeta.text}>{statusMeta.text}</div>
+      </div>
+    </header>
+
+    <section class="q-hero" aria-label="Модель устройства">
+      <LiteModel />
+    </section>
+
     <nav class="q-nav" aria-label="Разделы" bind:this={navEl}>
       {#each tabDefs as t (t.id)}
         <a
@@ -208,16 +217,11 @@
         </a>
       {/each}
     </nav>
-      <div class="q-header-status">
-        <AmbientStatus variant="quasar" />
-        <div class={["q-status", statusMeta.cls]} role="status" title={orb?.text || statusMeta.text}><span class="q-status-dot"></span>{statusMeta.text}</div>
-      </div>
-    </header>
 
     {#snippet subbar()}
       {#if showBackBar || pinnable}
         <div class="q-subbar">
-          {#if showBackBar}<a class="q-btn q-back" href={backTarget.href} onclick={returnBack} aria-label={"Назад: " + backTarget.label} title={"Назад: " + backTarget.label}><span aria-hidden="true">←</span><span class="q-back-label">{backTarget.label}</span></a>{/if}
+          {#if showBackBar}<a class="q-btn" href={backTarget.href} onclick={returnBack}>← {backTarget.label}</a>{/if}
           {#if pinnable}<PinButton variant="quasar" href={pinnable[2]} label={pinnable[1]} />{/if}
         </div>
       {/if}
@@ -226,49 +230,44 @@
     <main bind:this={viewEl} class="q-main" id="view" data-route={navKey} tabindex="-1">
       <svelte:boundary>
         {#if isTabHome}
-          <section class="q-hero" aria-label="Модель устройства">
-            <div class="q-hero-copy">
-              <p class="q-kicker">Устройство</p>
-              <h1>Яндекс Станция</h1>
-              <p>Управление колонкой, ассистентом и повседневными задачами.</p>
-              <div class="q-section-actions">
-                <a class="q-btn" href="/speaker">Настройки устройства</a>
-                <a class="q-btn" href={profilePath(activeProfileId)}>Ассистент</a>
-              </div>
-            </div>
-            <LiteModel />
-          </section>
           <QuasarHome />
         {:else if isTabExtLanding}
           <QuasarExtensions {children} />
         {:else if isTabSettingsLanding}
           <QuasarSettings {sidebar} {logout} />
         {:else if isAiRoute}
-          <div class="q-pane-inner q-ai-page">
-            <div class="q-ai-toolbar">
-              <nav class="q-tabs" aria-label="Разделы настройки ИИ">
-                <a class:active={route.url.pathname.startsWith("/profiles")} href={profilePath(activeProfileId)}>Ассистенты</a>
-                <a class:active={route.url.pathname.startsWith("/connections")} href="/connections">Провайдеры</a>
-                <a class:active={route.url.pathname === "/characters"} href="/characters">Характеры</a>
-                <a class:active={route.url.pathname === "/memory"} href="/memory">Память</a>
-              </nav>
-              {#if route.url.pathname.startsWith("/profiles")}<a class="q-btn" href="/profiles/new">{@html icon("plus")} Новый ассистент</a>{/if}
-            </div>
-            <div class="q-reused" data-kind={route.url.pathname.startsWith("/profiles") ? "profile" : "ai"}>
+          <div class="q-pane-inner">
+            <section class="q-section" aria-label="Разделы настройки ИИ">
+              <div class="q-chip-row">
+                {#each profiles as p (p.id)}
+                  <a
+                    class="q-chip"
+                    class:active={route.url.pathname === profilePath(p.id)}
+                    href={profilePath(p.id)}
+                  >
+                    {p.name}{p.active ? " · актив." : ""}
+                  </a>
+                {/each}
+                <a class="q-chip" class:active={route.url.pathname === "/profiles/new"} href="/profiles/new">+ Новый</a>
+                <a class="q-chip" class:active={route.url.pathname.startsWith("/connections")} href="/connections">Провайдеры</a>
+                <a class="q-chip" class:active={route.url.pathname === "/characters"} href="/characters">Характеры</a>
+                <a class="q-chip" class:active={route.url.pathname === "/memory"} href="/memory">Память</a>
+              </div>
               {@render subbar()}
+            </section>
+            <div class="q-reused">
               {@render children?.()}
             </div>
-            {#if route.url.pathname.startsWith("/profiles") || route.url.pathname === "/memory"}
-              <QuasarAmbientCard showFacts={route.url.pathname === "/memory"} />
-            {/if}
-            {#if route.url.pathname.startsWith("/profiles") || route.url.pathname === "/characters"}
-              <QuasarPersonaPrivate />
-            {/if}
+            <QuasarAmbientCard showFacts={route.url.pathname === "/memory"} />
+            <QuasarPersonaPrivate />
+            <p class="q-muted">
+              Свой Silero/Uniproxy TTS, классификатор маршрутов и CRUD OpenAI-совместимых провайдеров — функции старого Go-моста (нет аналога в API YaJarvis).
+            </p>
           </div>
         {:else}
           <div class="q-pane-inner">
-            <div class="q-reused" data-kind={route.url.pathname.startsWith("/plugins/") ? "plugin" : "settings"}>
-              {@render subbar()}
+            {@render subbar()}
+            <div class="q-reused">
               {@render children?.()}
             </div>
           </div>

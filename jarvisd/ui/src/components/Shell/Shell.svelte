@@ -14,6 +14,7 @@
   import { closeWizard, wizardRequest } from "#state/wizard.js";
   import { profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
+  import { isQuasarSettingsOverlayUrl } from "#components/QuasarView/navigation.js";
   import { applyInitialViewFromUrl, setUiView, uiView } from "#components/QuasarView/viewMode.js";
 
   let { access, login, logout, sidebar, orb, navigation, children } = $props();
@@ -69,18 +70,10 @@
   let selected=$derived(index ? "" : current?.[2]);
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
-  let isQuasarSettingsOverlay = $derived(
-    useQuasar && active && desktop && !pinnedView && (
-      route.url.pathname === "/speaker" ||
-      route.url.pathname === "/security" ||
-      route.url.pathname === "/charts" ||
-      route.url.pathname === "/logs" ||
-      route.url.pathname === "/console" ||
-      route.url.pathname === "/training"
-    )
-  );
+  let isQuasarSettingsOverlay = $derived(useQuasar && desktop && isQuasarSettingsOverlayUrl(route.url));
   let modal=$derived((!useQuasar && active && desktop && !!current && !pinnedView) || isQuasarSettingsOverlay);
   let links=$derived(destinations.filter(([group,label,,,keys]) => matches(filter,group,label,keys)));
+  let showQuasarSettingsLink = $derived(useQuasar && matches(filter, "Настройки Quasar", "вид оформление 3D фон приватность"));
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
@@ -93,20 +86,10 @@
     refresh();mq.addEventListener("change",refresh);
     return ()=>mq.removeEventListener("change",refresh);
   });
-  function isNativeSettingsUrl(url) {
-    return url && (
-      url.pathname === "/speaker" ||
-      url.pathname === "/security" ||
-      url.pathname === "/charts" ||
-      url.pathname === "/logs" ||
-      url.pathname === "/console" ||
-      url.pathname === "/training"
-    );
-  }
   beforeNavigate(({from,to})=>{
     if(!desktop||!to||!from)return;
     if(useQuasar) {
-      if(isNativeSettingsUrl(from.url)||!isNativeSettingsUrl(to.url)||to.url.searchParams.has("pin"))return;
+      if(isQuasarSettingsOverlayUrl(from.url)||!isQuasarSettingsOverlayUrl(to.url))return;
       previous=from.url.pathname+from.url.search+from.url.hash;
       return;
     }
@@ -248,6 +231,9 @@
 {#snippet preferences()}
     <nav class="preferences" aria-label="Разделы настроек">
       <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
+      {#if showQuasarSettingsLink}
+        <div class="pref-row"><a href="/speaker">{@html icon("tune")}<span class="pref-t">Вид Quasar и приватность</span></a></div>
+      {/if}
       {#each links as [group,title,url,glyph,,hasUpdate],i}
         {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
         <div class="pref-row" class:chosen={selected===url}>
@@ -256,7 +242,7 @@
             <PinButton href={url} label={title} />
           {:else}{@html icon("right")}{/if}
         </div>
-      {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
+      {:else}{#if !found.length && !showQuasarSettingsLink}<p>Ничего не найдено</p>{/if}{/each}
       {#if found.length}
         <h3>Отдельные настройки</h3>
         {#each found as item (item.url + item.label)}

@@ -6,6 +6,7 @@ import {
   extensionSectionTabs,
   hrefFor,
   isTabRoot,
+  isQuasarSettingsOverlayUrl,
   orbStatusMeta,
   resolveBackTarget,
   resolveQuasarRoute,
@@ -48,6 +49,16 @@ test("route table maps every core Quasar route to the expected tab, section and 
     assert.equal(info.isLanding, isLanding, `${href} isLanding`);
     assert.equal(info.showBackBar, showBackBar, `${href} showBackBar`);
     assert.equal(info.fallbackBack.href, fallbackHref, `${href} fallbackBack.href`);
+  }
+});
+
+test("desktop overlay preserves Quasar settings and inline pinned destinations", () => {
+  for (const href of ["/speaker#audio", "/speaker#alice", "/security#backup", "/charts", "/logs", "/console", "/training"]) {
+    assert.equal(isQuasarSettingsOverlayUrl(url(href)), true, href);
+  }
+  for (const href of ["/speaker", "/speaker?section=device", "/speaker?section=network", "/speaker?section=system",
+    "/speaker?section=ambient", "/speaker?pin=1#audio", "/security?pin=1#backup", "/profiles/p1", "/memory"]) {
+    assert.equal(isQuasarSettingsOverlayUrl(url(href)), false, href);
   }
 });
 

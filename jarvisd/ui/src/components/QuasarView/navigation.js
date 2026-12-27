@@ -52,6 +52,14 @@ function settingsSectionForSpeakerHash(hash) {
   return "device";
 }
 
+// Shared by rendering and return navigation. Query sections on /speaker
+// belong to Quasar; only native speaker subsections open in a desktop overlay.
+export function isQuasarSettingsOverlayUrl(url) {
+  if (!url || url.searchParams.has("pin")) return false;
+  if (url.pathname === "/speaker") return Boolean(url.hash);
+  return ["/security", "/charts", "/logs", "/console", "/training"].includes(url.pathname);
+}
+
 export function resolveQuasarRoute(url, activeProfileId = "new") {
   const path = url.pathname || "/";
   const hash = url.hash || "";

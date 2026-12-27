@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, icon, setDirty, toast } from "#helpers/core.js";
+  import { QUESTION } from "#helpers/drafts.js";
   import { S, reload } from "#state/panelState.js";
   import styles from "./Characters.module.css";
 
@@ -36,7 +37,7 @@
   onMount(() => {
     const editor = dialog;
     function closeFromBackdrop(event) {
-      if (event.target === editor && !busy) closeEditor();
+      if (event.target === editor) requestCloseEditor();
     }
     editor.addEventListener("click", closeFromBackdrop);
     return () => {
@@ -63,9 +64,14 @@
     setDirty(false);
   }
 
+  function requestCloseEditor() {
+    if (busy || (changed && !confirm(QUESTION))) return;
+    closeEditor();
+  }
+
   function cancelEditor(event) {
     event.preventDefault();
-    if (!busy) closeEditor();
+    requestCloseEditor();
   }
 
   function applyPreset(presetName, presetText) {
@@ -141,7 +147,7 @@
   <form class={styles.editor} onsubmit={save}>
     <div class="card-head">
       <h2 id="character-editor-title">{editing ? `Изменить «${editing.name}»` : "Новый характер"}</h2>
-      <button class="ib" type="button" onclick={closeEditor} disabled={busy} aria-label="Закрыть">{@html icon("x")}</button>
+      <button class="ib" type="button" onclick={requestCloseEditor} disabled={busy} aria-label="Закрыть">{@html icon("x")}</button>
     </div>
     <div class="f">
       <label for="character-name">Название</label>
@@ -172,7 +178,7 @@
     {/if}
     <div class="row">
       <button class="btn primary save" type="submit" disabled={!canSave}>Сохранить</button>
-      <button class="btn ghost" type="button" onclick={closeEditor} disabled={busy}>Отмена</button>
+      <button class="btn ghost" type="button" onclick={requestCloseEditor} disabled={busy}>Отмена</button>
       {#if editing && !used}
         <span class="spacer"></span>
         <button class="btn ghost danger" type="button" onclick={deleteCharacter} disabled={busy}>Удалить</button>

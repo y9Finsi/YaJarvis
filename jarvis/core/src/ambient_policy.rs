@@ -1412,6 +1412,27 @@ impl AmbientPolicy {
         removed
     }
 
+    /// Panel source labels are free-form, not archive IDs. After a successful
+    /// removal/reset, invalidate the whole affected memory scope rather than
+    /// guess which labels refer to deleted data. None means shared memory.
+    pub(crate) fn invalidate_memory_sources(&mut self, profile: Option<&str>) -> usize {
+        let before = self.facts.len();
+        if let Some(profile) = profile {
+            self.facts.facts.retain(|fact| fact.profile != profile);
+        } else {
+            self.facts.clear();
+        }
+        let affects_continuation = self.continuation.as_ref().is_some_and(|context| {
+            profile.is_none_or(|id| id == context.profile.as_str())
+        });
+        if affects_continuation || profile.is_none_or(|id| id == self.active_profile.as_str()) {
+            self.invalidate_continuation();
+            // The current pilot drops its old candidate and text window on generation change.
+            self.bump_generation();
+        }
+        before - self.facts.len()
+    }
+
     /// Активация по имени (`fx-11`): немедленно отменяет фоновый кандидат,
     /// но сохраняет актуальный 60с контекст продолжения для вопроса «почему ты спросил?».
     pub fn on_wakeword(&mut self) {

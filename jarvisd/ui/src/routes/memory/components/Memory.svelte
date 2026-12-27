@@ -2,7 +2,9 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount } from "svelte";
   import { api, icon, plural, toast } from "#helpers/core.js";
-  import { reload } from "#state/panelState.js";
+  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { reload, speaker } from "#state/panelState.js";
+  import { memoryDraftChanged, memoryScope, scopedMemoryBody, scopedMemoryQuery } from "./memoryScope.js";
   import Archive from "./Archive/Archive.svelte";
   import styles from "./Memory.module.css";
 
@@ -20,7 +22,9 @@
 
   let data = $state.raw(null);
   let loadError = $state("");
-  let busy = $state(false);
+  let working = $state(false);
+  let profileScope = $state(null);
+  let scopeConflict = $state(false);
   let archiveView = $state();
   let editor = $state.raw(null);
   let draft = $state("");
@@ -34,31 +38,69 @@
   let provider = $derived(settings.provider || "");
   let available = $derived(settings.has || {});
   let modelProvider = $derived(available[provider] ? provider : settings.active);
+  let currentSeparate = $derived($speaker?.chatgpt?.memory?.separate ?? settings.separate);
+  let scopeChanged = $derived(!!data && (scopeConflict || (currentSeparate ? (!profileScope || profileScope !== $speaker?.active) : profileScope !== "")));
+  let busy = $derived(working || scopeChanged);
+  let profileName = $derived($speaker?.profiles?.find((profile) => profile.id === profileScope)?.name || profileScope);
+  const hasMemoryDraft = () => memoryDraftChanged(newFact, editor, draft);
 
   onMount(() => {
+    const stopTracking = trackDraft(hasMemoryDraft);
     loadMemory().catch((error) => {
       if (!signal.aborted) loadError = error.message;
     });
-    return () => controller.abort();
+    return () => { stopTracking(); controller.abort(); };
   });
 
-  async function loadMemory() {
-    data = await api("GET", "/api/memory", undefined, { signal });
+  async function loadMemory(discardDraft = false) {
+    const activeAtRequest = $speaker?.active;
+    const next = await api("GET", "/api/memory", undefined, { signal });
+    const nextScope = memoryScope(next, activeAtRequest);
+    const differentScope = data && nextScope !== profileScope;
+    if (differentScope && !discardDraft && hasMemoryDraft()) {
+      throw new Error("Ассистент сменился. Сохраните черновик отдельно или обновите память для текущего ассистента.");
+    }
+    if (differentScope || discardDraft) {
+      editor = null;
+      draft = "";
+      newFact = "";
+    }
+    profileScope = nextScope;
+    scopeConflict = false;
+    data = next;
+  }
+
+  async function refreshScope() {
+    if (working || hasMemoryDraft() && !confirm(QUESTION)) return;
+    working = true;
+    const before = profileScope;
+    try {
+      await loadMemory(true);
+      if (before === profileScope) await archiveView?.refresh(true);
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      working = false;
+    }
   }
 
   async function run(action) {
     if (busy) return;
-    busy = true;
+    working = true;
     try {
       await action();
     } catch (error) {
-      if (!signal.aborted) toast(error.message, true);
+      if (!signal.aborted) {
+        if (error.status === 409) scopeConflict = true;
+        toast(error.message, true);
+      }
     } finally {
-      busy = false;
+      working = false;
     }
   }
 
   function edit(kind, text, key) {
+    if (editor && memoryDraftChanged("", editor, draft) && !confirm(QUESTION)) return;
     editor = { kind, key, original: text };
     draft = text;
   }
@@ -68,12 +110,12 @@
   }
 
   function cancelEdit() {
-    if (!busy) editor = null;
+    if (!working) editor = null;
   }
 
   function save(path, body, message, afterSave) {
     void run(async () => {
-      const next = await api("PUT", path, body);
+      const next = await api("PUT", path, scopedMemoryBody(profileScope, body), { signal });
       if (signal.aborted) return;
       data = next;
       editor = null;
@@ -89,6 +131,7 @@
 
   function addFact(event) {
     event.preventDefault();
+    if (editor) return;
     if (!newFact.trim()) return toast("Напишите, что Джарвису стоит знать", true);
     saveFacts([...facts, newFact], "Запомнил", () => newFact = "");
   }
@@ -122,6 +165,7 @@
   }
 
   function changeSettings(changes, message = "Сохранено") {
+    if (changes.separate !== undefined && changes.separate !== !!settings.separate && hasMemoryDraft()) return;
     const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
     void run(async () => {
       await api("PUT", "/api/settings", { memory: next });
@@ -156,7 +200,7 @@
 
   function compact() {
     void run(async () => {
-      const result = await api("POST", "/api/memory/compact");
+      const result = await api("POST", "/api/memory/compact?" + scopedMemoryQuery(profileScope), undefined, { signal });
       if (signal.aborted) return;
       await loadMemory();
       await archiveView.refresh();
@@ -165,16 +209,19 @@
   }
 
   function resetChat(all) {
+    const query = scopedMemoryQuery(profileScope, all ? { all: "1" } : {});
     const prompt = all
       ? "Стереть всю память Джарвиса — досье о вас, конспект, летопись и архив разговоров? Это не отменить."
       : "Начать новый чат? Джарвис забудет конспект и недавние реплики. Досье о вас, летопись и архив останутся.";
-    if (!confirm(prompt)) return;
+    if (!confirm(hasMemoryDraft() ? prompt + " Несохранённые правки будут отброшены." : prompt)) return;
     void run(async () => {
-      await api("POST", all ? "/api/chatgpt/newchat?all=1" : "/api/chatgpt/newchat");
+      await api("POST", "/api/chatgpt/newchat?" + query, undefined, { signal });
       if (signal.aborted) return;
       editor = null;
-      await loadMemory();
-      await archiveView.refresh(all);
+      draft = "";
+      newFact = "";
+      await loadMemory(true);
+      await archiveView?.refresh(all);
       if (!signal.aborted) toast(all ? "Память стёрта" : "Новый чат начат");
     });
   }
@@ -182,12 +229,19 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента." : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1>
+  <p class="sub">{settings.separate ? (profileName ? `Память ассистента «${profileName}».` : "Память отдельного ассистента.") : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p>
+</header>
+
+{#if scopeChanged}
+  <p class="err" role="alert">Активный ассистент сменился. Сначала откройте его память, чтобы не записать правки не туда.</p>
+  <button class="btn" type="button" disabled={working} onclick={refreshScope}>Открыть память активного ассистента</button>
+{/if}
 
 {#snippet editorActions(small = false)}
   <div class="row">
     <span class="spacer"></span>
-    <button class={["btn ghost", { sm: small }]} type="button" disabled={busy} onclick={cancelEdit}>Отмена</button>
+    <button class={["btn ghost", { sm: small }]} type="button" disabled={working} onclick={cancelEdit}>Отмена</button>
     <button class={["btn primary save", { sm: small }]} type="submit"
       disabled={busy || (small ? !draft.trim() || draft.trim() === editor.original.trim() : draft === editor.original)}>Сохранить</button>
   </div>
@@ -205,7 +259,7 @@
         <label for="mem-mode">Запоминать разговоры</label>
         <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
           options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["off", "Не запоминать"]]}
-          disabled={busy || !!editor} onchange={(mode) => changeSettings({
+          disabled={busy || !!editor || !!newFact.trim()} onchange={(mode) => changeSettings({
             off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
           })} />
         <small>
@@ -251,9 +305,9 @@
       {#each facts as fact, index}
         {#if editor?.kind === "fact" && editor.key === index}
           <form class={["f", styles.fact]} onsubmit={(event) => saveFact(event, index)}>
-            <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={busy}>
+            <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}>
             <span class="ctl">
-              <button class="btn ghost" type="button" onclick={cancelEdit} disabled={busy}>Отмена</button>
+              <button class="btn ghost" type="button" onclick={cancelEdit} disabled={working}>Отмена</button>
               <button class="btn primary save" type="submit" disabled={busy || draft.trim() === editor.original.trim()}>Сохранить</button>
             </span>
           </form>
@@ -262,7 +316,7 @@
             <span>{fact}</span>
             <span class="ctl">
               <button class="ib" type="button" aria-label="Изменить" onclick={() => edit("fact", fact, index)} disabled={busy}>{@html icon("edit")}</button>
-              <button class="ib danger" type="button" aria-label="Удалить" disabled={busy}
+              <button class="ib danger" type="button" aria-label="Удалить" disabled={busy || !!editor}
                 onclick={() => saveFacts(facts.filter((_, item) => item !== index), "Факт удалён")}>{@html icon("trash")}</button>
             </span>
           </div>
@@ -272,8 +326,8 @@
       {/each}
       <form class={["f", styles.fact]} onsubmit={addFact}>
         <input type="text" aria-label="Новый факт" placeholder="Например, «не ем мясо» или «дочь зовут Аня»"
-          maxlength="300" bind:value={newFact} disabled={busy}>
-        <span class="ctl"><button class="btn" type="submit" disabled={busy}>Добавить</button></span>
+          maxlength="300" bind:value={newFact} disabled={working} readonly={scopeChanged}>
+        <span class="ctl"><button class="btn" type="submit" disabled={busy || !!editor}>Добавить</button></span>
       </form>
     </div>
   </section>
@@ -283,7 +337,7 @@
     <div class="sec-b">
       {#if editor?.kind === "summary"}
         <form class={styles.editText} onsubmit={saveSummary}>
-          <textarea rows="10" aria-label="Конспект" bind:value={draft} use:focus disabled={busy}></textarea>
+          <textarea rows="10" aria-label="Конспект" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}></textarea>
           {@render editorActions()}
         </form>
       {:else if memory.summary}
@@ -299,7 +353,7 @@
               <button class="btn" type="button" disabled={busy} onclick={() => edit("summary", memory.summary)}>Изменить</button>
             {/if}
             {#if !settings.off && settings.active && archiveCount}
-              <button id="mem-compact" class="btn" type="button" disabled={busy} onclick={compact}>Обновить сейчас</button>
+              <button id="mem-compact" class="btn" type="button" disabled={busy || hasMemoryDraft()} onclick={compact}>Обновить сейчас</button>
             {/if}
           </span>
         </div>
@@ -316,7 +370,7 @@
             <form class={styles.month} onsubmit={(event) => saveMonth(event, item.month)}>
               <div class={styles.monthHeading}><b>{item.label}</b></div>
               <div class={styles.editText}>
-                <textarea rows="8" aria-label="Текст летописи" bind:value={draft} use:focus disabled={busy}></textarea>
+                <textarea rows="8" aria-label="Текст летописи" bind:value={draft} use:focus disabled={working} readonly={scopeChanged}></textarea>
                 {@render editorActions(true)}
               </div>
             </form>
@@ -326,7 +380,7 @@
                 <b>{item.label}</b><small>{item.turns} {plural(item.turns, "реплика", "реплики", "реплик")}</small>
                 <button class={["ib", styles.push]} type="button" aria-label="Изменить" disabled={busy}
                   onclick={(event) => { event.preventDefault(); edit("month", item.text, item.month); }}>{@html icon("edit")}</button>
-                <button class="ib danger" type="button" aria-label="Удалить" disabled={busy}
+                <button class="ib danger" type="button" aria-label="Удалить" disabled={busy || !!editor}
                   onclick={(event) => deleteMonth(event, item.month)}>{@html icon("trash")}</button>
               </div>
               <div class={styles.text}>{item.text}</div>
@@ -337,7 +391,9 @@
     </section>
   {/if}
 
-  <Archive bind:this={archiveView} {busy} {run} onforget={loadMemory} />
+  {#key profileScope}
+    <Archive bind:this={archiveView} {busy} {run} {profileScope} {scopeChanged} onscopeconflict={() => { scopeConflict = true; }} onforget={loadMemory} />
+  {/key}
 
   <section class="sec">
     <div class="sec-h"><h2>Начать заново</h2></div>

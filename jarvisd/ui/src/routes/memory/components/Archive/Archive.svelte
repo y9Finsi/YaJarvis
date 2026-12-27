@@ -7,9 +7,10 @@
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { api, icon, toast } from "#helpers/core.js";
+  import { scopedMemoryBody, scopedMemoryQuery } from "../memoryScope.js";
   import styles from "./Archive.module.css";
 
-  let { busy, run, onforget } = $props();
+  let { busy, run, profileScope, scopeChanged, onscopeconflict, onforget } = $props();
   const selected = new SvelteSet();
   let query = $state(lastQuery);
   let turns = $state.raw([]);
@@ -37,7 +38,7 @@
   }
 
   async function load(more = false) {
-    if (disposed) return;
+    if (disposed || scopeChanged) return;
     request?.abort();
     const controller = new AbortController();
     const { signal } = controller;
@@ -45,14 +46,17 @@
     loading = true;
     loadError = "";
     const before = more ? turns.at(-1)?.n || 0 : 0;
-    const parameters = new URLSearchParams({ limit: "40", before: String(before), q: query });
+    const parameters = scopedMemoryQuery(profileScope, { limit: "40", before: String(before), q: query });
     try {
       const result = await api("GET", "/api/memory/archive?" + parameters, undefined, { signal });
       const items = Array.isArray(result.turns) ? result.turns : [];
       turns = more ? [...turns, ...items] : items;
       hasMore = !!result.more;
     } catch (error) {
-      if (!signal.aborted) loadError = error.message;
+      if (!signal.aborted) {
+        if (error.status === 409) onscopeconflict?.();
+        loadError = error.message;
+      }
     } finally {
       if (request === controller) {
         request = undefined;
@@ -83,7 +87,7 @@
 
   function forget(ids) {
     void run(async () => {
-      const result = await api("POST", "/api/memory/forget", { n: ids });
+      const result = await api("POST", "/api/memory/forget", scopedMemoryBody(profileScope, { n: ids }));
       if (disposed) return;
       const removed = new Set(ids);
       for (const id of removed) selected.delete(id);
@@ -110,7 +114,7 @@
   <div class={styles.tools}>
     <label class="cx-search">
       {@html icon("search")}
-      <input type="search" placeholder="Найти в разговорах" value={query} autocomplete="off" aria-label="Поиск по архиву" oninput={search}>
+      <input type="search" placeholder="Найти в разговорах" value={query} autocomplete="off" aria-label="Поиск по архиву" disabled={scopeChanged} oninput={search}>
     </label>
     {#if selected.size}
       <button class="btn danger" type="button" disabled={busy} onclick={forgetSelected}>

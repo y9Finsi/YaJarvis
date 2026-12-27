@@ -91,7 +91,7 @@ export async function api(method, url, body, { signal } = {}) {
   try { d = await r.json(); } catch { /* пусто */ }
   signal?.throwIfAborted();
   if (r.status === 401 || r.status === 428) { showGate(d.setup); throw new Error(d.error || "Нужно войти"); }
-  if (!r.ok) throw new Error(d.error || `Ошибка ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(d.error || `Ошибка ${r.status}`), { status: r.status });
   return d;
 }
 

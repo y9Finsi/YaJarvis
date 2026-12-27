@@ -12,7 +12,7 @@
     togglePinnedSection,
   } from "#state/pinnedSections.js";
 
-  let { training = false, mode = "manage" } = $props();
+  let { training = false, mode = "manage", activeHref = "" } = $props();
   let query = $state("");
   let removed = $state(null);
   let dialogEl = $state();
@@ -26,6 +26,7 @@
     ["Главная", "Диагностика", "/?section=diagnostics", "bolt"],
   ];
 
+  let isNavMode = $derived(mode === "nav");
   let isRowMode = $derived(mode === "home" || mode === "quick");
   let entries = $derived(
     visiblePreferences($preferenceDestinations, training)
@@ -79,6 +80,10 @@
     if (!removed) return;
     restorePinnedSection(removed.href, removed.index);
     removed = null;
+  }
+
+  function isActivePin(href) {
+    return Boolean(activeHref) && samePinUrl(activeHref, href);
   }
 </script>
 
@@ -149,7 +154,7 @@
             {/each}
           </ul>
         {:else}
-          <p class="q-muted">Закрепите разделы или плагины для быстрого доступа на главной.</p>
+          <p class="q-muted">Закрепите разделы или плагины для быстрого доступа прямо в шапке.</p>
         {/if}
 
         {#if dialogTab === "all"}
@@ -215,20 +220,56 @@
   </dialog>
 {/snippet}
 
-{#if isRowMode}
+{#if isNavMode}
+  <div class="q-nav-pins" aria-label="Закреплённое">
+    <div class="q-nav-pins-scroll">
+      {#each pinned as item (item.key)}
+        {#if item.unavailable}
+          <span class="q-nav-pill q-nav-pin-item is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
+            <span class="q-pin-ic">{@html icon(item.glyph)}</span>
+            <span class="q-nav-pin-text">{item.label}</span>
+          </span>
+        {:else}
+          <a
+            class="q-nav-pill q-nav-pin-item"
+            class:active={isActivePin(item.href)}
+            href={item.href}
+            title={item.label}
+            aria-label={item.label}
+          >
+            <span class="q-pin-ic">{@html icon(item.glyph)}</span>
+            <span class="q-nav-pin-text">{item.label}</span>
+          </a>
+        {/if}
+      {/each}
+    </div>
+    <button
+      type="button"
+      class="q-nav-pill q-nav-pin-add"
+      bind:this={openBtn}
+      onclick={() => openDialog("all")}
+      aria-haspopup="dialog"
+      aria-label="Добавить или изменить закрепления"
+      title="Закрепления и разделы"
+    >
+      {@html icon("plus")}
+    </button>
+  </div>
+  {@render editorDialog()}
+{:else if isRowMode}
   <div class="q-pin-strip" aria-label="Закреплённое">
     <div class="q-pin-scroll" role="list">
       {#each pinned as item (item.key)}
         <div role="listitem" class="q-pin-chip-wrap">
           {#if item.unavailable}
-            <span class="q-pin-chip is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
+            <span class="q-nav-pill is-unavailable" title={item.label} aria-label={`${item.label}: ${item.statusText}`}>
               <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-              <span class="q-pin-chip-text">{item.label}</span>
+              <span class="q-nav-pin-text">{item.label}</span>
             </span>
           {:else}
-            <a class="q-pin-chip" href={item.href} title={item.label} aria-label={item.label}>
+            <a class="q-nav-pill" href={item.href} title={item.label} aria-label={item.label}>
               <span class="q-pin-ic">{@html icon(item.glyph)}</span>
-              <span class="q-pin-chip-text">{item.label}</span>
+              <span class="q-nav-pin-text">{item.label}</span>
             </a>
           {/if}
         </div>
@@ -236,7 +277,7 @@
       {#if !pinned.length}
         <button
           type="button"
-          class="q-pin-chip q-pin-add-empty"
+          class="q-nav-pill"
           bind:this={openBtn}
           onclick={() => openDialog("all")}
           aria-haspopup="dialog"
@@ -246,31 +287,17 @@
         </button>
       {/if}
     </div>
-    <div class="q-pin-strip-tools">
-      <button
-        type="button"
-        class="q-btn q-pin-more"
-        bind:this={openBtn}
-        onclick={() => openDialog("all")}
-        aria-haspopup="dialog"
-        aria-label={pinned.length ? `Ещё и все разделы (${pinned.length})` : "Все разделы"}
-        title="Все разделы и закрепления"
-      >
-        <span>{pinned.length > 0 ? `Ещё` : "Разделы"}</span>
-      </button>
-      {#if pinned.length}
-        <button
-          type="button"
-          class="q-btn q-pin-plus"
-          onclick={() => openDialog("pins")}
-          aria-haspopup="dialog"
-          aria-label="Добавить или изменить закрепления"
-          title="Добавить закрепление"
-        >
-          {@html icon("plus")}
-        </button>
-      {/if}
-    </div>
+    <button
+      type="button"
+      class="q-nav-pill q-nav-pin-add"
+      bind:this={openBtn}
+      onclick={() => openDialog("all")}
+      aria-haspopup="dialog"
+      aria-label="Добавить или изменить закрепления"
+      title="Закрепления и разделы"
+    >
+      {@html icon("plus")}
+    </button>
   </div>
   {@render editorDialog()}
 {:else}
@@ -293,89 +320,102 @@
 {/if}
 
 <style>
-  .q-pin-strip { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .q-pin-scroll {
-    flex: 1 1 auto;
-    min-width: 0;
+  .q-nav-pins {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
+    min-width: 0;
+    flex: 0 1 auto;
+  }
+  .q-nav-pins-scroll {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
     overscroll-behavior-x: contain;
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
-    padding-right: 12px;
   }
-  .q-pin-scroll::-webkit-scrollbar { display: none; }
-  .q-pin-chip-wrap { flex: none; }
-  .q-pin-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 44px;
-    max-width: 210px;
+  .q-nav-pins-scroll::-webkit-scrollbar { display: none; }
+  .q-nav-pin-item {
+    height: 36px;
     padding: 0 12px;
-    border: 1px solid var(--q-border);
-    border-radius: 10px;
-    background: var(--q-card);
-    color: var(--q-text);
-    text-decoration: none;
-    font: inherit;
+    gap: 6px;
     font-size: 13px;
     font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
+    max-width: 170px;
+    color: var(--q-text-2);
   }
-  .q-pin-chip:hover { background: var(--q-hover); border-color: var(--q-border-strong); }
-  .q-pin-add-empty { color: var(--q-accent); border-style: dashed; border-color: rgba(106, 169, 255, 0.35); }
-  .q-pin-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .q-pin-strip-tools { display: flex; align-items: center; gap: 6px; flex: none; }
-  .q-pin-more { min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: 13px; white-space: nowrap; }
-  .q-pin-plus { width: 44px; min-width: 44px; min-height: 44px; padding: 0; border-radius: 10px; }
-  .q-pin-plus :global(.ic) { width: 16px; height: 16px; }
-  .q-pin-ic { display: grid; place-items: center; width: 16px; height: 16px; flex: none; color: var(--q-accent); }
-  .q-pin-ic :global(.ic) { width: 16px; height: 16px; }
-  .is-unavailable { opacity: 0.72; cursor: default; }
+  .q-nav-pin-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .q-nav-pin-add {
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+    padding: 0;
+    color: var(--q-muted);
+    flex: none;
+  }
+  .q-nav-pin-add:hover { color: var(--q-text); }
+  .q-nav-pin-add :global(.ic) { width: 15px; height: 15px; }
+
+  .q-pin-strip { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .q-pin-scroll { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+  .q-pin-scroll::-webkit-scrollbar { display: none; }
+  .q-pin-chip-wrap { flex: none; }
+
+  .q-pin-ic { display: grid; place-items: center; width: 15px; height: 15px; flex: none; color: inherit; opacity: 0.85; }
+  .q-pin-ic :global(.ic) { width: 15px; height: 15px; }
+  .is-unavailable { opacity: 0.55; cursor: default; }
+
   .q-pin-summary { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; background: var(--q-card); border-radius: 16px; color: var(--q-text); font: inherit; font-size: 14px; cursor: pointer; text-align: left; }
   .q-pin-summary:hover { background: var(--q-hover); border-color: var(--q-border-strong); }
   .q-pin-summary-count { color: var(--q-text); font-weight: 500; }
   .q-pin-summary-action { display: inline-flex; align-items: center; gap: 4px; color: var(--q-accent); font-size: 13px; font-weight: 500; flex: none; }
   .q-pin-summary-action :global(.ic) { width: 14px; height: 14px; }
-  .q-pin-dialog { width: min(560px, calc(100% - 20px)); max-width: none; max-height: 85dvh; margin: auto; padding: 0; border: 1px solid var(--q-border-strong); border-radius: 16px; background: var(--q-card); color: var(--q-text); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6); }
-  .q-pin-dialog::backdrop { background: rgba(3, 4, 6, 0.78); backdrop-filter: blur(4px); }
+
+  .q-pin-dialog { width: min(540px, calc(100% - 20px)); max-width: none; max-height: 85dvh; margin: auto; padding: 0; border: 1px solid var(--q-border-strong); border-radius: 18px; background: var(--q-card); color: var(--q-text); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); }
+  .q-pin-dialog::backdrop { background: rgba(3, 4, 6, 0.78); backdrop-filter: blur(6px); }
   .q-pin-sheet { display: flex; flex-direction: column; max-height: 85dvh; }
   .q-pin-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--q-border); }
   .q-pin-sheet-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
   .q-pin-sheet-body { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; overflow-y: auto; }
-  .q-pin-undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--q-border-strong); border-radius: 10px; background: var(--q-elevated); font-size: 13px; }
+  .q-pin-undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: var(--q-elevated); font-size: 13px; }
   .q-pin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-  .q-pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 4px 6px 4px 10px; border: 1px solid var(--q-border); border-radius: 10px; background: var(--q-surface); }
+  .q-pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 4px 6px 4px 12px; border: 1px solid var(--q-border); border-radius: 12px; background: rgba(255, 255, 255, 0.02); }
   .q-pin-link { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 36px; color: var(--q-text); text-decoration: none; font-size: 13px; line-height: 1.3; }
   a.q-pin-link:hover { color: var(--q-accent); }
   .q-pin-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
   .q-pin-actions { display: flex; align-items: center; gap: 4px; flex: none; }
-  .q-pin-move { min-width: 36px; min-height: 36px; padding: 0 8px; }
-  .q-pin-toggle { flex: none; min-height: 36px; padding: 0 12px; }
+  .q-pin-move { min-width: 32px; min-height: 32px; padding: 0; border-radius: 999px; background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); }
+  .q-pin-toggle { flex: none; min-height: 32px; padding: 0 12px; border-radius: 999px; background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); font-size: 12px; }
+  .q-pin-toggle:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.05); }
   .q-pin-toggle[aria-pressed="true"] { color: var(--q-accent); background: var(--q-accent-soft); border-color: rgba(106, 169, 255, 0.32); }
   .q-pin-browser { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--q-border); }
-  .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: var(--q-input); color: var(--q-text-2); }
+  .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: var(--q-input); color: var(--q-text-2); }
   .q-pin-search:focus-within { border-color: var(--q-accent); }
   .q-pin-search :global(.ic) { width: 16px; height: 16px; flex: none; }
-  .q-pin-search input { flex: 1; min-width: 0; height: 42px; padding: 0; border: 0; background: none; color: var(--q-text); font: inherit; font-size: 14px; }
+  .q-pin-search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; background: none; color: var(--q-text); font: inherit; font-size: 14px; }
   .q-pin-search input:focus { outline: none; }
   .q-pin-catalog { display: flex; flex-direction: column; gap: 12px; }
   .q-pin-group { display: flex; flex-direction: column; gap: 6px; }
-  .q-pin-group-title { margin: 0; padding: 0 2px; color: var(--q-muted); font-size: 12px; font-weight: 500; }
-  .q-pin-chip:focus-visible, .q-pin-more:focus-visible, .q-pin-plus:focus-visible, .q-pin-link:focus-visible, .q-pin-move:focus-visible, .q-pin-toggle:focus-visible, .q-pin-summary:focus-visible { outline: 2px solid var(--q-accent); outline-offset: 2px; }
+  .q-pin-group-title { margin: 0; padding: 0 4px; color: var(--q-muted); font-size: 12px; font-weight: 500; }
+  .q-nav-pin-item:focus-visible, .q-nav-pin-add:focus-visible, .q-pin-link:focus-visible, .q-pin-move:focus-visible, .q-pin-toggle:focus-visible, .q-pin-summary:focus-visible { outline: 2px solid rgba(106, 169, 255, 0.55); outline-offset: 2px; }
+
+  @media (max-width: 820px) {
+    .q-nav-pins { width: 100%; justify-content: space-between; }
+    .q-nav-pin-item { min-height: 36px; height: 36px; max-width: 150px; padding: 0 10px; }
+    .q-nav-pin-add { width: 38px; min-width: 38px; height: 36px; }
+  }
   @media (max-width: 600px) {
-    .q-pin-chip { max-width: 150px; padding: 0 10px; }
-    .q-pin-more { padding: 0 10px; }
     .q-pin-row { flex-wrap: wrap; padding: 8px; }
     .q-pin-link { flex-basis: 100%; }
     .q-pin-actions { width: 100%; justify-content: flex-end; }
     .q-pin-row > .q-pin-toggle { margin-left: auto; }
-    .q-pin-move, .q-pin-toggle { min-height: 44px; }
+    .q-pin-move, .q-pin-toggle { min-height: 40px; min-width: 40px; }
   }
 </style>

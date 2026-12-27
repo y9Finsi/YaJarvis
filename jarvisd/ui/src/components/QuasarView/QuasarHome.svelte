@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { getContext, onMount } from "svelte";
   import { page } from "$app/state";
   import { HOME_SECTIONS, homeSection, widgetsForSection } from "./subcategories.js";
   import { hasDrafts, QUESTION } from "#helpers/drafts.js";
@@ -23,9 +23,9 @@
   import HomeSchedule from "../../routes/components/HomeSchedule.svelte";
   import HomeLogs from "../../routes/components/HomeLogs/HomeLogs.svelte";
   import { readOverview } from "../../routes/components/HomeOverview/overview.js";
-  import QuasarPinned from "./QuasarPinned.svelte";
 
   let { training = false } = $props();
+  const homeEditCtx = getContext("homeEdit");
 
   const seenUpdates = "yajarvis.updates.dismissed";
   let updates = $state.raw(null);
@@ -79,7 +79,12 @@
 
   let layout = $state.raw(normalizeHomeLayout());
   let previousLayout = $state.raw(null);
-  let editing = $state(false);
+  let localEditing = $state(false);
+  let editing = $derived(homeEditCtx ? homeEditCtx.editing : localEditing);
+  function setEditing(value) {
+    if (homeEditCtx) homeEditCtx.editing = value;
+    else localEditing = value;
+  }
   let category = $derived(homeSection(page.url));
   let sectionTitle = $derived(HOME_SECTIONS.find(([id]) => id === category)?.[1] || "Главная");
   let availableWidgets = $derived(layout.order.filter((id) =>
@@ -239,73 +244,54 @@
   </aside>
 {/snippet}
 
-<div class="q-home-group">
-  {#if category === "overview"}
-    <div class="q-home-bar">
-      <div class="q-home-pins-wrap">
-        <QuasarPinned mode="home" {training} />
-      </div>
-      <button
-        type="button"
-        class="q-btn q-edit-toggle"
-        class:active={editing}
-        aria-expanded={editing}
-        aria-label={editing ? "Готово" : "Настроить сетку"}
-        title={editing ? "Готово" : "Настроить сетку"}
-        onclick={() => editing = !editing}
-      >
-        <span class="q-edit-icon" aria-hidden="true">{@html icon(editing ? "done" : "edit")}</span>
-        <span class="q-edit-label">{editing ? "Готово" : "Настроить"}</span>
-      </button>
-    </div>
-  {:else}
-    <div class="q-subbar">
-      <a class="q-btn" href="/">← Главная</a>
-      <h1 class="q-home-section-title">{sectionTitle}</h1>
-    </div>
-  {/if}
+{#if category !== "overview"}
+  <div class="q-subbar">
+    <a class="q-btn" href="/">← Главная</a>
+    <h1 class="q-home-section-title">{sectionTitle}</h1>
+  </div>
+{/if}
 
-  {#if category === "overview" && editing}
-    <div class="q-panel q-home-editor" role="region" aria-label="Настройка сетки главной">
-      <div class="q-section-head">
-        <span class="q-section-title">Раскладка главной</span>
+{#if category === "overview" && editing}
+  <div class="q-panel q-home-editor" role="region" aria-label="Настройка сетки главной">
+    <div class="q-section-head">
+      <span class="q-section-title">Раскладка главной</span>
+      <div class="q-section-actions">
+        <div class="q-desktop-cols q-editor-seg" role="group" aria-label="На компьютере: количество колонок">
+          <button type="button" class:active={layout.columns === 1} aria-pressed={layout.columns === 1} onclick={() => setLayout({ ...layout, columns: 1 })}>1 колонка</button>
+          <button type="button" class:active={layout.columns === 2} aria-pressed={layout.columns === 2} onclick={() => setLayout({ ...layout, columns: 2 })}>2 колонки</button>
+        </div>
+        <button type="button" class="q-pill-btn" onclick={resetLayout}>Сбросить сетку</button>
+        {#if previousLayout}
+          <button type="button" class="q-pill-btn" onclick={undoReset}>Вернуть прежнюю</button>
+        {/if}
+        <button type="button" class="q-pill-btn q-pill-accent" onclick={() => setEditing(false)}>Готово</button>
+      </div>
+    </div>
+    {#if hiddenAvailable.length}
+      <div class="q-editor-hidden">
+        <span class="q-muted">Скрытые:</span>
         <div class="q-section-actions">
-          <div class="q-desktop-cols q-segmented" role="group" aria-label="На компьютере: количество колонок">
-            <button type="button" class:active={layout.columns === 1} aria-pressed={layout.columns === 1} onclick={() => setLayout({ ...layout, columns: 1 })}>1 колонка</button>
-            <button type="button" class:active={layout.columns === 2} aria-pressed={layout.columns === 2} onclick={() => setLayout({ ...layout, columns: 2 })}>2 колонки</button>
-          </div>
-          <button type="button" class="q-btn" onclick={resetLayout}>Сбросить сетку</button>
-          {#if previousLayout}
-            <button type="button" class="q-btn" onclick={undoReset}>Вернуть прежнюю</button>
+          {#each hiddenAvailable as id (id)}
+            <button type="button" class="q-pill-btn" onclick={() => toggleHidden(id)}>+ {HOME_WIDGETS[id]}</button>
+          {/each}
+          {#if hiddenAvailable.length > 1}
+            <button type="button" class="q-pill-btn" onclick={restoreAllHidden}>Показать все</button>
           {/if}
         </div>
       </div>
-      {#if hiddenAvailable.length}
-        <div class="q-editor-hidden">
-          <span class="q-muted">Скрытые:</span>
-          <div class="q-section-actions">
-            {#each hiddenAvailable as id (id)}
-              <button type="button" class="q-btn" onclick={() => toggleHidden(id)}>Показать: {HOME_WIDGETS[id]}</button>
-            {/each}
-            {#if hiddenAvailable.length > 1}
-              <button type="button" class="q-btn" onclick={restoreAllHidden}>Показать все</button>
-            {/if}
-          </div>
-        </div>
-      {/if}
-      <p class="q-muted q-desktop-hint">В режиме двух колонок одиночная карточка перед широкой автоматически занимает весь ряд.</p>
-    </div>
-  {/if}
-</div>
+    {/if}
+    <p class="q-muted q-desktop-hint">В режиме двух колонок одиночная карточка перед широкой автоматически занимает весь ряд.</p>
+  </div>
+{/if}
 
 {#if category === "overview" && ordered.length === 0}
   <div class="q-panel q-home-empty" role="status">
     <p class="q-small">Все виджеты на главной скрыты.</p>
     <div class="q-section-actions">
-      <button type="button" class="q-btn primary" onclick={restoreAllHidden}>Показать все виджеты</button>
-      <button type="button" class="q-btn" onclick={resetLayout}>Сбросить сетку</button>
+      <button type="button" class="q-pill-btn q-pill-accent" onclick={restoreAllHidden}>Показать все виджеты</button>
+      <button type="button" class="q-pill-btn" onclick={resetLayout}>Сбросить сетку</button>
       {#if !editing}
-        <button type="button" class="q-btn" onclick={() => editing = true}>Настроить</button>
+        <button type="button" class="q-pill-btn" onclick={() => setEditing(true)}>Настроить</button>
       {/if}
     </div>
   </div>
@@ -315,12 +301,12 @@
       <div class="q-home-widget" data-widget={id} class:full={renderedFull.has(id)}>
         {#if editing && category === "overview"}
           <div class="q-widget-tools" role="group" aria-label={"Раскладка: " + HOME_WIDGETS[id]}>
-            <span>{HOME_WIDGETS[id]}</span>
-            <div class="q-section-actions">
-              <button type="button" class="q-btn" aria-label={"Переместить раньше: " + HOME_WIDGETS[id]} disabled={i === 0} onclick={() => move(id, -1)}>↑</button>
-              <button type="button" class="q-btn" aria-label={"Переместить позже: " + HOME_WIDGETS[id]} disabled={i === ordered.length - 1} onclick={() => move(id, 1)}>↓</button>
-              <button type="button" class="q-btn q-desktop-only" aria-pressed={layout.full.includes(id)} disabled={layout.columns === 1} onclick={() => toggleWidth(id)}>Широкий</button>
-              <button type="button" class="q-btn" onclick={() => toggleHidden(id)}>Скрыть</button>
+            <span class="q-wt-name">{HOME_WIDGETS[id]}</span>
+            <div class="q-wt-actions">
+              <button type="button" class="q-pill-btn q-wt-arrow" aria-label={"Переместить раньше: " + HOME_WIDGETS[id]} disabled={i === 0} onclick={() => move(id, -1)}>↑</button>
+              <button type="button" class="q-pill-btn q-wt-arrow" aria-label={"Переместить позже: " + HOME_WIDGETS[id]} disabled={i === ordered.length - 1} onclick={() => move(id, 1)}>↓</button>
+              <button type="button" class="q-pill-btn q-desktop-only" aria-pressed={layout.full.includes(id)} disabled={layout.columns === 1} onclick={() => toggleWidth(id)}>Широкий</button>
+              <button type="button" class="q-pill-btn" onclick={() => toggleHidden(id)}>Скрыть</button>
             </div>
           </div>
         {/if}

@@ -258,23 +258,25 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   position: sticky;
   top: 0;
   z-index: 40;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 0 10px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   background: rgba(12, 12, 12, 0.94);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--q-border);
 }
-.q-nav-bar:not(:has(.ambient-control)) {
-  grid-template-columns: minmax(0, 1fr);
+.q-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
 }
 .q-nav-ambient {
-  grid-column: 2;
-  grid-row: 1;
   display: flex;
   justify-content: flex-end;
   min-width: 0;
@@ -284,19 +286,51 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   display: none;
 }
 .q-nav {
-  grid-column: 1;
-  grid-row: 1;
   min-height: 36px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  width: 100%;
+  gap: 4px;
+  width: auto;
   padding: 0;
   overflow-x: auto;
   scrollbar-width: none;
 }
+.q-nav-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--q-border-strong);
+  flex: none;
+}
+.q-nav-tail {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.q-nav-edit-btn {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0;
+  color: var(--q-muted);
+  flex: none;
+}
+.q-nav-edit-btn:hover { color: var(--q-text); }
+.q-nav-edit-btn.active { color: var(--q-accent); background: var(--q-accent-soft); }
+.q-nav-edit-btn .ic { width: 15px; height: 15px; }
+.q-header-gear {
+  color: var(--q-text-2);
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+.q-header-gear:hover {
+  color: var(--q-text);
+  background: rgba(255, 255, 255, 0.05);
+}
+.q-header-gear svg { width: 17px; height: 17px; }
 @media (max-width: 820px) {
   .qview .q-nav-bar {
     display: flex;
@@ -304,6 +338,13 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
     align-items: stretch;
     gap: 6px;
   }
+  .q-nav-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .q-nav-divider { display: none; }
+  .q-nav-tail { width: 100%; justify-content: space-between; }
   .qview .q-nav-ambient { justify-content: flex-end; }
 }
 .q-nav::-webkit-scrollbar { display: none; }
@@ -916,6 +957,138 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .qview .choose .av { background: var(--q-elevated); width: 36px; height: 36px; display: grid; place-items: center; flex: none; border-radius: 50%; }
 .qview .assistant-sheet .create { font-weight: 500; justify-content: flex-start; padding-left: 4px; margin-top: 4px; }
 
+/* ---------- Quasar outlined pill buttons, grid editor & settings dialog ---------- */
+.qview .q-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--q-border-strong);
+  background: transparent;
+  color: var(--q-text-2);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
+}
+.qview .q-pill-btn:hover:not(:disabled) {
+  color: var(--q-text);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(238, 240, 245, 0.22);
+}
+.qview .q-pill-btn:disabled { opacity: 0.4; cursor: default; }
+.qview .q-pill-btn:is(.active, [aria-pressed="true"], .q-pill-accent) {
+  color: var(--q-accent);
+  background: var(--q-accent-soft);
+  border-color: rgba(106, 169, 255, 0.35);
+}
+.qview .q-pill-btn.q-pill-danger {
+  color: #ff8c90;
+  border-color: rgba(229, 72, 77, 0.28);
+}
+.qview .q-pill-btn.q-pill-danger:hover {
+  background: rgba(229, 72, 77, 0.12);
+  border-color: rgba(229, 72, 77, 0.45);
+}
+.qview .q-pill-btn .ic { width: 14px; height: 14px; flex: none; }
+.qview .q-home-editor {
+  background: var(--q-card);
+  border: 1px solid var(--q-border);
+  border-radius: 16px;
+  padding: 14px 16px;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.qview .q-editor-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--q-border-strong);
+  background: rgba(255, 255, 255, 0.03);
+  gap: 2px;
+}
+.qview .q-editor-seg button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--q-text-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease);
+}
+.qview .q-editor-seg button:hover { color: var(--q-text); }
+.qview .q-editor-seg button:is(.active, [aria-pressed="true"]) {
+  color: var(--q-accent);
+  background: var(--q-accent-soft);
+}
+.qview .q-widget-tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 14px;
+  margin-bottom: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--q-border);
+  border-radius: 999px;
+  font-size: 13px;
+}
+.qview .q-wt-name { color: var(--q-text-2); font-weight: 500; }
+.qview .q-wt-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.qview .q-wt-arrow { width: 32px; min-width: 32px; padding: 0; }
+.qview :is(a, button):focus-visible {
+  outline: 2px solid rgba(106, 169, 255, 0.55);
+  outline-offset: 2px;
+}
+
+.qview .q-settings-dialog {
+  width: min(460px, calc(100% - 20px));
+  max-width: none;
+  max-height: 85dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--q-border-strong);
+  border-radius: 20px;
+  background: var(--q-card);
+  color: var(--q-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+.qview .q-settings-dialog::backdrop {
+  background: rgba(3, 4, 6, 0.78);
+  backdrop-filter: blur(6px);
+}
+.qview .q-sd-inner { display: flex; flex-direction: column; max-height: 85dvh; }
+.qview .q-sd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--q-border);
+}
+.qview .q-sd-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.qview .q-sd-body { display: flex; flex-direction: column; gap: 18px; padding: 16px; overflow-y: auto; }
+.qview .q-sd-group { display: flex; flex-direction: column; gap: 10px; }
+.qview .q-sd-label { font-size: 12px; font-weight: 500; color: var(--q-muted); }
+.qview .q-sd-seg { border-radius: 999px; width: 100%; }
+.qview .q-sd-seg button { border-radius: 999px; }
+.qview .q-sd-actions, .qview .q-sd-links { display: flex; flex-wrap: wrap; gap: 6px; }
+.qview .q-sd-links { padding-top: 12px; border-top: 1px solid var(--q-border); }
+
 /* ---------- Configurable Quasar dashboard & unified widget chrome ---------- */
 .q-home-grid {
   display: grid;
@@ -950,26 +1123,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   display: flex;
   flex-direction: column;
 }
-.q-widget-tools {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  margin-bottom: 6px;
-  background: var(--q-elevated);
-  border: 1px solid var(--q-border);
-  border-radius: 10px;
-  font-size: 13px;
-}
-.q-widget-tools .q-btn { min-height: 32px; padding-inline: 10px; font-size: 12px; }
-.q-home-editor .q-btn[aria-pressed="true"],
-.q-widget-tools .q-btn[aria-pressed="true"] {
-  background: var(--q-accent-soft);
-  color: var(--q-accent);
-  border-color: rgba(106, 169, 255, 0.45);
-}
+/* older .q-widget-tools block merged above */
 @media (min-width: 681px) {
   .q-home-grid[data-columns="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .q-home-grid[data-columns="2"] .q-home-widget:not(.full) .q-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

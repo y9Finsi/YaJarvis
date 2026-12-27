@@ -26,8 +26,9 @@
   import QuasarHome from "./QuasarHome.svelte";
   import QuasarExtensions from "./QuasarExtensions.svelte";
   import QuasarSettings from "./QuasarSettings.svelte";
+  import QuasarPinned from "./QuasarPinned.svelte";
   import AmbientStatusLink from "./AmbientStatusLink.svelte";
-  import { setUiView } from "./viewMode.js";
+  import { LITE_COLORS, quasarModel, requestModelReset, setUiView, uiView, updateModelPrefs } from "./viewMode.js";
   import "./quasar.css";
 
   let { logout, sidebar, orb, navigation, children } = $props();
@@ -39,6 +40,9 @@
   let pluginUpdatesCount = $derived($pluginUpdates.length);
   let hasPluginUpdates = $derived(pluginUpdatesCount > 0);
   let chooser = $state();
+  let settingsDialog = $state();
+  let settingsBtn = $state();
+  let homeEditing = $state(false);
   let switching = $state(false);
   let navEl = $state();
   let viewEl = $state();
@@ -50,6 +54,26 @@
     .find((entry) => entry[2] === route.url.pathname + route.url.hash));
 
   setContext("openAssistantPicker", () => chooser?.showModal());
+  setContext("homeEdit", {
+    get editing() { return homeEditing; },
+    set editing(v) { homeEditing = Boolean(v); },
+    toggle() { homeEditing = !homeEditing; },
+  });
+
+  function openQuickFind() {
+    settingsDialog?.close();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+  }
+
+  function openSettingsDialog() {
+    if (!settingsDialog) return;
+    if (!settingsDialog.open) settingsDialog.showModal();
+  }
+
+  function closeSettingsDialog() {
+    settingsDialog?.close();
+    settingsBtn?.focus();
+  }
 
   let routeInfo = $derived(resolveQuasarRoute(route.url, activeProfileId));
   let activeTab = $derived(routeInfo.tab);
@@ -180,6 +204,17 @@
       </a>
       <div class="q-header-status">
         <div class={["q-status", statusMeta.cls]} role="status" title={statusMeta.detail}>{statusMeta.text}</div>
+        <button
+          type="button"
+          class="q-icon-btn-sm q-header-gear"
+          bind:this={settingsBtn}
+          onclick={openSettingsDialog}
+          aria-haspopup="dialog"
+          aria-label="Быстрые настройки"
+          title="Настройки"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
       </div>
     </header>
 
@@ -191,29 +226,48 @@
       <div class="q-nav-ambient">
         <AmbientStatus variant="quasar" />
       </div>
-      <nav class="q-nav" aria-label="Разделы" bind:this={navEl}>
-        {#each tabDefs as t (t.id)}
-          <a
-            class="q-nav-pill"
-            class:active={activeTab === t.id}
-            data-qtab={t.id}
-            aria-current={activeTab === t.id ? "page" : undefined}
-            href={t.href}
-          >
-            {#if t.id === "home"}
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-            {:else if t.id === "ai"}
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
-            {:else if t.id === "ext"}
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8a2.5 2.5 0 0 1 0 5V20a2 2 0 0 0 2 2h3.8a2.5 2.5 0 0 0 5 0H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg>
-            {:else}
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            {/if}
-            <span>{t.label}</span>
-            {#if t.dot}<span class="q-nav-dot" aria-label="Есть обновления"></span>{/if}
-          </a>
-        {/each}
-      </nav>
+      <div class="q-nav-row">
+        <nav class="q-nav" aria-label="Разделы" bind:this={navEl}>
+          {#each tabDefs as t (t.id)}
+            <a
+              class="q-nav-pill"
+              class:active={activeTab === t.id}
+              data-qtab={t.id}
+              aria-current={activeTab === t.id ? "page" : undefined}
+              href={t.href}
+            >
+              {#if t.id === "home"}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+              {:else if t.id === "ai"}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+              {:else if t.id === "ext"}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8a2.5 2.5 0 0 1 0 5V20a2 2 0 0 0 2 2h3.8a2.5 2.5 0 0 0 5 0H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg>
+              {:else}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              {/if}
+              <span>{t.label}</span>
+              {#if t.dot}<span class="q-nav-dot" aria-label="Есть обновления"></span>{/if}
+            </a>
+          {/each}
+        </nav>
+        <span class="q-nav-divider" aria-hidden="true"></span>
+        <div class="q-nav-tail">
+          <QuasarPinned mode="nav" training={sidebar?.training} activeHref={href} />
+          {#if isTabHome && routeInfo.section === "overview"}
+            <button
+              type="button"
+              class="q-nav-pill q-nav-edit-btn"
+              class:active={homeEditing}
+              aria-expanded={homeEditing}
+              aria-label={homeEditing ? "Готово" : "Настроить сетку"}
+              title={homeEditing ? "Готово" : "Настроить сетку"}
+              onclick={() => homeEditing = !homeEditing}
+            >
+              {@html icon(homeEditing ? "done" : "edit")}
+            </button>
+          {/if}
+        </div>
+      </div>
     </div>
 
     {#snippet subbar()}
@@ -282,6 +336,62 @@
       </svelte:boundary>
     </main>
   </div>
+
+  <dialog
+    class="q-settings-dialog"
+    bind:this={settingsDialog}
+    aria-labelledby="q-settings-dlg-title"
+    onclick={(e) => { if (e.target === settingsDialog) closeSettingsDialog(); }}
+    onclose={() => settingsBtn?.focus()}
+  >
+    <div class="q-sd-inner">
+      <div class="q-sd-head">
+        <h2 id="q-settings-dlg-title">Настройки панели</h2>
+        <button type="button" class="q-icon-btn-sm" aria-label="Закрыть" onclick={closeSettingsDialog}>{@html icon("x")}</button>
+      </div>
+      <div class="q-sd-body">
+        <div class="q-sd-group">
+          <span class="q-sd-label">Оформление</span>
+          <div class="q-segmented q-sd-seg" role="group" aria-label="Выбор вида панели">
+            <button type="button" class:active={$uiView === "stock"} onclick={() => setUiView("stock")}>Штатный вид</button>
+            <button type="button" class:active={$uiView === "quasar"} onclick={() => setUiView("quasar")}>Quasar Bridge</button>
+          </div>
+        </div>
+        <div class="q-sd-group">
+          <span class="q-sd-label">3D-модель</span>
+          <div class="q-chip-row" role="group" aria-label="Цвет корпуса">
+            {#each LITE_COLORS as c (c.id)}
+              <button
+                type="button"
+                class="q-chip q-pill-btn"
+                class:active={$quasarModel.color === c.id}
+                onclick={() => updateModelPrefs({ color: c.id })}
+              >
+                <span class={"q-swatch q-swatch-" + c.id} aria-hidden="true"></span>
+                <span>{c.label}</span>
+              </button>
+            {/each}
+          </div>
+          <div class="q-sd-actions">
+            <button type="button" class="q-pill-btn" aria-pressed={$quasarModel.autoRotate} onclick={() => updateModelPrefs({ autoRotate: !$quasarModel.autoRotate })}>
+              {$quasarModel.autoRotate ? "Стоп вращение" : "Автовращение"}
+            </button>
+            <button type="button" class="q-pill-btn" aria-pressed={$quasarModel.fallbackOnly} onclick={() => updateModelPrefs({ fallbackOnly: !$quasarModel.fallbackOnly })}>
+              {$quasarModel.fallbackOnly ? "Включить 3D" : "Статичная схема"}
+            </button>
+            <button type="button" class="q-pill-btn" onclick={requestModelReset}>Сбросить ракурс</button>
+          </div>
+        </div>
+        <div class="q-sd-group">
+          <div class="q-sd-links">
+            <button type="button" class="q-pill-btn" onclick={openQuickFind}>{@html icon("search")} <span>Поиск</span></button>
+            <a class="q-pill-btn" href="/speaker" onclick={closeSettingsDialog}>{@html icon("tune")} <span>Все настройки</span></a>
+            <button type="button" class="q-pill-btn q-pill-danger" onclick={() => { closeSettingsDialog(); logout?.(); }}>{@html icon("x")} <span>Выйти</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <dialog class="assistant-sheet" bind:this={chooser} aria-labelledby="q-who-title">
     <div class="sheet-head">

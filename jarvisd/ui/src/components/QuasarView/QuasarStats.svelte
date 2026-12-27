@@ -91,7 +91,7 @@
 
 <style>
   .q-stats-panel {
-    background: var(--q-card);
+    background: transparent;
     border-radius: 16px;
     padding: 16px;
     gap: 12px;
@@ -135,7 +135,7 @@
     min-width: 0;
     padding: 10px 12px;
     border-radius: 12px;
-    background: var(--q-elevated);
+    background: transparent;
     border: 1px solid var(--q-border);
     text-align: left;
   }

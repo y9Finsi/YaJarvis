@@ -6,6 +6,7 @@
     movePinnedSection,
     pinKey,
     pinnedSections,
+    pinnedStockHref,
     resolvePinnedEntries,
     restorePinnedSection,
     samePinUrl,
@@ -82,8 +83,16 @@
     removed = null;
   }
 
+  function stripPinParam(href) {
+    try {
+      const u = new URL(href, "http://localhost");
+      u.searchParams.delete("pin");
+      return u.pathname + u.search + u.hash;
+    } catch { return href; }
+  }
+
   function isActivePin(href) {
-    return Boolean(activeHref) && samePinUrl(activeHref, href);
+    return Boolean(activeHref) && samePinUrl(stripPinParam(activeHref), href);
   }
 </script>
 
@@ -233,7 +242,7 @@
           <a
             class="q-nav-pill q-nav-pin-item"
             class:active={isActivePin(item.href)}
-            href={item.href}
+            href={pinnedStockHref(item.href)}
             title={item.label}
             aria-label={item.label}
           >
@@ -267,7 +276,7 @@
               <span class="q-nav-pin-text">{item.label}</span>
             </span>
           {:else}
-            <a class="q-nav-pill" href={item.href} title={item.label} aria-label={item.label}>
+            <a class="q-nav-pill" href={pinnedStockHref(item.href)} title={item.label} aria-label={item.label}>
               <span class="q-pin-ic">{@html icon(item.glyph)}</span>
               <span class="q-nav-pin-text">{item.label}</span>
             </a>

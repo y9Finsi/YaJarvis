@@ -333,7 +333,7 @@
   .q-home-editor,
   .q-surface-card,
   .q-home-empty {
-    background: var(--q-card);
+    background: transparent;
     border-radius: 16px;
   }
   .q-desktop-cols {

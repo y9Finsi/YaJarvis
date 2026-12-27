@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EXTENSION_SECTIONS, SETTINGS_SECTIONS, selectedSection, sectionHref, homeSection, widgetsForSection, catalogFilter } from "./subcategories.js";
+import { AI_SECTIONS, EXTENSION_SECTIONS, SETTINGS_SECTIONS, selectedSection, sectionHref, sectionTabs, homeSection, widgetsForSection, catalogFilter } from "./subcategories.js";
 const url = (href) => new URL(href, "http://localhost");
 
 test("subcategory links retain legacy landing paths and accept explicit deep links", () => {
@@ -23,4 +23,8 @@ test("installed, catalog and updates categories use the existing inventory filte
   assert.equal(catalogFilter("catalog", "installed"), "available");
   assert.equal(catalogFilter("catalog", "all"), "all");
   assert.equal(catalogFilter("updates", "all"), "updates");
+});
+test("AI_SECTIONS defines all four AI subsections with icons", () => {
+  assert.deepEqual(AI_SECTIONS.map(([id]) => id), ["profiles", "providers", "characters", "memory"]);
+  assert.ok(sectionTabs("", AI_SECTIONS).every((tab) => Boolean(tab.glyph)));
 });

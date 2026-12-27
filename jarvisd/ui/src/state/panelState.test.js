@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { get } from "svelte/store";
-import { acceptAmbientSetupState, readJournal, reload, speaker } from "./panelState.js";
+import { acceptAmbientSetupState, readJournal, readOrb, reload, speaker, speakerState } from "./panelState.js";
 
 test("the existing journal poll refreshes policy statuses, without undoing a newer state fetch", async (t) => {
   const state = {
@@ -89,4 +89,70 @@ test("journal RAM telemetry alone triggers speaker subscribers, and unchanged sn
   journalReply = { ...journalReply, sys: { mem_total_mb: 512, mem_avail_mb: 250 } };
   await readJournal();
   assert.deepEqual(values, [100, 200, 250]);
+});
+
+test("speakerState and readOrb distinguish physical mute, missing mic, disabled wake word and missing wake model", async (t) => {
+  let state;
+  t.mock.method(globalThis, "fetch", async () => Response.json(state));
+
+  // 1. Physical mute
+  state = { version: "fixture", speaker: { mic: true, muted: true, wake_model: true }, settings: { wake_enabled: true }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "mute");
+  assert.equal(speakerState().reason, "muted");
+  assert.equal(readOrb().state, "mute");
+  assert.equal(readOrb().micState, "muted");
+  assert.equal(readOrb().statusLabel, "Микрофон выкл.");
+
+  // 2. Missing mic (mic === false)
+  state = { version: "fixture", speaker: { mic: false, muted: false, mic_why: "alsa error", wake_model: true }, settings: { wake_enabled: true }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "off");
+  assert.equal(speakerState().reason, "no_mic");
+  assert.equal(readOrb().state, "off");
+  assert.equal(readOrb().micState, "no_mic");
+  assert.equal(readOrb().statusLabel, "Нет микрофона");
+
+  // 3. Mic enabled, wake word disabled (keeps Stock ring="mute" while exposing exact reason)
+  state = { version: "fixture", speaker: { mic: true, muted: false, wake_model: true }, settings: { wake_enabled: false }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "mute");
+  assert.equal(speakerState().reason, "wake_disabled");
+  assert.equal(readOrb().state, "mute");
+  assert.equal(readOrb().micState, "wake_disabled");
+  assert.equal(readOrb().statusLabel, "Активация выкл.");
+
+  // 4. Mic enabled, wake enabled, wake model missing
+  state = { version: "fixture", speaker: { mic: true, muted: false, wake_model: false }, settings: { wake_enabled: true, wake_word: "Джарвис" }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "mute");
+  assert.equal(speakerState().reason, "no_wake_model");
+  assert.equal(readOrb().state, "mute");
+  assert.equal(readOrb().micState, "no_wake_model");
+  assert.equal(readOrb().statusLabel, "Нет модели слова");
+
+  // 5. Mic enabled, wake enabled, no wake words selected
+  state = { version: "fixture", speaker: { mic: true, muted: false, wake_model: true }, settings: { wake_enabled: true }, profiles: [{ id: "p1", wake_words: [] }] };
+  await reload();
+  assert.equal(speakerState().ring, "mute");
+  assert.equal(speakerState().reason, "no_wake_word");
+  assert.equal(readOrb().micState, "no_wake_word");
+  assert.equal(readOrb().statusLabel, "Только по кнопке");
+
+  // 6. Ready and listening by wake word
+  state = { version: "fixture", speaker: { mic: true, muted: false, wake_model: true }, settings: { wake_enabled: true }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "idle");
+  assert.equal(speakerState().reason, "ready");
+  assert.equal(readOrb().state, "idle");
+  assert.equal(readOrb().micState, "ready");
+  assert.equal(readOrb().statusLabel, "На связи");
+
+  // 7. Active conversation phase
+  state = { version: "fixture", speaker: { mic: true, muted: false, talking: true, phase: "speaking", wake_model: true }, settings: { wake_enabled: true }, profiles: [{ id: "p1", wake_words: ["jarvis"] }] };
+  await reload();
+  assert.equal(speakerState().ring, "talk");
+  assert.equal(readOrb().state, "speaking");
+  assert.equal(readOrb().micState, "talking");
+  assert.equal(readOrb().statusLabel, "Говорит");
 });

@@ -772,6 +772,25 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   background-color: var(--q-input);
   border-color: var(--q-border-strong);
 }
+.qview #view .q-reused select {
+  height: 40px;
+  line-height: 1.25;
+  padding-top: 0;
+  padding-bottom: 0;
+  vertical-align: middle;
+}
+.qview #view .q-reused :is(.cat-search, .service-search, .cx-search) input[type=search] {
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.qview #view .q-reused :is(.cat-search, .service-search, .cx-search) input[type=search]:focus {
+  box-shadow: none;
+}
 .qview #view .q-reused textarea {
   border-radius: var(--q-radius-ctl);
   background-color: var(--q-input);
@@ -893,6 +912,9 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select) {
     min-height: 44px;
   }
+  .qview #view .q-reused select {
+    height: 44px;
+  }
 }
 
 @media (max-width: 760px) {
@@ -919,6 +941,9 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select) {
     min-height: 44px;
   }
+  .qview #view .q-reused select {
+    height: 44px;
+  }
   .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select, textarea) {
     font-size: 16px;
   }
@@ -936,7 +961,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
     overflow: visible;
     min-height: 50px;
   }
-  .q-nav-pill {
+  .q-nav .q-nav-pill {
     flex: none;
     min-width: 0;
     width: 100%;
@@ -951,8 +976,8 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
     white-space: normal;
     text-align: center;
   }
-  .q-nav-pill svg { width: 16px; height: 16px; }
-  .q-nav-dot { position: absolute; top: 6px; left: calc(50% + 9px); }
+  .q-nav .q-nav-pill svg { width: 16px; height: 16px; }
+  .q-nav .q-nav-dot { position: absolute; top: 6px; left: calc(50% + 9px); }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -34,6 +34,8 @@ export async function reload(signal) {
   state.wake_profiles ||= [];
   state.security ||= [];
   state.gemini_models ||= [];
+  state.backend_models ||= [];
+  state.voice_groups ||= [];
   state.gemini_voice_groups ||= [];
   state.chatgpt_voice_groups ||= [];
   state.grok_voice_groups ||= [];

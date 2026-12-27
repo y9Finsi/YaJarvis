@@ -266,9 +266,10 @@
   .cat-search-row {display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0}
   .cat-search-row .cat-search {flex:1 1 auto}
   .cat-filter-toggle {display:none;flex:none;align-items:center;gap:6px;white-space:nowrap}
+  :global(.qview #view .q-reused .btn).cat-filter-toggle {display:none}
   .cat-filter-count {display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--q-accent-soft,var(--acc-soft));color:var(--q-accent,var(--acc-ink));font:600 11px/1 var(--q-mono,var(--mono))}
   .cat-filter-fields {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-  .cat-filter-fields select {width:auto;min-width:0;height:var(--pref-h,36px);min-height:var(--pref-h,36px);border-radius:var(--pref-r,10px);font-size:13.5px}
+  .cat-filter-fields select {width:auto;min-width:0;min-height:var(--pref-h,36px);border-radius:var(--pref-r,10px);font-size:13.5px}
   .cat-filter-reset {flex:none}
   .cat-third-party {line-height:1.45;overflow-wrap:anywhere}
   :global(.qview) .ph h1 {font-size:22px;line-height:28px;font-weight:600}
@@ -322,6 +323,7 @@
     .cat-tools-q {display:grid;gap:8px}
     .cat-search-row {flex:none}
     .cat-filter-toggle {display:inline-flex;min-height:44px}
+    :global(.qview #view .q-reused .btn).cat-filter-toggle {display:inline-flex;min-height:44px}
     .cat-filter-fields {display:none;grid-template-columns:1fr;gap:8px}
     .cat-filter-fields.open {display:grid}
     .cat-filter-fields select,.cat-filter-reset {width:100%;min-height:44px}

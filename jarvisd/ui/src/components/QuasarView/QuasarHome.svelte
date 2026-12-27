@@ -174,6 +174,7 @@
 {/snippet}
 
 <div class="q-home-layout">
+  <div class="q-dashboard-heading"><h2 class="q-section-title">Главная</h2><p class="q-muted">Сводка и виджеты</p></div>
   <button type="button" class="q-btn" aria-expanded={editing} onclick={() => editing = !editing}>
     {editing ? "Готово" : "Настроить сетку"}
   </button>

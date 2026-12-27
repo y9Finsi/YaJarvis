@@ -19,6 +19,8 @@
   const statuses = [["all", "Все"], ["installed", "Установленные"], ["available", "Доступные"], ["updates", "Обновления"]];
   const sources = [["all", "Все источники"], ["official", "Официальные"], ["community", "От сообщества"]];
   const sorts = [["popular", "Сначала популярные"], ["installed", "Сначала установленные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
+  const quasarSortLabels = { popular: "Популярные", installed: "Установленные", fresh: "Обновлённые", name: "По названию" };
+  const quasarCategories = { assistant: "Ассистенты", media: "Медиа", info: "Справки", productivity: "Заметки", fun: "Развлечения", system: "Система" };
 
   let { catalog } = $props();
   let filters = $derived($uiView === "quasar" ? quasarFilters : stockFilters);
@@ -85,7 +87,7 @@
   };
 </script>
 
-<header class="ph"><h1>{$uiView === "quasar" ? "Плагины и инструменты" : "Каталог"}</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
+<header class="ph">{#if $uiView === "quasar"}<h2 class="q-section-title">Плагины и инструменты</h2>{:else}<h1>Каталог</h1>{/if}<p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
 
 <div class="cat-bar">
   <div class="cat-tools">
@@ -94,10 +96,10 @@
       {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
     <select aria-label="Категория" bind:value={filters.category}>
-      {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      {#each categories as [id, name] (id)}<option value={id}>{$uiView === "quasar" ? quasarCategories[id] || name : name}</option>{/each}
     </select>
     <select aria-label="Сортировка" bind:value={filters.sort}>
-      {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      {#each sorts as [id, name] (id)}<option value={id}>{$uiView === "quasar" ? quasarSortLabels[id] : name}</option>{/each}
     </select>
   </div>
   <div class="seg cat-sources" role="group" aria-label="Статус плагинов">

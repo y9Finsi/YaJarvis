@@ -52,12 +52,18 @@
 
 </script>
 
-<div class="q-pane-inner">
+<div class="q-pane-inner q-extensions-page">
+  <header class="q-page-heading"><h1>Расширения</h1><p>Плагины, сценарии и инструменты ассистента.</p></header>
+  <section class="q-section q-reused" id="q-catalog" aria-label="Плагины и инструменты">
+    {@render children?.()}
+  </section>
+
   <section class="q-section" aria-label="Сценарии">
     <div class="q-section-head">
       <h2 class="q-section-title">Сценарии</h2>
       <div class="q-section-actions">
         <a class="q-btn" href="/home-assistant#scenarios">Редактор сценариев</a>
+        {#if scenarios.length > 1}
         <button class="q-icon-btn-sm" type="button" onclick={() => scrollCarousel(-1)} title="Предыдущие сценарии" aria-label="Предыдущие сценарии">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 12H5M12 19l-7-7 7-7" />
@@ -68,6 +74,7 @@
             <path d="M5 12h14M12 5l7 7-7 7" />
           </svg>
         </button>
+        {/if}
         <a class="q-icon-btn" href="/home-assistant?scenario=new#scenarios" title="Новый сценарий" aria-label="Новый сценарий">+</a>
       </div>
     </div>
@@ -103,16 +110,11 @@
         {/each}
       </div>
     {/if}
-    <p class="q-muted">Студия нод и YAM относятся к старому Go-мосту (нет аналога в API YaJarvis).</p>
   </section>
 
-  <section class="q-section q-reused" id="q-catalog" aria-label="Плагины и инструменты">
-    {@render children?.()}
-  </section>
+  <div class="q-col-6"><QuasarCommitments /></div>
 
-  <QuasarCommitments />
-
-  <section class="q-section" aria-label="Задачи Mac">
+  <section class="q-section q-col-6" aria-label="Задачи Mac">
     <h2 class="q-section-title">Задачи Mac</h2>
     <div class="q-panel">
       {#if !hasMac}

@@ -464,10 +464,22 @@ impl Tools {
         (context, definitions)
     }
 
-    // У обычного стороннего Realtime свой публичный набор, не фоновая политика.
-    // Никаких запросов к личным каталогам или схемам произвольных плагинов.
-    pub(crate) fn realtime_public_definitions(&self, realtime_id: &str) -> Vec<Value> {
+    // Справочные навыки отвечают только в обычном разговоре. Регистрация
+    // и исполнение используют один список привязок и живой реестр плагинов.
+    const INFO_SKILLS: &[(&str, &str)] = &[("weather", "get_weather"), ("currency", "exchange_rate")];
+
+    pub(crate) fn realtime_definitions(&self, realtime_id: &str, profile: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
+        if realtime_id == "gemini-live-bio" && profile.is_some() && self.has_voice_session() && self.store.dialog_profile_id().as_deref() == profile {
+            for &(id, name) in Self::INFO_SKILLS {
+                if let Some((_, schema)) = self.host.realtime_skill(realtime_id, id, name) {
+                    defs.push(schema);
+                }
+            }
+            if self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice) {
+                defs.push(json!({"type":"function", "name":"schedule", "description":"Создать локальный таймер, будильник или напоминание только по прямой законченной просьбе. Укажи только действие; время и текст берутся из текущей фразы. Список и изменение уже существующих записей недоступны.", "parameters":{"type":"object", "properties":{"action":{"type":"string","enum":["set_timer","set_alarm","set_reminder"]}},"required":["action"],"additionalProperties":false}}));
+            }
+        }
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
         }
@@ -499,20 +511,94 @@ impl Tools {
         defs
     }
 
-    pub(crate) async fn call_realtime_public(
+    pub(crate) async fn call_realtime(
         &self,
         realtime_id: &str,
+        profile: Option<&str>,
         name: &str,
         args: &str,
         music: &crate::music::Music,
     ) -> Result<String, String> {
         // Перепроверяем capability перед выполнением: плагин/оборудование/настройка
         // c открытия сессии могли измениться.
-        if !self.realtime_public_definitions(realtime_id).iter().any(|d| d["name"] == name) {
+        if !self.realtime_definitions(realtime_id, profile).iter().any(|d| d["name"] == name) {
             return Err("Инструмент недоступен".into());
         }
         let a = serde_json::from_str::<Value>(args).map_err(|_| "Неверные аргументы инструмента")?;
         let fields = a.as_object().ok_or("Аргументы инструмента должны быть объектом")?;
+        if let Some(&(id, _)) = Self::INFO_SKILLS.iter().find(|(_, tool)| *tool == name) {
+            let (rt, _) = self.host.realtime_skill(realtime_id, id, name).ok_or("Навык недоступен")?;
+            let mut skill_args = a.clone();
+            // Fixed schema at the core boundary. Extra or invalid fields cannot cross into a plugin.
+            let valid = match name {
+                "get_weather" => fields.iter().all(|(k, v)| match k.as_str() {
+                    "city" => v.as_str().is_some_and(|s| s.chars().count() <= 150),
+                    "day" => matches!(v.as_str(), Some("today" | "tomorrow" | "after_tomorrow")),
+                    _ => false,
+                }),
+                "exchange_rate" => fields.keys().all(|k| matches!(k.as_str(), "currency" | "amount"))
+                    && a["currency"].as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 32)
+                    && fields.get("amount").is_none_or(|v| v.as_f64().is_some_and(f64::is_finite)),
+                _ => false,
+            };
+            if !valid { return Err("Неверные аргументы справочного навыка".into()); }
+            if name == "get_weather" {
+                let requested = self.session_ctx.lock().unwrap().as_ref()
+                    .and_then(|ctx| fastcmd::home_weather(&(ctx.user_turn)().text));
+                if let Some(requested) = requested {
+                    let day = match requested {
+                        "погода завтра" => "tomorrow",
+                        "погода послезавтра" => "after_tomorrow",
+                        "погода сегодня" => "today",
+                        _ => "today",
+                    };
+                    if let Some(obj) = skill_args.as_object_mut() {
+                        obj.remove("city");
+                        obj.insert("day".into(), json!(day));
+                    }
+                }
+            }
+            let result = rt.call_tool(name, &skill_args.to_string()).await.ok_or("Навык не вернул ответ")?;
+            if name == "get_weather" {
+                crate::led::show_weather_text(&result);
+            }
+            return Ok(result);
+        }
+        if name == "schedule" {
+            let action = a["action"].as_str().unwrap_or_default();
+            if fields.len() != 1 || !matches!(action, "set_timer" | "set_alarm" | "set_reminder") {
+                return Err("В голосовом режиме доступны только новые таймеры, будильники и напоминания".into());
+            }
+            // Do not let a model read or change existing personal schedules or invent a request.
+            let ctx = self.session_ctx.lock().unwrap().clone().ok_or("Нет активного разговора")?;
+            let first = (ctx.user_turn)();
+            let mut turn = first.clone();
+            for _ in 0..32 {
+                if turn.user_finalized || turn.turn_complete || (!turn.text.is_empty() && turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                turn = (ctx.user_turn)();
+            }
+            if turn.turn_id == 0 || (first.turn_id != 0 && first.turn_id != turn.turn_id)
+                || !turn.has_recent_input || !(turn.user_finalized || turn.turn_complete || (!turn.text.is_empty() && turn.since_last_user_chunk >= Duration::from_millis(750)))
+                || fastcmd::no_schedule_action(&turn.text) || self.store.dialog_profile_id().as_deref() != profile {
+                return Err("Нужна свежая законченная просьба поставить таймер, будильник или напоминание".into());
+            }
+            let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
+            use crate::timers::TimerCmd;
+            let confirmed = match crate::timers::parse_voice_command(&turn.text, &now) {
+                Some(TimerCmd::SetTimer { .. }) => "set_timer",
+                Some(TimerCmd::SetAlarm { .. }) => "set_alarm",
+                Some(TimerCmd::SetReminder { .. }) => "set_reminder",
+                _ => return Err("Уточни, что и на какое время поставить".into()),
+            };
+            if confirmed != action { return Err("Запрошено другое действие".into()); }
+            if let Some(reply) = self.taken_by_speaker(name, args).await { return Ok(reply); }
+            let tm = self.timers.as_ref().ok_or("Таймеры недоступны")?;
+            let dismiss = if alarm_button_only { crate::timers::DismissMode::Button } else { crate::timers::DismissMode::Both };
+            let reply = tm.create_voice(&turn.text, &now, dismiss)?;
+            if action == "set_reminder" { self.request_close_after_reply(); }
+            return Ok(reply);
+        }
         if name == "music_control" {
             let op = match (fields.len(), a["command"].as_str()) {
                 (1, Some(op @ ("pause" | "resume" | "next" | "prev" | "stop"))) => op,
@@ -1130,6 +1216,18 @@ impl Tools {
         taken.then(|| "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".into())
     }
 
+    fn plugin_arguments(&self, name: &str, args: &str, parsed: &Value) -> String {
+        if name == "get_weather" && self.session_ctx.lock().unwrap().as_ref()
+            .is_some_and(|ctx| fastcmd::home_weather(&(ctx.user_turn)().text).is_some())
+        {
+            let mut weather = parsed.clone();
+            if let Some(obj) = weather.as_object_mut() { obj.remove("city"); }
+            weather.to_string()
+        } else {
+            args.to_owned()
+        }
+    }
+
     pub async fn call(&self, name: &str, args: &str) -> String {
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
@@ -1670,13 +1768,7 @@ impl Tools {
             };
         }
         if name != "smart_home" {
-            let mut weather_args;
-            let args = if name == "get_weather" && self.session_ctx.lock().unwrap().as_ref()
-                .is_some_and(|ctx| fastcmd::home_weather(&(ctx.user_turn)().text).is_some()) {
-                weather_args = a.clone();
-                if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
-                weather_args.to_string()
-            } else { args.to_owned() };
+            let args = self.plugin_arguments(name, args, &a);
             if let Some(res) = self.host.call_tool(name, &args).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
@@ -2325,6 +2417,42 @@ mod tests {
         assert!(stop_fired.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn realtime_foreground_schedule_only_accepts_current_creation_request() {
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-timer-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update(|s| -> std::io::Result<()> { s.native_timers = true; Ok(()) }).unwrap();
+        store.set_dialog_profile(Some("alice".into()));
+        let mut tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let tm = crate::timers::Timers::open(dir.join("timers.json"));
+        tools.timers = Some(tm.clone());
+        let snap = Arc::new(Mutex::new(crate::session::UserTurnSnapshot {
+            turn_id: 1, text: "Алиса, поставь таймер на пять минут".into(), user_turns: 1,
+            turn_complete: false, user_finalized: true, since_last_user_chunk: Duration::ZERO, has_recent_input: true,
+        }));
+        let shared = snap.clone();
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.user_turn = Arc::new(move || shared.lock().unwrap().clone());
+        let _guard = tools.enter_voice_session(ctx);
+        let music = crate::music::Music::default();
+        let defs = tools.realtime_definitions("gemini-live-bio", Some("alice"));
+        let schedule = defs.iter().find(|d| d["name"] == "schedule").unwrap();
+        assert_eq!(schedule["parameters"]["properties"]["action"]["enum"], json!(["set_timer","set_alarm","set_reminder"]));
+        for args in [r#"{"action":"list"}"#, r#"{"action":"cancel","kind":"alarm"}"#, r#"{"action":"set_default_alarm_music"}"#, r#"{"action":"set_timer","minutes":999}"#, r#"{"action":"set_alarm"}"#] {
+            assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", args, &music).await.is_err(), "{args}");
+        }
+        // Local deterministic parser owns the utterance; the model must not create it a second time.
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.unwrap().contains("колонка"));
+        assert!(tm.list().is_empty());
+        snap.lock().unwrap().text = "Алиса, не ставь таймер".into();
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.is_err());
+        snap.lock().unwrap().has_recent_input = false;
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.is_err());
+        assert!(tm.list().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

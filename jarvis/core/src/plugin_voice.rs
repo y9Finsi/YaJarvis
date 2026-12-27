@@ -54,20 +54,34 @@ fn parse_speaker_changed_audience(v: &Value) -> Option<crate::ambient_policy::Au
     }
 }
 
-/// Только встроенная публичная персона. Настройки prompt могут содержать имена,
-/// личные факты и пользовательские инструкции даже у пресетов `jarvis`/`bro`.
-pub(crate) fn public_instructions(prompt: &str, language: &str) -> String {
-    let persona = match prompt {
+/// Сюда не попадают история, память, продолжение фона или заметки биометрии.
+pub(crate) fn foreground_instructions(prompt: &str, selected: Option<&str>, phrase: &str, language: &str) -> String {
+    let builtin = match prompt {
         "bro" => crate::settings::BRO_PROMPT,
         _ => crate::settings::DEFAULT_PROMPT,
     };
+    // Other providers get only public names, never a custom wake phrase.
+    let name = match phrase.trim().to_lowercase().as_str() {
+        "алиса" | "alice" => "Алиса",
+        "яндекс" | "yandex" => "Яндекс",
+        "джарвис" | "jarvis" | "" => crate::wake_profiles::DEFAULT_PHRASE,
+        _ if selected.is_some() => phrase.trim(),
+        _ => crate::wake_profiles::DEFAULT_PHRASE,
+    };
+    let persona = selected.filter(|p| !p.trim().is_empty()).unwrap_or(builtin)
+        .replacen("Ты — Джарвис", &format!("Ты — «{name}»"), 1);
     let language = if language.is_empty() { "русском" } else { language };
-    format!(
-        "{persona}\n\nГовори на {language} языке. Веди обычный диалог, реагируй на прямое обращение. \
+    let mut text = format!(
+        "{persona}\n\nПонимай речь на {language} языке и отвечай на {language}. Если не расслышал слово, переспроси, не придумывай сказанное. \
+Если человек только позвал тебя или сделал паузу, дождись продолжения. Реагируй на прямое обращение. \
 Не считай распознавание голоса разрешением на личные данные или действия. \
 Не выдумывай личные данные, историю или результат инструмента. \
-Используй только предоставленные инструменты. При явной просьбе замолчать вызови end_conversation и не отвечай вслух."
-    )
+Для действий вызывай доступные инструменты и дождись результата. При явной просьбе замолчать вызови end_conversation и не отвечай вслух."
+    );
+    if name == "Алиса" {
+        text.push_str(" Говори о себе в женском роде.");
+    }
+    text + &crate::rules::identity(name)
 }
 
 pub struct Open {
@@ -77,6 +91,7 @@ pub struct Open {
     pub journal: Arc<Journal>,
     pub music: Arc<crate::music::Music>,
     pub instructions: String,
+    pub foreground_profile: Option<String>,
     pub voice: String,
     pub model: String,
     pub language: String,
@@ -100,10 +115,13 @@ pub struct PluginVoice {
     cancelled: AtomicBool,
     interrupted: AtomicBool,
     first_audio: AtomicBool,
+    reply_audio_seen: AtomicBool,
+    input_overflow: AtomicUsize,
     output_overflow: AtomicUsize,
     // Admission follows the actual foreground session's advertised capabilities.
     // Speaker events only report a safety downgrade to the room/ambient logic.
     advertised_tools: Mutex<HashSet<String>>,
+    foreground_profile: Option<String>,
     room_audience: Mutex<crate::ambient_policy::Audience>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
@@ -136,8 +154,11 @@ impl PluginVoice {
             cancelled: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             first_audio: AtomicBool::new(false),
+            reply_audio_seen: AtomicBool::new(false),
+            input_overflow: AtomicUsize::new(0),
             output_overflow: AtomicUsize::new(0),
             advertised_tools: Mutex::default(),
+            foreground_profile: o.foreground_profile.clone(),
             room_audience: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
@@ -172,7 +193,11 @@ impl PluginVoice {
             }
         };
         *self.provider.lock().unwrap() = Some(n.clone());
-        let tools = self.tools.realtime_public_definitions(&self.plugin);
+        let tools = self.tools.realtime_definitions(&self.plugin, self.foreground_profile.as_deref());
+        let mut instructions = o.instructions;
+        if tools.iter().any(|t| t["name"] == "get_weather") {
+            instructions.push_str("\nДля погоды вызови get_weather. Если город не назван, не указывай city, плагин знает город по умолчанию. Не угадывай прогноз.");
+        }
         *self.advertised_tools.lock().unwrap() = tools.iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect();
@@ -181,7 +206,7 @@ impl PluginVoice {
             "realtime.open",
             json!({
                 "id": self.id,
-                "instructions": o.instructions,
+                "instructions": instructions,
                 "voice": o.voice,
                 "model": o.model,
                 "language": o.language,
@@ -234,6 +259,10 @@ impl PluginVoice {
         self.out_tx.lock().unwrap().take();
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("realtime.close", json!({"id": self.id}), Duration::from_secs(1)).await;
+        let input_lost = self.input_overflow.load(Ordering::Relaxed);
+        if input_lost > 0 {
+            log::warn!("{}: входной буфер PCM переполнен, пропущено {} мс", self.plugin, input_lost / 16);
+        }
         let lost = self.output_overflow.load(Ordering::Relaxed);
         if lost > 0 {
             log::warn!("{}: очередь голоса переполнилась, пропущено кадров — {lost}", self.plugin);
@@ -278,6 +307,7 @@ pub fn on_event(plugin: &str, p: Value) {
     let text = p["value"].as_str().unwrap_or("");
     match kind {
         "speech_started" => {
+            s.reply_audio_seen.store(false, Ordering::Release);
             s.dialog.confirmed_speech(Instant::now());
             if s.first_audio.load(Ordering::Acquire) {
                 s.interrupted.store(true, Ordering::Release);
@@ -292,10 +322,15 @@ pub fn on_event(plugin: &str, p: Value) {
         }
         "bot" => s.dialog.on_bot(text),
         "audio" => {
-            if !s.first_audio.swap(true, Ordering::AcqRel) {
+            s.first_audio.store(true, Ordering::Release);
+            if !s.reply_audio_seen.swap(true, Ordering::AcqRel) {
                 s.dialog.heard_voice();
             }
             s.audio(text);
+        }
+        "turn_end" => {
+            s.dialog.provider_turn_complete();
+            s.reply_audio_seen.store(false, Ordering::Release);
         }
         "heard" => s.dialog.heard_voice(),
         "model" => s.dialog.set_model(text),
@@ -348,11 +383,12 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         Value::Null => "{}".into(),
         other => other.to_string(),
     };
+    s.reply_audio_seen.store(false, Ordering::Release);
     s.dialog.note_tool_call();
     s.dialog.working(1);
     let result = tokio::time::timeout(
         Duration::from_secs(15),
-        s.tools.call_realtime_public(plugin, &name, &arguments, &s.music),
+        s.tools.call_realtime(plugin, s.foreground_profile.as_deref(), &name, &arguments, &s.music),
     )
     .await
     .unwrap_or_else(|_| Err("Инструмент не ответил вовремя".into()));
@@ -361,7 +397,7 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         return Err("Разговор уже закрыт".into());
     }
     let result = result?;
-    log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));
+    log::info!("{plugin}: инструмент {name} завершён");
     Ok(json!({"result": result}))
 }
 
@@ -385,7 +421,10 @@ impl Session for PluginVoice {
     }
     fn feed(&self, pcm: &[i16]) {
         if !self.cancelled.load(Ordering::SeqCst) && !self.journal.is_private() {
-            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+            let mut pending = self.pending.lock().unwrap();
+            let before = pending.len();
+            queue_mic(&mut pending, pcm);
+            self.input_overflow.fetch_add(pcm.len().saturating_sub(pending.len() - before), Ordering::Relaxed);
         }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {

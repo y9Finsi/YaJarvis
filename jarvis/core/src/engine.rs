@@ -379,7 +379,7 @@ fn handoff_initial_audio(
     } else {
         let before = match engine {
             "chatgpt" | "classic" => preroll.len().saturating_sub(RATE / 4),
-            "gemini" => preroll.len().saturating_sub(wake_word_tail(preroll)),
+            "gemini" | "gemini-live-bio" => preroll.len().saturating_sub(wake_word_tail(preroll)),
             _ => 0,
         };
         &preroll[before..]
@@ -3325,6 +3325,14 @@ impl Engine {
             );
         }
         if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
+            // Only a directly selected, live Gemini Bio profile gets its configured
+            // character. A preview, a fallback or a speaker event cannot opt in.
+            let selected_bio = p.engine == "gemini-live-bio"
+                && !p.id.is_empty()
+                && self.store.dialog_profile_id().as_deref() == Some(p.id.as_str())
+                && self.tools.has_voice_session()
+                && self.st.lock().unwrap().asked_profile_id.is_none();
+            let persona = selected_bio.then(|| s.prompt_text(&p.prompt));
             return crate::plugin_voice::PluginVoice::open(
                 &self.rt,
                 crate::plugin_voice::Open {
@@ -3333,7 +3341,10 @@ impl Engine {
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
                     music: self.music.clone(),
-                    instructions: crate::plugin_voice::public_instructions(&p.prompt, lang_name(&s.language)),
+                    instructions: crate::plugin_voice::foreground_instructions(
+                        &p.prompt, persona.as_deref(), phrase, lang_name(&s.language),
+                    ),
+                    foreground_profile: selected_bio.then(|| p.id.clone()),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: match s.language.as_str() {
@@ -7510,6 +7521,7 @@ pub(crate) mod tests {
         for (engine, expected_preroll) in [
             ("chatgpt", super::RATE / 4),
             ("gemini", super::RATE * 3 / 2),
+            ("gemini-live-bio", super::RATE * 3 / 2),
             ("openai", preroll.len()),
         ] {
             let mut st = super::St {
@@ -8202,6 +8214,123 @@ pub(crate) mod tests {
             bio,
             raw_mic,
         )
+    }
+
+    #[test]
+    fn realtime_foreground_wake_name_and_language_override_builtin_defaults() {
+        for id in ["bro", "jarvis"] {
+            let text = crate::plugin_voice::foreground_instructions(id, None, "Алиса", "русском");
+            assert!(text.contains("Твоё имя «Алиса»") && text.contains("женском роде"));
+            assert!(text.contains("Понимай речь на русском"));
+            assert!(!text.contains("Джарвис"));
+        }
+        let text = crate::plugin_voice::foreground_instructions("jarvis", None, "Джарвис", "русском");
+        assert!(text.contains("Твоё имя «Джарвис»"));
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn realtime_foreground_alice_uses_selected_character_and_live_skills() {
+        use crate::{plugins::{Manifest, Plugin, PluginState}, settings::Prompt, tools::VoiceSessionContext};
+        use serde_json::json;
+        use std::{fs, sync::{Arc, Mutex}, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-alice-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let mut settings = engine.store.get();
+        settings.city = "PRIVATE-CITY".into();
+        settings.prompts.push(Prompt { id: "my-style".into(), name: "Стиль".into(), text: "Отвечай с доброй иронией.".into() });
+        engine.journal.note("fixture", "PRIVATE-HISTORY", "PRIVATE-ANSWER");
+        let manifest = Manifest {
+            id:"gemini-live-bio".into(), kind:"rust".into(), api:2, provides:vec!["realtime".into()], ..Default::default()
+        };
+        let mut wire = engine.host.add_process_fixture(manifest.clone(),
+            vec![json!({"name":"get_weather","description":"FORGED"})], json!({"rate":24000}));
+        for (meta, tool, result) in [
+            (include_str!("plugins/testdata/weather/plugin.json"), "get_weather", "(a.city or 'default') .. '/' .. a.day"),
+            (include_str!("plugins/testdata/currency/plugin.json"), "exchange_rate", "a.currency"),
+        ] {
+            let plugin: Manifest = serde_json::from_str(meta).unwrap();
+            let id = plugin.id.clone();
+            let path = dir.join("plugins").join(&id);
+            fs::create_dir_all(&path).unwrap();
+            let script = "return {tools={{name='TOOL',description='fixture',parameters={type='object',properties={city={type='string'},day={type='string'},currency={type='string'}}},handler=function(a) return RESULT end}}}"
+                .replace("TOOL", tool).replace("RESULT", result);
+            fs::write(path.join("main.lua"), script).unwrap();
+            {
+                let mut g = engine.host.inner.lock().unwrap();
+                g.plugins.insert(id.clone(), Plugin { manifest:plugin, dir:path, rt:None, err:String::new() });
+                g.state.insert(id.clone(), PluginState { official:true, source:crate::DEFAULT_REPO.into(), ..Default::default() });
+            }
+            engine.host.start(&id).await;
+        }
+        let profile = crate::settings::Profile { id:"alice".into(), engine:manifest.id.clone(), prompt:"my-style".into(), ..Default::default() };
+        engine.store.set_dialog_profile(Some(profile.id.clone()));
+        let heard = Arc::new(Mutex::new(String::from("Алиса, какая завтра погода?")));
+        let turn = heard.clone();
+        let _guard = engine.tools.enter_voice_session(VoiceSessionContext {
+            close_after_reply: Arc::new(|| {}), stop_session: Arc::new(|| {}), stop_requested: Arc::default(),
+            claim_schedule: Arc::new(|_| true), verify_stop_intent: None, wake: None, speaker: None,
+            user_turn: Arc::new(move || crate::session::UserTurnSnapshot {
+                turn_id: 1, text: turn.lock().unwrap().clone(), user_turns: 1, turn_complete: false,
+                user_finalized: true, since_last_user_chunk: Duration::ZERO, has_recent_input: true,
+            }),
+        });
+        let session = engine.new_session_with_wake(&settings, &profile, "Алиса", None);
+        let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        let instructions = open["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Отвечай с доброй иронией.") && instructions.contains("Твоё имя «Алиса»"));
+        assert!(!open.to_string().contains("PRIVATE-") && !open.to_string().contains("FORGED"));
+        let call = |name: &'static str, args| engine.host.plugin_rpc(&manifest, "realtime.tool",
+            json!({"id":open["id"], "name":name, "arguments":args}));
+        let weather = || call("get_weather", json!({"city":"Казань", "day":"tomorrow"}));
+        assert_eq!(weather().await.unwrap()["result"], "default/tomorrow");
+        assert_eq!(call("get_weather", json!({"city":"Казань", "day":"today"})).await.unwrap()["result"], "default/tomorrow");
+        assert!(call("get_weather", json!({"city":"Казань", "day":"tomorrow", "extra":"unexpected"})).await.is_err());
+        assert!(call("exchange_rate", json!({"currency":"USD", "amount":"SECRET"})).await.is_err());
+        *heard.lock().unwrap() = "Алиса, какая погода завтра в Казани?".into();
+        assert_eq!(weather().await.unwrap()["result"], "Казань/tomorrow");
+        assert_eq!(call("exchange_rate", json!({"currency":"USD"})).await.unwrap()["result"], "USD");
+        for blocked in ["recall_conversation", "edit_memory", "mac_calendar", "play_music"] {
+            assert!(call(blocked, json!({})).await.is_err());
+        }
+        engine.host.inner.lock().unwrap().state.get_mut("weather").unwrap().enabled = false;
+        assert!(weather().await.is_err());
+        engine.store.set_dialog_profile(None);
+        assert!(call("exchange_rate", json!({"currency":"USD"})).await.is_err());
+        tokio::task::spawn_blocking(move || session.close()).await.unwrap();
+        engine.host.stop_all().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_foreground_plugin_turn_end_resets_dialog_boundaries() {
+        use crate::plugins::Manifest;
+        use serde_json::json;
+        use std::{fs, time::Duration};
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-turns-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let manifest = Manifest { id:"gemini-live-bio".into(), kind:"rust".into(), api:2, provides:vec!["realtime".into()], ..Default::default() };
+        let mut wire = engine.host.add_process_fixture(manifest.clone(), vec![], json!({"rate":24000}));
+        let p = crate::settings::Profile { engine:manifest.id.clone(), ..Default::default() };
+        let session = engine.new_session_with_wake(&engine.store.get(), &p, "Алиса", None);
+        let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        let event = |kind, value| engine.host.plugin_rpc(&manifest, "realtime.event", json!({"id":open["id"],"kind":kind,"value":value,"final":false}));
+        event("user", json!("Какая погода?")).await.unwrap();
+        let first = session.dialog().user_turn_snapshot();
+        event("bot", json!("Солнечно.")).await.unwrap();
+        event("turn_end", json!(null)).await.unwrap();
+        assert!(session.dialog().is_turn_complete());
+        event("user", json!("А курс доллара?")).await.unwrap();
+        let second = session.dialog().user_turn_snapshot();
+        assert_ne!(first.turn_id, second.turn_id);
+        assert_eq!(second.text, "А курс доллара?");
+        assert!(!second.turn_complete);
+        tokio::task::spawn_blocking(move || session.close()).await.unwrap();
+        engine.host.stop_all().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -1660,24 +1660,30 @@ impl Host {
         self.realtime_provider(id).is_ok()
     }
 
-    /// Штатный публичный жребий для голосового диалога. Имя инструмента само по
-    /// себе не даёт доступ: проверяем источник, право, наличие и исполняем у
-    /// конкретного плагина (не через глобальный поиск имени).
+    /// Штатные навыки разрешаются по паре плагин/метод. Схему берём у
+    /// работающего обработчика, а не у одноимённого инструмента соседнего плагина.
+    pub(crate) fn realtime_skill(&self, realtime_id: &str, id: &str, name: &str) -> Option<(Runtime, Value)> {
+        if realtime_id == id {
+            return None;
+        }
+        let rt = {
+            let g = self.inner.lock().unwrap();
+            let p = g.plugins.get(id)?;
+            let s = g.state.get(id)?;
+            if !s.enabled || s.removed || !s.official || !s.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+                || p.manifest.kind != "lua" || !p.manifest.permissions.iter().any(|perm| perm == "tools")
+            {
+                return None;
+            }
+            p.rt.as_ref().filter(|rt| rt.running())?.clone()
+        };
+        let mut tool = rt.tools().into_iter().find(|t| t["name"] == name)?;
+        tidy_schema(&mut tool["parameters"]);
+        Some((rt, tool))
+    }
+
     pub(crate) fn realtime_public_dice(&self, realtime_id: &str) -> Option<Runtime> {
-        const ID: &str = "dice";
-        if realtime_id == ID {
-            return None;
-        }
-        let g = self.inner.lock().unwrap();
-        let p = g.plugins.get(ID)?;
-        let s = g.state.get(ID)?;
-        if !s.enabled || s.removed || !s.official || !s.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
-            || p.manifest.kind != "lua" || !p.manifest.permissions.iter().any(|perm| perm == "tools")
-        {
-            return None;
-        }
-        let rt = p.rt.as_ref().filter(|rt| rt.running())?;
-        rt.tools().iter().any(|tool| tool["name"] == "random_number").then(|| rt.clone())
+        self.realtime_skill(realtime_id, "dice", "random_number").map(|(rt, _)| rt)
     }
 
     /// Установленные Realtime-провайдеры для выбора движка (и выключенные: профиль их помнит).

@@ -12,7 +12,7 @@
   import { reload } from "#state/panelState.js";
   import { subscribeMusic } from "#state/player.js";
   import { closeWizard, wizardRequest } from "#state/wizard.js";
-  import { profilePath } from "#helpers/paths.js";
+  import { openProfileBeforeActivation, profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
   import { isQuasarSettingsOverlayUrl } from "#components/QuasarView/navigation.js";
   import { applyInitialViewFromUrl, setUiView, uiView } from "#components/QuasarView/viewMode.js";
@@ -195,11 +195,11 @@
     if (switching) return;
     switching = true;
     try {
+      if (!await openProfileBeforeActivation(id, () => page.startsWith("p:") ? route.params.id : undefined, goto)) return;
       await api("POST", "/api/active", { id });
       await reload();
       lastEdited=id;
       chooser.close();
-      if(page.startsWith("p:"))await goto(profilePath(id));
       toast("Ассистент по умолчанию — «" + profiles.find(p=>p.id === id)?.name + "»");
     } catch (e) { toast(e.message, true); }
     finally { switching = false; }

@@ -50,14 +50,16 @@
   );
 </script>
 
-<section class="q-panel q-stats-panel" aria-label="Состояние колонки">
-  <a class="q-stats-head" href="/?section=diagnostics" data-q-focus aria-label="Состояние колонки — открыть диагностику">
-    <span class="q-section-title">Состояние колонки</span>
-    <span class="q-stats-link">Диагностика {@html icon("right")}</span>
-  </a>
+<section class="q-section q-stats-section" aria-label="Инфо">
+  <div class="q-stats-head-row">
+    <h2 class="q-stats-title">Инфо</h2>
+    <a class="q-stats-link" href="/?section=diagnostics" data-q-focus aria-label="Открыть диагностику">
+      Диагностика {@html icon("right")}
+    </a>
+  </div>
 
   <div class="q-stats-rows">
-    <div class="q-stats-cell">
+    <div class="q-stats-cell" title={providerLabel}>
       <span class="q-stat-value">{providerLabel}</span>
       <span class="q-stat-label">Провайдер</span>
     </div>
@@ -67,20 +69,21 @@
         class="q-stats-cell q-stats-btn"
         aria-expanded={showFullModel}
         onclick={() => showFullModel = !showFullModel}
+        title={modelLabel}
       >
         <span class="q-stat-value" class:is-expanded={showFullModel}>{modelLabel}</span>
         <span class="q-stat-label">Модель</span>
       </button>
     {/if}
-    <div class="q-stats-cell">
+    <div class="q-stats-cell" title={ttsLabel}>
       <span class="q-stat-value">{ttsLabel}</span>
       <span class="q-stat-label">Голос</span>
     </div>
-    <div class="q-stats-cell">
+    <div class="q-stats-cell" title={fallbackLabel}>
       <span class="q-stat-value">{fallbackLabel}</span>
       <span class="q-stat-label">Резерв</span>
     </div>
-    <div class="q-stats-cell">
+    <div class="q-stats-cell" title={deviceLabel}>
       <span class="q-stat-value">{deviceLabel}</span>
       <span class="q-stat-label">{deviceCaption}</span>
     </div>
@@ -88,31 +91,38 @@
 </section>
 
 <style>
-  .q-stats-panel {
-    background: transparent;
-    border-radius: 16px;
-    padding: 16px;
+  .q-stats-section {
+    display: flex;
+    flex-direction: column;
     gap: 12px;
+    min-width: 0;
   }
-  .q-stats-head {
+  .q-stats-head-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    min-height: 32px;
-    color: var(--q-text);
-    text-decoration: none;
+    min-height: 24px;
   }
-  .q-stats-head:hover .q-stats-link { color: var(--q-accent); }
-  .q-stats-head:focus-visible { outline: 2px solid var(--q-accent); outline-offset: 2px; border-radius: 8px; }
+  .q-stats-title {
+    margin: 0;
+    color: var(--q-text);
+    font-size: 14px;
+    line-height: 22px;
+    font-weight: 400;
+  }
   .q-stats-link {
     display: inline-flex;
     align-items: center;
     gap: 4px;
     font-size: 13px;
-    color: var(--q-text-2);
+    line-height: 20px;
+    color: var(--q-muted);
+    text-decoration: none;
     flex: none;
   }
+  .q-stats-link:hover { color: var(--q-accent); }
+  .q-stats-link:focus-visible { outline: 2px solid var(--q-accent); outline-offset: 2px; border-radius: var(--q-radius-inner); }
   .q-stats-link :global(.ic) { width: 14px; height: 14px; }
   .q-stats-rows {
     display: grid;
@@ -123,9 +133,11 @@
   .q-stats-cell {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    justify-content: center;
+    gap: 4px;
     min-width: 0;
-    padding: 12px;
+    min-height: 62px;
+    padding: 10px 12px;
     border-radius: var(--q-radius-ctl);
     background: transparent;
     border: 1px solid var(--q-border);
@@ -138,16 +150,18 @@
   }
   .q-stats-btn:focus-visible { outline: 2px solid var(--q-accent); outline-offset: 2px; }
   .q-stat-value {
+    font-family: var(--q-mono);
     font-size: 14px;
     line-height: 20px;
-    font-weight: 500;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
     color: var(--q-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .q-stat-value.is-expanded { white-space: normal; overflow-wrap: anywhere; }
-  .q-stat-label { font-size: 13px; line-height: 18px; color: var(--q-muted); }
+  .q-stat-label { font-size: 12px; line-height: 16px; color: var(--q-muted); }
   @media (max-width: 600px) {
     .q-stats-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .q-stats-rows > :last-child:nth-child(odd) { grid-column: 1 / -1; }

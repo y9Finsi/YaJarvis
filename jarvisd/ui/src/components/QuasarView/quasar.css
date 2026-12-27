@@ -898,10 +898,16 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   box-shadow: none;
 }
 .qview #view .q-reused select {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
   height: 40px !important;
   min-height: 40px !important;
-  line-height: normal;
-  padding: 0 36px 0 12px;
+  line-height: 20px !important;
+  padding: 9px 36px 9px 12px !important;
+  background-position: right 12px center !important;
+  background-repeat: no-repeat !important;
+  background-size: 16px !important;
   vertical-align: middle;
 }
 .qview #view .q-reused :is(.cat-search, .service-search, .cx-search) input[type=search] {
@@ -1195,14 +1201,30 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   box-shadow: none;
 }
 .q-settings-overlay .view select {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
   height: 40px !important;
   min-height: 40px !important;
-  line-height: normal;
-  padding: 0 36px 0 12px;
+  line-height: 20px !important;
+  padding: 9px 36px 9px 12px !important;
+  background-position: right 12px center !important;
+  background-repeat: no-repeat !important;
+  background-size: 16px !important;
+}
+.q-flat-title {
+  margin: 0;
+  color: var(--q-text);
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 400;
 }
 .q-settings-overlay .view :is(h1, h2, h3, .ph h1, .sec-h h2),
 .qview :is(h1, h2, h3, .ph h1, .sec-h h2, .agenda-h, .np-title, .tg-who b) {
   font-weight: 600 !important;
+}
+.qview :is(.q-stats-title, .q-flat-title) {
+  font-weight: 400 !important;
 }
 .qview :is(.card, .sec, .kpi, .tg, .agenda, .np, .tile, .notice, .device-status),
 .q-settings-overlay .view :is(.card, .sec, .kpi, .tile, .notice) {
@@ -1618,6 +1640,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-settings-overlay .view select {
     height: 44px !important;
     min-height: 44px !important;
+    padding: 11px 36px 11px 12px !important;
   }
 }
 
@@ -1648,6 +1671,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-settings-overlay .view select {
     height: 44px !important;
     min-height: 44px !important;
+    padding: 11px 36px 11px 12px !important;
   }
   .q-reused :is(input[type=text], input[type=password], input[type=number], input[type=url], input[type=search], select, textarea) {
     font-size: 16px;

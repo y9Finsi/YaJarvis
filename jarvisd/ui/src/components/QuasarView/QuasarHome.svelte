@@ -201,10 +201,8 @@
 {/snippet}
 
 {#snippet eventsWidget()}
-  <section class="q-panel q-surface-card" aria-label="Сводка событий">
-    <div class="q-section-head">
-      <h2 class="q-section-title">События</h2>
-    </div>
+  <section class="q-section" aria-label="События">
+    <h2 class="q-flat-title">События</h2>
     <div class="q-fact-list">
       {#each neutralEvents as ev (ev.id)}
         <div class="q-fact-row">

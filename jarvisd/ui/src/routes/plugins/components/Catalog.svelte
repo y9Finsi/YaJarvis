@@ -32,6 +32,20 @@
     : statuses);
   let busy = $state("");
   let filePicker = $state();
+  let filtersOpen = $state(false);
+  let activeFilterCount = $derived(
+    (filters.source !== "all" ? 1 : 0) +
+    (filters.category ? 1 : 0) +
+    (filters.sort !== "popular" ? 1 : 0)
+  );
+  let hasAnyFilter = $derived(Boolean(filters.query.trim()) || activeFilterCount > 0);
+
+  function resetFilters() {
+    filters.query = "";
+    filters.source = "all";
+    filters.category = "";
+    filters.sort = "popular";
+  }
 
   const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
   let items = $derived.by(() => {
@@ -58,12 +72,19 @@
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
-  let loadingCatalog = $derived(!catalog || (!catalog.officialReady && !catalog.officialError));
+  let loadingCatalog = $derived.by(() => {
+    if (!catalog) return true;
+    if (filters.source === "community") return !catalog.communityEmpty && !catalog.communityError && !items.length;
+    if (filters.source === "official") return !catalog.officialReady && !catalog.officialError;
+    return !catalog.officialReady && !catalog.officialError && !catalog.communityEmpty && !catalog.communityError;
+  });
   let initialLoading = $derived(!$pluginInventory.hasData && !$pluginInventory.error);
   let emptyMessage = $derived(
     filters.query || filters.category || filters.source !== "all" ? "Ничего не найдено."
     : selectedStatus === "installed" ? "Установленных плагинов пока нет."
     : loadingCatalog ? "Загружаю каталог…"
+    : (filters.source === "official" && catalog?.officialError) ? "Официальный каталог недоступен."
+    : (filters.source === "community" && catalog?.communityError) ? "Каталог сообщества недоступен."
     : catalog?.officialError || catalog?.communityError ? "Не удалось получить полный каталог."
     : selectedStatus === "updates" ? "Доступных обновлений нет."
     : selectedStatus === "available" ? "Доступных плагинов пока нет."
@@ -97,32 +118,52 @@
 <header class="ph"><h1>{$uiView === "quasar" ? (extensionSection === "catalog" ? "Каталог" : extensionSection === "updates" ? "Обновления" : "Установленные плагины") : "Каталог"}</h1>{#if $uiView !== "quasar" || extensionSection === "catalog"}<p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p>{/if}</header>
 
 <div class="cat-bar">
-  <div class="cat-tools">
-    <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={filters.query}></label>
-    <select aria-label="Источник" bind:value={filters.source}>
-      {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
-    </select>
-    <select aria-label="Категория" bind:value={filters.category}>
-      {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
-    </select>
-    <select aria-label="Сортировка" bind:value={filters.sort}>
-      {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
-    </select>
-  </div>
   {#if $uiView === "quasar"}
+    <div class="cat-tools-q">
+      <div class="cat-search-row">
+        <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={filters.query}></label>
+        <button class="btn cat-filter-toggle" type="button" aria-expanded={filtersOpen} aria-controls="cat-filter-fields" onclick={() => filtersOpen = !filtersOpen}>
+          <span>Фильтры</span>{#if activeFilterCount}<span class="cat-filter-count" aria-label={`Активных фильтров: ${activeFilterCount}`}>{activeFilterCount}</span>{/if}
+        </button>
+      </div>
+      <div id="cat-filter-fields" class="cat-filter-fields" class:open={filtersOpen}>
+        <select aria-label="Источник" bind:value={filters.source}>
+          {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
+        </select>
+        <select aria-label="Категория" bind:value={filters.category}>
+          {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
+        </select>
+        <select aria-label="Сортировка" bind:value={filters.sort}>
+          {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
+        </select>
+        {#if hasAnyFilter}
+          <button class="btn cat-filter-reset" type="button" onclick={resetFilters}>Сбросить</button>
+        {/if}
+      </div>
+    </div>
     <div class="row cat-context">
       <button id="cat-refresh" class="btn" type="button" disabled={!!busy} onclick={() => run("refresh", refreshConnectionCatalog)}>{busy === "refresh" ? "Обновляю…" : "Обновить список"}</button>
-      {#if extensionSection === "installed"}
-        <a class="btn" href="/plugins?section=catalog">Открыть каталог</a>
-        {#if catalog?.canUpdate}<a class="btn" href="/plugins?section=updates">Обновления ({catalog.updates?.length || 0})</a>{/if}
-      {:else if extensionSection === "updates" && catalog?.canUpdate}
+      {#if extensionSection === "updates" && catalog?.canUpdate}
         <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
       {:else if extensionSection === "catalog"}
         <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
         <button id="cat-file" class="btn" type="button" disabled={!!busy} onclick={() => filePicker.click()}>{busy === "file" ? "Устанавливаю…" : "Выбрать .zip"}</button>
       {/if}
     </div>
-    {#if extensionSection === "catalog"}<small class="muted">Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете. <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a>{#if catalog?.freeSpace} · Свободно {catalog.freeSpace} МБ.{/if}</small>{/if}
+    {#if extensionSection === "catalog"}<small class="muted cat-third-party">Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете. <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a>{#if catalog?.freeSpace} · Свободно {catalog.freeSpace} МБ.{/if}</small>{/if}
+  {:else}
+    <div class="cat-tools">
+      <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={filters.query}></label>
+      <select aria-label="Источник" bind:value={filters.source}>
+        {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      </select>
+      <select aria-label="Категория" bind:value={filters.category}>
+        {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      </select>
+      <select aria-label="Сортировка" bind:value={filters.sort}>
+        {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
+      </select>
+    </div>
   {/if}
   {#if statusOptions.length}
   <div class="seg cat-sources" role="group" aria-label="Статус плагинов">
@@ -181,7 +222,15 @@
 {/if}
 
 {#if catalog?.officialError || catalog?.communityError}
-  <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
+  <p class="note bad" role="status">
+    {#if catalog.officialError && catalog.communityError}
+      Каталоги обновились не полностью: официальный ({catalog.officialError}) и сообщества ({catalog.communityError}).
+    {:else if catalog.officialError}
+      Официальный каталог недоступен: {catalog.officialError}.
+    {:else}
+      Каталог сообщества недоступен: {catalog.communityError}.
+    {/if}
+  </p>
 {/if}
 
 {#if $uiView !== "quasar"}
@@ -213,7 +262,25 @@
 
 <style>
   .cat-context {flex-wrap:wrap}
+  .cat-tools-q {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .cat-search-row {display:flex;align-items:center;gap:8px;flex:1 1 240px;min-width:0}
+  .cat-search-row .cat-search {flex:1 1 auto}
+  .cat-filter-toggle {display:none;flex:none;align-items:center;gap:6px;white-space:nowrap}
+  .cat-filter-count {display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--q-accent-soft,var(--acc-soft));color:var(--q-accent,var(--acc-ink));font:600 11px/1 var(--q-mono,var(--mono))}
+  .cat-filter-fields {display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .cat-filter-fields select {width:auto;min-width:0;height:var(--pref-h,36px);min-height:var(--pref-h,36px);border-radius:var(--pref-r,10px);font-size:13.5px}
+  .cat-filter-reset {flex:none}
+  .cat-third-party {line-height:1.45;overflow-wrap:anywhere}
+  :global(.qview) .ph h1 {font-size:22px;line-height:28px;font-weight:600}
   :global(.qview) .cat-ic.installed {color:var(--acc-ink);background:var(--acc-soft)}
+  :global(.qview) .cat-t b {min-width:0;overflow-wrap:anywhere}
+  :global(.qview) .cat-t b a {min-width:0;overflow-wrap:anywhere}
+  :global(.qview) .cat-badge {max-width:100%;overflow-wrap:anywhere}
+  :global(.qview) .cat-list {background:var(--q-card);border-radius:16px}
+  :global(.qview) .cat-row .btn {border-radius:10px;min-height:36px}
+  :global(.qview) .cat-context .btn {border-radius:10px;min-height:36px}
+  :global(.qview) .cat-search {min-height:40px;border-radius:10px}
+  :global(.qview) .cat-filter-fields select {min-height:40px;border-radius:10px}
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
   .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:8px}
   .cat-search {display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;background:var(--raise);color:var(--fg2)}
@@ -252,6 +319,14 @@
     .cat-tools {grid-template-columns:repeat(2,minmax(0,1fr))}
     .cat-search {min-width:0}
     .cat-tools select {width:100%}
+    .cat-tools-q {display:grid;gap:8px}
+    .cat-search-row {flex:none}
+    .cat-filter-toggle {display:inline-flex;min-height:44px}
+    .cat-filter-fields {display:none;grid-template-columns:1fr;gap:8px}
+    .cat-filter-fields.open {display:grid}
+    .cat-filter-fields select,.cat-filter-reset {width:100%;min-height:44px}
+    :global(.qview) .cat-search {min-height:44px}
+    :global(.qview) .cat-row .btn,:global(.qview) .cat-context .btn {min-height:44px}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
     .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}
   }

@@ -9,7 +9,6 @@
   import QuasarPersonaPrivate from "./QuasarPersonaPrivate.svelte";
   import PinButton from "#components/Shell/PinButton.svelte";
   import QuasarPinned from "./QuasarPinned.svelte";
-  import QuasarStats from "./QuasarStats.svelte";
   import { capabilityReason, hasCapability, summarizeAggregates } from "./ambientApi.js";
   import {
     LITE_COLORS,
@@ -26,10 +25,14 @@
   let state = $derived($speaker || S);
   let sys = $derived(state?.sys || {});
   let sp = $derived(state?.speaker || {});
-  let ambientReported = $derived(state?.capabilities?.ambient?.version === "1.0" && !!state?.ambient?.aggregates);
+  let ambientCap = $derived(state?.capabilities?.ambient);
+  let ambientContract = $derived(ambientCap?.version === "1.0");
+  let ambientReported = $derived(ambientContract && !!state?.ambient?.aggregates);
+  let quietCap = $derived(state?.capabilities?.quiet_hours);
   let quietSupported = $derived(hasCapability(state, "quiet_hours"));
   let agg = $derived(summarizeAggregates(state?.ambient));
   let logText = $state("Загрузка лога…");
+  let logError = $state("");
   let logLoading = $state(false);
 
   const behaviorLinks = [
@@ -51,9 +54,12 @@
     ["Безопасность", "/security", "shield", "Пароль, доступ, службы"],
     ["Обновления", "/security#updates", "bolt", "Версия и обновления"],
     ["Резервная копия", "/security#backup", "read", "Архив и восстановление"],
-    ["Сброс и продажа", "/security#reset", "shield", "Очистка данных"],
     ["Графики", "/charts", "bolt", "CPU, температура, RAM, Wi-Fi"],
     ["Консоль", "/console", "terminal", "Терминал колонки"],
+  ];
+
+  const dangerLinks = [
+    ["Сброс и продажа", "/security#reset", "shield", "Очистка данных и отвязка устройства"],
   ];
 
   function openQuickFind() {
@@ -64,13 +70,20 @@
   async function fetchLogs() {
     if (logLoading) return;
     logLoading = true;
+    logError = "";
     try {
       const data = await api("GET", "/api/logs?src=jarvis&n=200");
-      if (data?.error) logText = data.error;
-      else if (Array.isArray(data?.lines) && data.lines.length) logText = data.lines.join("\n");
-      else logText = "Пока пусто";
+      if (data?.error) {
+        logError = data.error;
+        logText = "";
+      } else if (Array.isArray(data?.lines) && data.lines.length) {
+        logText = data.lines.join("\n");
+      } else {
+        logText = "Пока пусто";
+      }
     } catch (err) {
-      logText = err.message || "Не удалось загрузить лог";
+      logError = err.message || "Не удалось загрузить лог";
+      logText = "";
     } finally {
       logLoading = false;
     }
@@ -99,11 +112,12 @@
   <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
   <div class="q-inner-content">
   {#if category === "general"}
-  <QuasarPinned training={sidebar?.training} />
-  <QuasarStats />
+  <QuasarPinned mode="manage" training={sidebar?.training} />
 
   <section class="q-section" aria-label="Оформление панели">
-    <h2 class="q-section-title">Оформление панели</h2>
+    <div class="q-section-head">
+      <h2 class="q-section-title">Оформление панели</h2>
+    </div>
     <div class="q-panel">
       <div class="q-segmented" role="group" aria-label="Выбор вида панели">
         <button type="button" class:active={$uiView === "stock"} onclick={() => setUiView("stock")}>
@@ -114,7 +128,7 @@
         </button>
       </div>
       <p class="q-muted">
-        Запоминается только в этом браузере. При сбое можно открыть штатную панель напрямую по адресу <code>/?view=stock</code>.
+        Выбор запоминается только в этом браузере. Штатный вид всегда доступен напрямую по адресу <code>/?view=stock</code>.
       </p>
     </div>
   </section>
@@ -122,7 +136,7 @@
   <section class="q-section" aria-label="3D-модель">
     <div class="q-section-head">
       <h2 class="q-section-title">3D-модель</h2>
-      <span class="q-muted">YNDX-00025 · MIT</span>
+      <span class="q-muted q-mono">YNDX-00025 · MIT</span>
     </div>
     <div class="q-panel">
       <div class="q-chip-row" role="group" aria-label="Цвет корпуса">
@@ -157,37 +171,44 @@
         </button>
         <button type="button" class="q-btn" onclick={requestModelReset}>Сбросить ракурс</button>
       </div>
-      <p class="q-muted">Загрузка по требованию без Three.js и STL. Галерея концептов (1.6 МБ STL) и эффекты подсветки не перенесены.</p>
+      <p class="q-muted">Цвет, вращение и режим отображения сохраняются только в этом браузере.</p>
     </div>
   </section>
 
   {:else if category === "device"}
   <section class="q-section" aria-label="Поведение и звук">
-    <h2 class="q-section-title">Поведение и звук</h2>
-    <div class="preferences">
-      {#each behaviorLinks as [label, href, ic, desc] (href)}
-        {@render preferenceRow(label, href, ic, desc)}
-      {/each}
-      {#if sidebar?.training}
-        <a class="q-card-link" href="/training">
-          <span class="q-card-link-ic">{@html icon("mic")}</span>
-          <span class="q-card-link-body">
-            <b>Обучение слова</b>
-            <small>Записи и диагностика активации</small>
-          </span>
-        </a>
-      {/if}
+    <div class="q-section-head">
+      <h2 class="q-section-title">Поведение и звук</h2>
     </div>
-    <p class="q-muted">Настройки старого Go-моста (SIGHUP, перезапуск моста, «Слушать после ответа») не имеют аналога в YaJarvis.</p>
+    <div class="q-panel q-pref-card">
+      <div class="preferences">
+        {#each behaviorLinks as [label, href, ic, desc] (href)}
+          {@render preferenceRow(label, href, ic, desc)}
+        {/each}
+        {#if sidebar?.training}
+          <a class="q-card-link" href="/training">
+            <span class="q-card-link-ic">{@html icon("mic")}</span>
+            <span class="q-card-link-body">
+              <b>Обучение слова</b>
+              <small>Записи и диагностика активации</small>
+            </span>
+          </a>
+        {/if}
+      </div>
+    </div>
   </section>
 
   {:else if category === "network"}
   <section class="q-section" aria-label="Сеть и подключённые устройства">
-    <h2 class="q-section-title">Сеть и подключённые устройства</h2>
-    <div class="preferences">
-      {#each networkLinks as [label, href, ic, desc] (href)}
-        {@render preferenceRow(label, href, ic, desc)}
-      {/each}
+    <div class="q-section-head">
+      <h2 class="q-section-title">Сеть и подключённые устройства</h2>
+    </div>
+    <div class="q-panel q-pref-card">
+      <div class="preferences">
+        {#each networkLinks as [label, href, ic, desc] (href)}
+          {@render preferenceRow(label, href, ic, desc)}
+        {/each}
+      </div>
     </div>
   </section>
 
@@ -196,12 +217,21 @@
   <QuasarPersonaPrivate />
 
   <section class="q-section" aria-label="Агрегаты фона">
-    <h2 class="q-section-title">Фоновое участие — статистика</h2>
+    <div class="q-section-head">
+      <h2 class="q-section-title">Фоновое участие — статистика</h2>
+      <span class="q-badge" class:ok={ambientReported}>
+        {ambientReported ? "доступно" : !ambientContract ? "не поддерживается" : !hasCapability(state, "ambient") ? "не подключено" : "нет данных"}
+      </span>
+    </div>
     <div class="q-panel">
-      {#if !ambientReported}
+      {#if !ambientContract}
+        <p class="q-muted">Статистика фонового режима не поддерживается в этой версии ядра.</p>
+      {:else if !hasCapability(state, "ambient")}
         <p class="q-muted">
-          {capabilityReason(state, "ambient", "Эта версия ядра не показывает статистику фонового режима.")}
+          {capabilityReason(state, "ambient", "Статистика фонового режима пока не подключена.")}
         </p>
+      {:else if !ambientReported}
+        <p class="q-muted">Данных статистики пока нет.</p>
       {:else}
         <div class="q-spec-grid">
           <div class="q-spec-card">
@@ -228,11 +258,21 @@
   </section>
 
   <section class="q-section" aria-label="Тихие часы и фокус">
-    <h2 class="q-section-title">Тихие часы и фокус</h2>
+    <div class="q-section-head">
+      <h2 class="q-section-title">Тихие часы и фокус</h2>
+      <span class="q-badge" class:ok={quietSupported}>
+        {quietSupported ? "доступно" : quietCap ? "не подключено" : "не поддерживается"}
+      </span>
+    </div>
     <div class="q-panel">
       {#if !quietSupported}
         <p class="q-muted">
-          Расширенные индикаторы тихих часов, фокуса и созвонов появятся с <code>capabilities.quiet_hours</code> (поставка C). Базовые режимы DND и ночи доступны в разделе «Режимы».
+          {#if quietCap}
+            {capabilityReason(state, "quiet_hours", "Расширенные индикаторы тихих часов и фокуса пока не подключены.")}
+          {:else}
+            Расширенные индикаторы тихих часов, фокуса и созвонов не поддерживаются в этой версии ядра.
+          {/if}
+          Базовые режимы «Не беспокоить» и ночной паузы доступны в разделе «Режимы».
         </p>
       {:else}
         {@const qh = state?.quiet_hours || {}}
@@ -249,7 +289,9 @@
 
   {:else if category === "system"}
   <section class="q-section" aria-label="Оборудование и сеть">
-    <h2 class="q-section-title">Оборудование и сеть</h2>
+    <div class="q-section-head">
+      <h2 class="q-section-title">Оборудование и сеть</h2>
+    </div>
     <div class="q-spec-grid">
       <div class="q-spec-card">
         <div class="lbl">Устройство</div>
@@ -259,7 +301,7 @@
       <div class="q-spec-card">
         <div class="lbl">Версия YaJarvis</div>
         <div class="val">{state?.version ? `v${state.version}` : "—"}</div>
-        <div class="sub">{sp.mic_why || (sp.mic ? "Микрофон подключён" : "Нет микрофона")}</div>
+        <div class="sub">{sp.mic_why || (sp.mic === false ? "Нет микрофона" : sp.muted ? "Микрофон выкл." : "Микрофон подключён")}</div>
       </div>
       <div class="q-spec-card">
         <div class="lbl">Память RAM</div>
@@ -272,31 +314,52 @@
       </div>
       <div class="q-spec-card">
         <div class="lbl">Wi-Fi</div>
-        <div class="val">{sys.wifi_dbm ? `${sys.wifi_dbm} дБм` : "—"}</div>
-        <div class="sub">{sp.muted ? "Микрофон выкл." : "Активно"}</div>
+        <div class="val">{sys.wifi_dbm != null ? `${sys.wifi_dbm} дБм` : "—"}</div>
+        <div class="sub">{sys.wifi_dbm != null ? "Уровень сигнала" : "Нет данных"}</div>
       </div>
     </div>
   </section>
+
   <section class="q-section" aria-label="Обслуживание">
-    <h2 class="q-section-title">Обслуживание</h2>
-    <div class="preferences">
-      {#each maintenanceLinks as [label, href, ic, desc] (href)}
-        {@render preferenceRow(label, href, ic, desc)}
-      {/each}
-      <button type="button" class="q-card-link" onclick={openQuickFind}>
-        <span class="q-card-link-ic">{@html icon("search")}</span>
-        <span class="q-card-link-body">
-          <b>Поиск</b>
-          <small>Ctrl/Cmd + K</small>
-        </span>
-      </button>
-      <button type="button" class="q-card-link" onclick={logout}>
-        <span class="q-card-link-ic">{@html icon("x")}</span>
-        <span class="q-card-link-body">
-          <b>Выйти</b>
-          <small>Завершить сеанс панели</small>
-        </span>
-      </button>
+    <div class="q-section-head">
+      <h2 class="q-section-title">Обслуживание</h2>
+    </div>
+    <div class="q-panel q-pref-card">
+      <div class="preferences">
+        {#each maintenanceLinks as [label, href, ic, desc] (href)}
+          {@render preferenceRow(label, href, ic, desc)}
+        {/each}
+        <button type="button" class="q-card-link" onclick={openQuickFind}>
+          <span class="q-card-link-ic">{@html icon("search")}</span>
+          <span class="q-card-link-body">
+            <b>Поиск</b>
+            <small>Ctrl/Cmd + K</small>
+          </span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <section class="q-section" aria-label="Сброс и сеанс">
+    <div class="q-section-head">
+      <h2 class="q-section-title q-danger-title">Сброс и сеанс</h2>
+    </div>
+    <div class="q-panel q-danger-panel">
+      <div class="preferences">
+        {#each dangerLinks as [label, href, ic, desc] (href)}
+          <div class="pref-row pref-row-danger">
+            <a {href} title={label}>{@html icon(ic)}<span class="pref-t"><b>{label}</b><small>{desc}</small></span></a>
+            <PinButton {href} {label}/>
+          </div>
+        {/each}
+        <button type="button" class="q-card-link q-card-link-danger" onclick={logout}>
+          <span class="q-card-link-ic">{@html icon("x")}</span>
+          <span class="q-card-link-body">
+            <b>Выйти</b>
+            <small>Завершить сеанс панели</small>
+          </span>
+        </button>
+      </div>
     </div>
   </section>
 
@@ -307,19 +370,52 @@
         <button type="button" class="q-btn" onclick={fetchLogs} disabled={logLoading}>
           {logLoading ? "…" : "Обновить"}
         </button>
-        <button type="button" class="q-btn" onclick={copyLogs}>Копировать</button>
+        <button type="button" class="q-btn" onclick={copyLogs} disabled={!logText}>Копировать</button>
         <a class="q-btn" href="/logs">Все логи</a>
       </div>
     </div>
-    <pre class="q-log-viewer">{logText}</pre>
+    {#if logError}
+      <div class="q-panel">
+        <p class="q-small q-err-text" role="alert">Ошибка загрузки: {logError}</p>
+        <div class="q-section-actions">
+          <button type="button" class="q-btn" onclick={fetchLogs} disabled={logLoading}>Повторить</button>
+        </div>
+      </div>
+    {:else}
+      <pre class="q-log-viewer">{logText}</pre>
+    {/if}
   </section>
   {/if}
   </div>
 </div>
 
 <style>
-  .pref-row .pref-t {white-space:normal;display:grid;gap:2px;overflow-wrap:anywhere}
-  .pref-row .pref-t small {font-size:12px;color:var(--q-muted)}
-  .pref-row a {min-height:44px}
-  .pref-row :global(.pin-section) {opacity:1}
+  .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
+  .q-panel { background: var(--q-card); border-radius: 16px; }
+  .q-pref-card { padding: 8px 12px; gap: 0; }
+  .q-pref-card .preferences { display: grid; gap: 2px; }
+  .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
+  .q-mono { font-family: var(--q-mono); font-size: 12px; }
+  .q-btn { min-height: 36px; border-radius: 10px; }
+  .q-spec-card { background: var(--q-card); border-radius: 16px; padding: 14px 16px; }
+  .q-card-link { min-height: 48px; margin-top: 4px; border-radius: 10px; background: var(--q-elevated); border-color: var(--q-border); }
+  .q-card-link-body b { white-space: normal; overflow-wrap: anywhere; }
+  .q-card-link-body small { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+  .pref-row .pref-t { white-space: normal; display: grid; gap: 2px; overflow-wrap: anywhere; }
+  .pref-row .pref-t b { font-size: 14px; font-weight: 500; color: var(--q-text); }
+  .pref-row .pref-t small { font-size: 13px; line-height: 18px; color: var(--q-muted); }
+  .pref-row a { min-height: 44px; padding: 6px 8px; }
+  .pref-row a::after { inset: 0; }
+  .pref-row :global(.pin-section) { opacity: 1; min-width: 36px; min-height: 36px; }
+  .q-danger-title { color: var(--q-bad); }
+  .q-danger-panel { border-color: rgba(229, 72, 77, 0.28); padding: 8px 12px; gap: 0; }
+  .q-danger-panel .preferences { display: grid; gap: 6px; }
+  .pref-row-danger a .pref-t b, .q-card-link-danger b { color: var(--q-bad); }
+  .pref-row-danger a :global(.ic), .q-card-link-danger .q-card-link-ic { color: var(--q-bad); }
+  .q-card-link-danger { border-color: rgba(229, 72, 77, 0.28); background: rgba(229, 72, 77, 0.06); }
+  .q-card-link-danger:hover { background: rgba(229, 72, 77, 0.14); border-color: rgba(229, 72, 77, 0.45); }
+  @media (max-width: 650px) {
+    .q-btn, .q-chip { min-height: 44px; }
+    .pref-row :global(.pin-section) { min-width: 44px; min-height: 44px; }
+  }
 </style>

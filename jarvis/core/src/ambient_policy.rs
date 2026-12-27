@@ -1094,6 +1094,9 @@ pub struct AmbientPolicy {
     generation: u64,
     speech_epoch: u64,
     continuation: Option<ContinuationContext>,
+    /// Причина последнего автоотключения (например `BudgetExhausted`),
+    /// чтобы панель видела её и после отзыва гранта.
+    last_stop_reason: Option<PauseReason>,
 }
 
 impl Default for AmbientPolicy {
@@ -1131,6 +1134,7 @@ impl AmbientPolicy {
             generation: 1,
             speech_epoch: 1,
             continuation: None,
+            last_stop_reason: None,
         }
     }
 
@@ -1163,6 +1167,7 @@ impl AmbientPolicy {
     /// Явное включение временного разрешения владельцем (`POST /api/ambient/enable`).
     pub fn enable_grant(&mut self, req: EnableGrantRequest, now_ms: u64) -> Result<(), GrantError> {
         self.grant.enable(req, now_ms)?;
+        self.last_stop_reason = None;
         self.bump_generation();
         Ok(())
     }
@@ -1170,13 +1175,23 @@ impl AmbientPolicy {
     /// Немедленная остановка и отзыв (`POST /api/ambient/stop`, `fx-12`).
     pub fn stop_and_revoke(&mut self) {
         self.grant.revoke();
+        self.last_stop_reason = None;
         self.invalidate_continuation();
         self.bump_generation();
+    }
+
+    /// Сброс дневных счётчиков; снимает `BudgetExhausted`, но не включает фон сам.
+    pub fn reset_day(&mut self) {
+        self.budget.reset_day();
+        if self.last_stop_reason == Some(PauseReason::BudgetExhausted) {
+            self.last_stop_reason = None;
+        }
     }
 
     /// Восстановление состояния после перезапуска: фон выключен, `night_pause` сохраняется.
     pub fn reset_on_restart(&mut self) {
         self.grant.reset_on_restart();
+        self.last_stop_reason = None;
         self.silencers.reset_transient_on_restart();
         self.invalidate_continuation();
         self.bump_generation();
@@ -1275,7 +1290,9 @@ impl AmbientPolicy {
     /// запуском инструмента и первым аудиокадром.
     pub fn evaluate_gate(&self, stage: GateStage, now_ms: u64) -> GateOutcome {
         if !self.grant.enabled {
-            return GateOutcome::block(PauseReason::Disabled, true, false);
+            let reason = self.last_stop_reason.unwrap_or(PauseReason::Disabled);
+            let should_disable = reason == PauseReason::BudgetExhausted;
+            return GateOutcome::block(reason, true, should_disable);
         }
         if self.silencers.muted {
             return GateOutcome::block(PauseReason::MicMuted, true, false);
@@ -1511,6 +1528,7 @@ impl AmbientPolicy {
 
     pub fn enforce_budget_if_exhausted(&mut self, _now_ms: u64) -> bool {
         if self.budget.is_exhausted(&self.limits) {
+            self.last_stop_reason = Some(PauseReason::BudgetExhausted);
             self.grant.revoke();
             self.invalidate_continuation();
             self.bump_generation();
@@ -1608,6 +1626,8 @@ pub fn is_tool_allowed_for_audience(tool_name: &str, audience: Audience) -> bool
                 && !tool_name.contains("calendar")
                 && !tool_name.contains("contacts")
                 && !tool_name.contains("notes")
+                && !tool_name.contains("commitment")
+                && !tool_name.starts_with("private_")
         }
         Audience::Guest | Audience::Unknown => GUEST_ALLOWED_TOOLS.contains(&tool_name),
     }
@@ -2159,8 +2179,19 @@ mod tests {
         assert!(!p.grant.enabled);
         let out = p.evaluate_gate(GateStage::SendStt, NOW);
         assert!(!out.allowed);
-        // Budget exhaustion revoked grant; status before revoke showed BudgetExhausted.
-        assert_eq!(out.pause_reason, PauseReason::Disabled);
+        assert_eq!(out.pause_reason, PauseReason::BudgetExhausted);
+
+        let snap = p.status_snapshot(NOW);
+        assert!(!snap.enabled);
+        assert_eq!(snap.state, AmbientState::Disabled);
+        assert_eq!(snap.pause_reason, PauseReason::BudgetExhausted);
+
+        // Day reset clears BudgetExhausted reason without auto-enabling ambient.
+        p.reset_day();
+        let snap_after = p.status_snapshot(NOW);
+        assert!(!snap_after.enabled);
+        assert_eq!(snap_after.state, AmbientState::Disabled);
+        assert_eq!(snap_after.pause_reason, PauseReason::Disabled);
 
         // Direct budget check while grant is still enabled returns BudgetExhausted.
         let mut p2 = base_policy_enabled();

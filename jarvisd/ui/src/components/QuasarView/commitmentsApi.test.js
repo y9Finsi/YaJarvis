@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { activeCommitments, canViewCommitments, completeCommitment, draftPayload, newDraftIdentity,
-  proposeCommitment, confirmCommitment, cancelPendingCommitment, commitmentRouteGeneration } from "./commitmentsApi.js";
+  proposeCommitment, confirmCommitment, cancelPendingCommitment, commitmentRouteGeneration, draftReadbackMatches } from "./commitmentsApi.js";
 
 test("only owner-initiated commitment reads can show pending or active rows for the active profile", async (t) => {
   const state = { active: "fixture", capabilities: { commitments: { version: "1.0", available: true } } };
@@ -43,6 +43,8 @@ test("due offers appear only for a consented active owner row, with no reminder 
   const items = await activeCommitments(state);
   assert.deepEqual(items.filter(i => i.offerDue).map(i => i.id), ["due"]);
   assert.equal(Object.hasOwn(items[0], "last_sent_at_ms"), false);
+  assert.equal(items.find(i => i.id === "due").reminderConsent, true);
+  assert.equal(items.find(i => i.id === "unconsented").reminderConsent, false);
 });
 
 test("typed drafts are owner-scoped, contain a local civil deadline and cannot self-confirm", async (t) => {
@@ -134,4 +136,17 @@ test("complete sends an explicit owner-scoped mutation, never called for guests"
   assert.deepEqual({ ...mutation, event_id: null }, {
     action: "complete", id: "slides", expected_profile: "fixture", event_id: null,
   });
+});
+
+test("lost proposal ACK readback cannot erase a newly edited or replaced draft", () => {
+  const attempt = { id: "draft-1", goal: "Synthetic goal", dueLocal: "2027-02-01T18:00", timeZone: "UTC" };
+  const row = { id: attempt.id, goal: attempt.goal, status: "pending", timeZone: attempt.timeZone, reminderConsent: false };
+  assert.equal(draftReadbackMatches(attempt, { ...attempt }, [row]), true);
+  for (const edit of [{ goal: "new goal" }, { dueLocal: "2027-02-01T19:00" }, { timeZone: "Europe/Moscow" }, { id: "draft-2" }, { id: undefined }]) {
+    assert.equal(draftReadbackMatches(attempt, { ...attempt, ...edit }, [row]), false);
+  }
+  for (const item of [{ ...row, goal: "another" }, { ...row, status: "active" }, { ...row, reminderConsent: true }, { ...row, reminderConsent: undefined }, { ...row, timeZone: "Europe/Moscow" }]) {
+    assert.equal(draftReadbackMatches(attempt, attempt, [item]), false);
+  }
+  assert.equal(draftReadbackMatches(attempt, attempt, undefined), false);
 });

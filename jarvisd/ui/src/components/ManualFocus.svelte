@@ -39,7 +39,7 @@
     {/if}
     {#if active}
       {#if !inBar}
-        <p><b>Фокус включён.</b>{#if focus?.expires_at_ms} До {new Date(focus.expires_at_ms).toLocaleString("ru-RU")}.{/if}</p>
+        <p><b>Фокус включён.</b>{#if focus?.expires_at_ms}{" "}До {new Date(focus.expires_at_ms).toLocaleString("ru-RU")}.{/if}</p>
       {/if}
       <button type="button" class={inBar ? "q-btn" : "btn q-btn"} disabled={busy} onclick={() => toggle(false)}>Завершить фокус</button>
     {:else if !compact}

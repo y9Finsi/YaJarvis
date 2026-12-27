@@ -23,6 +23,23 @@
   let phrases = $state([]);
   let publicAck = $state(false);
   let selectedScope = $state("");
+  let testAck = $state(false);
+  let testBusy = $state(false);
+  let testPhrase = $state("");
+  let testMessage = $state("");
+  let testError = $state(false);
+  let testScope = $derived(JSON.stringify([approvalScope, snapshot?.grant_revision, snapshot?.approved_phrases, active]));
+  let reviewedTestScope = $state("");
+  let approvedTestPhrases = $derived(fixedPhrases.filter(p => snapshot?.approved_phrases?.includes(p.id)));
+  let canTest = $derived(cap?.test_audio === true && active && snapshot?.audible === true && canApproveAudio
+    && Number.isSafeInteger(snapshot?.grant_revision) && approvedTestPhrases.length > 0 && !focused);
+  $effect(() => {
+    reviewedTestScope = testScope;
+    testAck = false;
+    testPhrase = "";
+    testMessage = "";
+    testError = false;
+  });
   $effect(() => {
     selectedScope = approvalScope;
     phrases = [];
@@ -35,6 +52,39 @@
     voice_reply_recovered: "После сбоя снова получен голосовой ответ.",
   };
   let line = $derived(eventLabels[snapshot?.last_event?.kind] || "");
+  async function playTest() {
+    if (!canTest || testBusy || busy || !testAck || reviewedTestScope !== testScope ||
+        !approvedTestPhrases.some(p => p.id === testPhrase)) return;
+    const scope = testScope;
+    const chosen = testPhrase;
+    testAck = false; // every test click requires a new one-time acknowledgement
+    testBusy = true;
+    testMessage = "";
+    testError = false;
+    try {
+      const result = await api("POST", "/api/proactive/events/test", {
+        profile, engine, route_generation: audioScope.route_generation,
+        audience_generation: audioScope.audience_generation, grant_revision: snapshot.grant_revision,
+        catalog_revision: catalog.revision, phrase_id: chosen, consent_ack: true,
+      });
+      if (scope !== testScope) return;
+      if (result?.ok !== true || result?.diagnostic_only !== true) throw new Error("Тестовый вывод не подтверждён.");
+      const messages = {
+        local_output_completed: "Тест завершён локальным проигрывателем. Проверьте, прозвучала ли фраза на колонке.",
+        skipped: "Тест не прозвучал: допуск или свободный выход не подтверждён.",
+        interrupted: "Тест прерван.",
+        output_error: "Локальный вывод не подтвердил завершение теста.",
+      };
+      testMessage = messages[result.outcome] || "Результат теста неизвестен.";
+      testError = result.outcome === "output_error" || !Object.hasOwn(messages, result.outcome);
+    } catch (e) {
+      if (scope === testScope) {
+        testMessage = e.message || "Тест недоступен.";
+        testError = true;
+      }
+    } finally { testBusy = false; }
+  }
+
   async function toggle(enabled) {
     if (busy || (enabled && (focused || !supported || !profile || (phrases.length > 0 &&
         (!canApproveAudio || !publicAck || selectedScope !== approvalScope))))) return;
@@ -75,6 +125,30 @@
       {#if snapshot?.audible && !compact && Array.isArray(snapshot.approved_phrases)}
         <small>Разрешено: {fixedPhrases.filter(p => snapshot.approved_phrases.includes(p.id)).map(p => `«${p.text}»`).join(" ")}</small>
       {/if}
+      {#if !compact && canTest}
+        <fieldset class="f">
+          <legend>Тестовое уведомление</legend>
+          <p>Проверка одной разрешённой фразы, без изменения статуса сервиса. Общий лимит звука: не чаще раза в 10 минут и не более двух фраз в час.</p>
+          <label class="period"><span>Фраза</span>
+            <select class="q-input" bind:value={testPhrase} disabled={testBusy || busy} onchange={() => { testAck = false; testMessage = ""; testError = false; }}>
+              <option value="">Выберите точную фразу</option>
+              {#each approvedTestPhrases as item (item.id)}
+                <option value={item.id}>«{item.text}»</option>
+              {/each}
+            </select>
+          </label>
+          {#if testPhrase}
+            <label><input type="checkbox" bind:checked={testAck} disabled={testBusy || busy} />
+              <span>Все присутствующие предупреждены, что это тест, и согласны услышать выбранную фразу один раз.</span>
+            </label>
+          {/if}
+          <button type="button" class="btn q-btn" disabled={testBusy || busy || !testPhrase || !testAck} aria-busy={testBusy} onclick={playTest}>{testBusy ? "Проверяю вывод…" : "Воспроизвести тестовое уведомление"}</button>
+          {#if testMessage}
+            {#if testError}<p class="err" role="alert">{testMessage}</p>
+            {:else}<p role="status">{testMessage}</p>{/if}
+          {/if}
+        </fieldset>
+      {/if}
       <button type="button" class={inBar ? "q-btn" : "btn q-btn"} title={inBar ? line || "Фоновые события без микрофона" : undefined} disabled={busy} onclick={() => toggle(false)}>Остановить события</button>
     {:else if !compact}
       <label class="period"><span>Срок</span>
@@ -95,6 +169,7 @@
         {/if}
       {/if}
       <button type="button" class="btn q-btn" disabled={busy || focused || !profile || (phrases.length > 0 && !publicAck)} onclick={() => toggle(true)}>Разрешить отслеживание событий</button>
+      {#if focused}<small>Фокус активен. Завершите его, чтобы снова разрешить события.</small>{/if}
     {/if}
     {#if error}<p class="err" role="alert">{error}</p>{/if}
   </section>

@@ -7,20 +7,20 @@
   import { speaker } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
   import QuasarCommitments from "./QuasarCommitments.svelte";
-  import { capabilityReason, hasCapability } from "./ambientApi.js";
+  import { capabilityReason } from "./ambientApi.js";
+  import { optionalCapabilityStatus, canShowMacTasks } from "./optionalCapabilities.js";
 
   let { children } = $props();
   let updateCount = $derived($pluginUpdates.length);
   let tabs = $derived(extensionSectionTabs(updateCount));
   let category = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
-  let macCap = $derived($speaker?.capabilities?.mac);
-  let hasMac = $derived(hasCapability($speaker, "mac"));
-  let macVersionUnsupported = $derived(Boolean(macCap?.version && macCap.version !== "1.0"));
-  let macTasks = $derived($speaker?.audience === "owner_only" && Array.isArray($speaker?.mac?.tasks) ? $speaker.mac.tasks : []);
+  let macContract = $derived(optionalCapabilityStatus($speaker, "mac"));
+  let mayShowMac = $derived(canShowMacTasks($speaker));
+  let macTasks = $derived(mayShowMac && Array.isArray($speaker?.mac?.tasks) ? $speaker.mac.tasks : []);
   let macBadge = $derived.by(() => {
-    if (!macCap || macVersionUnsupported) return { text: "не поддерживается", cls: "" };
-    if (!hasMac) return { text: "не подключено", cls: "" };
-    if ($speaker?.audience !== "owner_only") return { text: "данные скрыты", cls: "warn" };
+    if (macContract === "unsupported") return { text: "не поддерживается", cls: "" };
+    if (macContract === "unavailable") return { text: "не подключено", cls: "" };
+    if (!mayShowMac) return { text: "данные скрыты", cls: "warn" };
     if (!macTasks.length) return { text: "нет задач", cls: "" };
     return { text: String(macTasks.length), cls: "ok" };
   });
@@ -129,11 +129,11 @@
       <span class="q-badge" class:ok={macBadge.cls === "ok"} class:warn={macBadge.cls === "warn"}>{macBadge.text}</span>
     </div>
     <div class="q-panel">
-      {#if !macCap || macVersionUnsupported}
+      {#if macContract === "unsupported"}
         <p class="q-muted">Управление задачами Mac не поддерживается в этой версии ядра.</p>
-      {:else if !hasMac}
+      {:else if macContract === "unavailable"}
         <p class="q-muted">{capabilityReason($speaker, "mac", "Интеграция с Mac пока не подключена.")}</p>
-      {:else if $speaker?.audience !== "owner_only"}
+      {:else if !mayShowMac}
         <p class="q-muted">Личные задачи скрыты в текущем режиме доступа.</p>
       {:else if !macTasks.length}
         <p class="q-muted">Активных задач Mac нет.</p>

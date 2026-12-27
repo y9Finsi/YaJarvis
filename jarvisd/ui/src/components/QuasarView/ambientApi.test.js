@@ -45,7 +45,11 @@ test("fx-15 old core without capabilities.ambient blocks all ambient calls", asy
 });
 
 test("enableAmbient rejects missing consent_ack and out-of-range TTL", async () => {
-  const state = { capabilities: { ambient: { available: true, version: "1.0" } }, stt_plugins: [{ id: "my-stt" }] };
+  const state = { active:"p1", profiles:[{id:"p1",engine:"test"}],
+    capabilities: { ambient: { available: true, version: "1.0", scope_bound_consent:true,
+      consent_scope:{profile:"p1",engine:"test",route_generation:1,audience_generation:2} } },
+    stt_plugins: [{ id: "my-stt", destination:"On device" }] };
+  const expected = { expected_profile:"p1",expected_engine:"test",route_generation:1,audience_generation:2,expected_stt_destination:"On device" };
   const rec = makeRecorder();
 
   await assert.rejects(() => enableAmbient(state, { ttl_minutes: 30, consent_ack: false, stt_provider: "local" }, rec.fn));
@@ -54,11 +58,18 @@ test("enableAmbient rejects missing consent_ack and out-of-range TTL", async () 
   await assert.rejects(() => enableAmbient(state, { ttl_minutes: 30, consent_ack: true, stt_provider: "" }, rec.fn));
   assert.equal(rec.calls.length, 0);
 
-  await enableAmbient(state, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt", extra: "ignored" }, rec.fn);
+  for (const input of [{}, {...expected,expected_profile:"p2"}, {...expected,expected_engine:"other"},
+    {...expected,route_generation:0}, {...expected,audience_generation:3}, {...expected,expected_stt_destination:"other"}]) {
+    await assert.rejects(() => enableAmbient(state, { ttl_minutes:60,consent_ack:true,stt_provider:"my-stt",...input },rec.fn));
+  }
+  await assert.rejects(() => enableAmbient({...state,ambient:{consent_scope:{...state.capabilities.ambient.consent_scope,route_generation:2}}},
+    {ttl_minutes:60,consent_ack:true,stt_provider:"my-stt",...expected},rec.fn));
+  assert.equal(rec.calls.length,0);
+  await enableAmbient(state, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt", ...expected, extra: "ignored" }, rec.fn);
   assert.equal(rec.calls.length, 1);
   assert.equal(rec.calls[0].method, "POST");
   assert.equal(rec.calls[0].url, "/api/ambient/enable");
-  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt" });
+  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt", ...expected });
 });
 
 test("stopAmbient sends POST /api/ambient/stop", async () => {
@@ -178,15 +189,17 @@ test("real shared transport sends X-Jarvis and uses same-origin credentials", as
 });
 
 test("silent pilot sends explicit opt-in via the declared local route only", async () => {
-  const pilot = { ...ready, capabilities: { ambient: {
-    available: true, version: "1.0", mode: "silent_pilot",
+  const pilot = { ...ready, active:"p1", profiles:[{id:"p1",engine:"test"}], capabilities: { ambient: {
+    available: true, version: "1.0", mode: "silent_pilot", scope_bound_consent:true,
+    consent_scope:{profile:"p1",engine:"test",route_generation:1,audience_generation:2},
     stt_providers: [{ id: "local-rnnt-test", name: "Test", destination: "On device" }],
   } }, stt_plugins: [{ id: "remote-test" }] };
   const rec = makeRecorder();
   assert.equal(isSilentPilot(pilot), true);
   await assert.rejects(() => enableAmbient(pilot, { ttl_minutes: 15, consent_ack: true, stt_provider: "remote-test" }, rec.fn));
-  await enableAmbient(pilot, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test" }, rec.fn);
-  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test", silent_pilot: true });
+  const expected = { expected_profile:"p1",expected_engine:"test",route_generation:1,audience_generation:2,expected_stt_destination:"On device" };
+  await enableAmbient(pilot, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test", ...expected }, rec.fn);
+  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test", ...expected, silent_pilot: true });
 });
 
 test("Vosk setup can be configured or cleared while recognition is unavailable; only an explicit settings PUT is sent", async (t) => {

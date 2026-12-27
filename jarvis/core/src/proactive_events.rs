@@ -125,6 +125,7 @@ struct AudioScope { route_generation: u64, audience_generation: u64 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Snapshot {
+    grant_revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_scope: Option<AudioScope>,
     enabled: bool,
@@ -136,7 +137,11 @@ pub(crate) struct Snapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TicketPurpose { Event, Test }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AudioTicket {
+    purpose: TicketPurpose,
     grant: u64,
     sequence: u64,
     kind: Kind,
@@ -157,11 +162,43 @@ impl AudioTicket {
     }
 }
 
+/// A diagnostic is an explicit one-time panel action for an already-approved
+/// exact local clip. There is no arbitrary phrase, provider, or event payload.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TestRequest {
+    profile: String,
+    engine: String,
+    route_generation: u64,
+    audience_generation: u64,
+    grant_revision: u64,
+    catalog_revision: String,
+    phrase_id: Kind,
+    consent_ack: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlaybackOutcome {
+    LocalOutputCompleted,
+    Skipped,
+    Interrupted,
+    OutputError,
+}
+
+#[derive(Clone, Copy)]
+struct TestSlot {
+    id: u64,
+    kind: Kind,
+    expires: Instant,
+}
+
 struct Grant {
     serial: u64,
     approved: u8,
     attempted: u64,
     playing_sequence: Option<u64>,
+    test_slot: Option<TestSlot>,
     audio_charged: bool,
     last_event_monotonic: Option<Instant>,
     profile: String,
@@ -180,6 +217,8 @@ struct Grant {
 pub(crate) struct Events {
     grant: Option<Grant>,
     serial: u64,
+    test_serial: u64,
+    last_test_attempt: Option<Instant>,
     spoken: VecDeque<Instant>,
 }
 
@@ -212,6 +251,7 @@ impl Events {
             approved,
             attempted: 0,
             playing_sequence: None,
+            test_slot: None,
             audio_charged: false,
             last_event_monotonic: None,
             profile: profile.to_owned(),
@@ -269,31 +309,72 @@ impl Events {
         if let Some(g) = self.grant.as_mut() {
             g.attempted = g.sequence;
             g.playing_sequence = None;
+            g.test_slot = None;
         }
+    }
+
+    fn rate_available(&mut self, now: Instant) -> bool {
+        self.spoken.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(3600));
+        self.spoken.len() < 2
+            && self.spoken.back().is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_secs(600))
+    }
+
+    /// Reserve a single diagnostic clip without manufacturing a runtime event.
+    /// The ordinary limiter is shared with real notifications; no bypass.
+    pub fn take_test_audio(&mut self, req: &TestRequest, now: Instant) -> Result<AudioTicket, &'static str> {
+        if !req.consent_ack || req.catalog_revision != audio_catalog().revision {
+            return Err("Подтвердите выбранную тестовую фразу по текущему каталогу.");
+        }
+        let rate_available = self.rate_available(now);
+        let Some(g) = self.grant.as_mut() else { return Err("Голосовые уведомления не разрешены."); };
+        if now >= g.expires || req.grant_revision != g.serial
+            || req.profile != g.profile || req.engine != g.engine
+            || req.route_generation != g.route_generation || req.audience_generation != g.audience_generation
+            || g.approved & req.phrase_id.bit() == 0
+        {
+            return Err("Эта фраза не разрешена в текущем профиле и аудитории.");
+        }
+        if g.test_slot.is_some() || g.playing_sequence.is_some() {
+            return Err("Уже есть голосовое уведомление. Тест не поставлен в очередь.");
+        }
+        if !rate_available {
+            return Err("Общий лимит голосовых уведомлений: 10 минут между фразами, не более двух в час.");
+        }
+        if self.last_test_attempt.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(30)) {
+            return Err("Повторить попытку теста можно через 30 секунд.");
+        }
+        self.last_test_attempt = Some(now);
+        self.test_serial = self.test_serial.checked_add(1).ok_or("Тестовый слот недоступен.")?;
+        let id = self.test_serial;
+        g.test_slot = Some(TestSlot { id, kind:req.phrase_id, expires:now + Duration::from_secs(5) });
+        g.audio_charged = false;
+        Ok(AudioTicket { purpose: TicketPurpose::Test, grant:g.serial, sequence:id, kind:req.phrase_id })
     }
 
     /// Single-slot, one attempt per event, no stale speech replay after pauses.
     /// Rate history survives re-grants during this process; charge only first PCM.
     pub fn take_audio(&mut self, now: Instant) -> Option<AudioTicket> {
-        self.spoken.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(3600));
+        let rate_available = self.rate_available(now);
         let g = self.grant.as_mut()?;
         let event = g.last_event?;
-        if now >= g.expires || g.attempted >= event.sequence { return None; }
+        if now >= g.expires || g.attempted >= event.sequence || g.test_slot.is_some() || g.playing_sequence.is_some() { return None; }
         g.attempted = event.sequence;
-        if g.approved & event.kind.bit() == 0 || self.spoken.len() >= 2
-            || self.spoken.back().is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(600))
+        if g.approved & event.kind.bit() == 0 || !rate_available
             || g.last_event_monotonic.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(15))
         { return None; }
         g.playing_sequence = Some(event.sequence);
         g.audio_charged = false;
-        Some(AudioTicket { grant: g.serial, sequence: event.sequence, kind: event.kind })
+        Some(AudioTicket { purpose: TicketPurpose::Event, grant: g.serial, sequence: event.sequence, kind: event.kind })
     }
 
     pub fn audio_current(&self, ticket: AudioTicket, now: Instant) -> bool {
         self.grant.as_ref().is_some_and(|g| g.approved & ticket.kind.bit() != 0 && g.serial == ticket.grant
-            && g.sequence == ticket.sequence && g.playing_sequence == Some(ticket.sequence)
-            && now < g.expires
-            && g.last_event_monotonic.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(15)))
+            && now < g.expires && match ticket.purpose {
+                TicketPurpose::Event => g.sequence == ticket.sequence && g.playing_sequence == Some(ticket.sequence)
+                    && g.last_event_monotonic.is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(15)),
+                TicketPurpose::Test => g.test_slot.is_some_and(|test|
+                    test.id == ticket.sequence && test.kind == ticket.kind && now < test.expires),
+            })
     }
 
     pub fn charge_audio(&mut self, ticket: AudioTicket, now: Instant) {
@@ -306,13 +387,22 @@ impl Events {
     }
 
     pub fn finish_audio(&mut self, ticket: AudioTicket) {
-        if let Some(g) = self.grant.as_mut() && g.serial == ticket.grant && g.playing_sequence == Some(ticket.sequence) {
-            g.playing_sequence = None;
+        if let Some(g) = self.grant.as_mut() && g.serial == ticket.grant {
+            match ticket.purpose {
+                TicketPurpose::Event if g.playing_sequence == Some(ticket.sequence) => {
+                    g.playing_sequence = None;
+                },
+                TicketPurpose::Test if g.test_slot.is_some_and(|test| test.id == ticket.sequence) => {
+                    g.test_slot = None;
+                },
+                _ => {}
+            }
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            grant_revision: self.grant.as_ref().map(|g| g.serial),
             audio_scope: None,
             enabled: self.enabled(),
             audible: self.grant.as_ref().is_some_and(|g| g.approved != 0),
@@ -348,7 +438,7 @@ mod tests {
         assert_eq!(wire["phrases"][0]["id"], "local_provider_unavailable");
         assert_eq!(wire["phrases"][0]["text"], "Голосовой сервис пока недоступен.");
         for kind in KINDS {
-            assert!(AudioTicket { grant: 0, sequence: 0, kind }.samples().is_some());
+            assert!(AudioTicket { purpose: TicketPurpose::Event, grant: 0, sequence: 0, kind }.samples().is_some());
         }
     }
 
@@ -378,6 +468,78 @@ mod tests {
         events.clear();
         assert!(!events.audio_current(allowed, now));
     }
+    fn test_request(kind: Kind, grant_revision: u64) -> TestRequest {
+        TestRequest { profile:"p1".into(), engine:"engine".into(), route_generation:0,
+            audience_generation:0, grant_revision, catalog_revision:audio_catalog().revision.clone(),
+            phrase_id:kind, consent_ack:true }
+    }
+
+    #[test]
+    fn diagnostic_requires_exact_active_audible_scope_and_never_creates_event() {
+        let now = Instant::now();
+        let kind = Kind::VoiceReplyFailed;
+        let mut events = Events::default();
+        assert!(events.take_test_audio(&test_request(kind, 1), now).is_err());
+        events.enable("p1", "engine", 0, 0, true, 30, now, 0, None).unwrap();
+        assert!(events.take_test_audio(&test_request(kind, 1), now).is_err());
+        events.clear();
+        events.enable("p1", "engine", 0, 0, true, 30, now, 0, Some(approval(vec![kind]))).unwrap();
+        events.runtime(true, now, 1); // Establish baseline, not a notification.
+        let req = test_request(kind, 2);
+        for bad in [
+            TestRequest { consent_ack:false, ..test_request(kind, 2) },
+            TestRequest { catalog_revision:"stale".into(), ..test_request(kind, 2) },
+            TestRequest { profile:"other".into(), ..test_request(kind, 2) },
+            TestRequest { engine:"other".into(), ..test_request(kind, 2) },
+            TestRequest { route_generation:1, ..test_request(kind, 2) },
+            TestRequest { audience_generation:1, ..test_request(kind, 2) },
+            TestRequest { grant_revision:1, ..test_request(kind, 2) },
+            test_request(Kind::VoiceReplyRecovered, 2),
+        ] { assert!(events.take_test_audio(&bad, now).is_err()); }
+        let ticket = events.take_test_audio(&req, now).unwrap();
+        assert_eq!(ticket.purpose, TicketPurpose::Test);
+        assert!(ticket.samples().is_some()); // only reads the embedded exact asset
+        assert!(events.audio_current(ticket, now));
+        assert!(events.snapshot().last_event.is_none());
+        assert_eq!(events.snapshot().local_runtime_ready, Some(true));
+        assert!(events.take_test_audio(&req, now).is_err(), "single slot, no queue");
+        events.finish_audio(ticket);
+        assert!(!events.audio_current(ticket, now));
+        assert!(events.take_test_audio(&req, now + Duration::from_secs(29)).is_err());
+        let next = events.take_test_audio(&req, now + Duration::from_secs(30)).unwrap();
+        assert!(!events.audio_current(next, now + Duration::from_secs(35)), "preview expires before late playback");
+        events.finish_audio(next);
+        assert!(events.snapshot().last_event.is_none());
+        assert!(events.spoken.is_empty(), "reservation is not proof of actual sound");
+    }
+
+    #[test]
+    fn diagnostic_and_event_share_rate_budget_and_cancellation_invalidates_old_lease() {
+        let now = Instant::now();
+        let kind = Kind::VoiceReplyFailed;
+        let mut events = Events::default();
+        events.enable("p1","engine",0,0,true,120,now,0,Some(approval(vec![kind]))).unwrap();
+        let req = test_request(kind, 1);
+        let test = events.take_test_audio(&req, now).unwrap();
+        events.voice("p1", "engine", false, now, 1);
+        assert!(events.take_audio(now).is_none(), "test occupies the same output slot");
+        events.charge_audio(test, now);
+        events.charge_audio(test, now);
+        assert_eq!(events.spoken.len(), 1);
+        events.finish_audio(test);
+        assert!(events.take_audio(now).is_none(), "diagnostic cannot bypass the actual notification limiter");
+        assert!(events.take_test_audio(&req, now + Duration::from_secs(599)).is_err());
+        let test2 = events.take_test_audio(&req, now + Duration::from_secs(600)).unwrap();
+        events.cancel_audio();
+        assert!(!events.audio_current(test2, now + Duration::from_secs(600)));
+        events.clear();
+        events.enable("p1","engine",0,0,true,120,now,0,Some(approval(vec![kind]))).unwrap();
+        assert!(events.take_test_audio(&req, now + Duration::from_secs(700)).is_err(), "another grant cannot use an old test click");
+        let test3 = events.take_test_audio(&test_request(kind,2), now + Duration::from_secs(700)).unwrap();
+        events.synchronize("p1","engine",0,1,false,now + Duration::from_secs(701));
+        assert!(!events.audio_current(test3, now + Duration::from_secs(701)));
+    }
+
     #[test]
     fn old_route_or_audience_approval_cannot_activate_new_audible_grant() {
         let now = Instant::now();

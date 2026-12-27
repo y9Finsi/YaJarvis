@@ -1,19 +1,47 @@
 //! Current foreground session only. No PCM, timestamps, transcript, identity
 //! or per-frame history is retained. The API publishes numeric aggregates only.
 
+use std::time::{Duration, Instant};
+
+pub(crate) const TTL: Duration = Duration::from_secs(90);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Key {
-    pub epoch: u64,
-    pub session: usize, // process-local identity; never serialized
+pub(crate) struct Setup {
+    pub route_generation: u64,
     pub gain_db: i64,
     pub boost_db: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub epoch: u64,
+    pub session: usize, // process-local identity; never serialized
+    pub route_generation: u64,
+    pub gain_db: i64,
+    pub boost_db: i64,
+}
+
+impl Key {
+    fn setup(self) -> Setup {
+        Setup {
+            route_generation: self.route_generation,
+            gain_db: self.gain_db,
+            boost_db: self.boost_db,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Probe {
-    Inactive,
-    Busy, // lock contention: don't treat this as session termination
-    Active { key: Key, sampling: bool },
+    Inactive, // explicit stop, mute, private mode, another profile
+    Busy,     // lock contention: don't treat this as session termination
+    Idle(Setup),
+    Waiting(Setup), // ordinary dialogue opening; must not arm mid-opening
+    Active {
+        key: Key,
+        sampling: bool,
+        turn_done: bool,
+    },
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -90,8 +118,17 @@ pub(crate) enum Advice {
     NoCompressionEvidence,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Armed,
+    Sampling,
+    Ready,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
+    pub state: State,
+    pub remaining_ms: u64,
     pub gain_db: i64,
     pub boost_db: i64,
     pub sampling: bool,
@@ -99,9 +136,14 @@ pub(crate) struct Snapshot {
     pub advice: Advice,
 }
 
+/// One explicit consent, next ordinary selected session, no renewal. Only a
+/// bounded aggregate is held; the time field is a single expiry, not a history.
 #[derive(Default)]
 pub(crate) struct Tracker {
+    setup: Option<Setup>,
+    deadline: Option<Instant>,
     key: Option<Key>,
+    ready: bool,
     stages: Stages,
 }
 
@@ -110,37 +152,83 @@ impl Tracker {
         *self = Self::default();
     }
 
-    fn sync(&mut self, probe: Probe) -> Option<(Key, bool)> {
+    pub(crate) fn engaged(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear();
+        }
+        self.deadline.is_some()
+    }
+
+    pub(crate) fn arm(&mut self, probe: Probe, now: Instant) -> Result<(), &'static str> {
+        if self.engaged(now) {
+            return Err("Сначала завершите предыдущее измерение.");
+        }
+        let Probe::Idle(setup) = probe else {
+            return Err(
+                "Измерение можно включить только до нового разговора Gemini Live + Bio, с включенным микрофоном и вне приватного режима.",
+            );
+        };
+        self.setup = Some(setup);
+        self.deadline = Some(now + TTL);
+        Ok(())
+    }
+
+    fn sync(&mut self, probe: Probe, now: Instant) -> Option<(Setup, bool)> {
+        if !self.engaged(now) {
+            return None;
+        }
+        let setup = self.setup?;
         match probe {
             Probe::Inactive => {
                 self.clear();
                 None
             }
             Probe::Busy => None,
-            Probe::Active { key, sampling } => {
-                if self.key != Some(key) {
+            Probe::Idle(current) | Probe::Waiting(current) => {
+                if current != setup {
                     self.clear();
-                    self.key = Some(key);
+                    return None;
                 }
-                Some((key, sampling))
+                // Natural end of the claimed dialogue may precede the panel's
+                // read. Preserve only its aggregates, never resume sampling.
+                if self.key.is_some() {
+                    self.ready = true;
+                }
+                Some((setup, false))
+            }
+            Probe::Active {
+                key,
+                sampling,
+                turn_done,
+            } => {
+                if key.setup() != setup || self.key.is_some_and(|old| old != key) {
+                    self.clear(); // profile/route/gain/session changed
+                    return None;
+                }
+                self.key = Some(key);
+                if turn_done {
+                    self.ready = true;
+                }
+                Some((setup, sampling && !self.ready))
             }
         }
     }
 
-    pub(crate) fn ticket(&mut self, probe: Probe) -> Option<Key> {
-        self.sync(probe)
-            .and_then(|(key, sampling)| sampling.then_some(key))
+    pub(crate) fn ticket(&mut self, probe: Probe, now: Instant) -> Option<Key> {
+        self.sync(probe, now)
+            .and_then(|(_, sampling)| if sampling { self.key } else { None })
     }
 
     pub(crate) fn record_gain(
         &mut self,
         probe: Probe,
+        now: Instant,
         expected: Key,
         gain: i64,
         before: Levels,
         after: Levels,
     ) {
-        if self.ticket(probe) == Some(expected) && expected.gain_db == gain {
+        if self.ticket(probe, now) == Some(expected) && expected.gain_db == gain {
             self.stages.vqe_input.merge(before);
             self.stages.global_gain_output.merge(after);
         }
@@ -149,29 +237,38 @@ impl Tracker {
     pub(crate) fn record_boost(
         &mut self,
         probe: Probe,
+        now: Instant,
         expected: Key,
         boost: i64,
         before: Levels,
         after: Levels,
     ) {
-        if self.ticket(probe) == Some(expected) && expected.boost_db == boost {
+        if self.ticket(probe, now) == Some(expected) && expected.boost_db == boost {
             self.stages.aec_output.merge(before);
             self.stages.provider_input.merge(after);
         }
     }
 
-    pub(crate) fn snapshot(&mut self, probe: Probe) -> Option<Snapshot> {
-        let (key, sampling) = self.sync(probe)?;
+    pub(crate) fn snapshot(&mut self, probe: Probe, now: Instant) -> Option<Snapshot> {
+        let (setup, sampling) = self.sync(probe, now)?;
         Some(Snapshot {
-            gain_db: key.gain_db,
-            boost_db: key.boost_db,
+            state: if self.ready {
+                State::Ready
+            } else if self.key.is_some() {
+                State::Sampling
+            } else {
+                State::Armed
+            },
+            remaining_ms: self.deadline?.saturating_duration_since(now).as_millis() as u64,
+            gain_db: setup.gain_db,
+            boost_db: setup.boost_db,
             sampling,
             stages: self.stages,
-            advice: self.advice(key),
+            advice: self.advice(setup),
         })
     }
 
-    fn advice(&self, key: Key) -> Advice {
+    fn advice(&self, key: Setup) -> Advice {
         let s = self.stages;
         // Need listening-time PCM and adequate signal evidence at both ends.
         // Energy is NOT proof a human spoke; recommendations need a deliberate
@@ -203,15 +300,24 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn active(epoch: u64, gain_db: i64, boost_db: i64, sampling: bool) -> Probe {
+    fn setup(route_generation: u64, gain_db: i64, boost_db: i64) -> Setup {
+        Setup {
+            route_generation,
+            gain_db,
+            boost_db,
+        }
+    }
+    fn active(epoch: u64, setup: Setup, sampling: bool, turn_done: bool) -> Probe {
         Probe::Active {
             key: Key {
                 epoch,
                 session: 8,
-                gain_db,
-                boost_db,
+                route_generation: setup.route_generation,
+                gain_db: setup.gain_db,
+                boost_db: setup.boost_db,
             },
             sampling,
+            turn_done,
         }
     }
     fn levels(sample: i16, count: usize) -> Levels {
@@ -234,41 +340,98 @@ mod tests {
     }
 
     #[test]
-    fn clears_when_inactive_and_does_not_admit_late_samples_or_new_gain() {
+    fn no_opt_in_no_capture_and_no_mid_conversation_consent() {
+        let now = Instant::now();
+        let s = setup(1, 12, 10);
+        let p = active(1, s, true, false);
         let mut t = Tracker::default();
-        assert!(t.ticket(Probe::Inactive).is_none());
-        let p = active(1, 12, 10, true);
-        let k = t.ticket(p).unwrap();
-        t.record_gain(p, k, 12, levels(100, 160), levels(398, 160));
-        assert_eq!(t.snapshot(p).unwrap().stages.vqe_input.samples, 160);
-        assert!(t.snapshot(Probe::Busy).is_none());
-        assert_eq!(t.snapshot(p).unwrap().stages.vqe_input.samples, 160);
-        assert!(t.snapshot(Probe::Inactive).is_none());
-        assert!(t.key.is_none());
-        t.record_gain(Probe::Inactive, k, 12, levels(123, 160), levels(398, 160));
-        assert!(t.key.is_none());
-        let p2 = active(2, 12, 10, true);
-        t.record_gain(p2, k, 12, levels(123, 160), levels(398, 160));
-        assert_eq!(t.snapshot(p2).unwrap().stages.vqe_input.samples, 0);
-        let k2 = t.ticket(p2).unwrap();
-        let p3 = active(2, 15, 10, true);
-        t.record_gain(p3, k2, 15, levels(123, 160), levels(692, 160));
-        assert_eq!(t.snapshot(p3).unwrap().stages.vqe_input.samples, 0);
+        assert!(t.ticket(p, now).is_none());
+        assert!(t.snapshot(p, now).is_none());
+        assert!(t.arm(p, now).is_err());
+        assert!(t.arm(Probe::Waiting(s), now).is_err());
+        assert!(t.arm(Probe::Inactive, now).is_err());
+        t.arm(Probe::Idle(s), now).unwrap();
+        let snap = t.snapshot(Probe::Idle(s), now).unwrap();
+        assert_eq!(snap.state, State::Armed);
+        assert_eq!(snap.remaining_ms, 90000);
+        assert_eq!(snap.stages.vqe_input.samples, 0);
+        assert!(t.arm(Probe::Idle(s), now).is_err());
+        assert!(t.ticket(Probe::Idle(s), now).is_none());
     }
 
     #[test]
-    fn playback_is_not_sampled_but_snapshot_remains_while_this_session_is_active() {
+    fn one_turn_ready_does_not_resume_and_natural_end_retains_aggregate_until_ack() {
+        let now = Instant::now();
+        let s = setup(1, 12, 10);
+        let p = active(1, s, true, false);
         let mut t = Tracker::default();
-        let p = active(1, 12, 10, true);
-        let paused = active(1, 12, 10, false);
-        let k = t.ticket(p).unwrap();
-        t.record_gain(p, k, 12, levels(300, 160), levels(1000, 160));
-        assert!(t.ticket(paused).is_none());
-        t.record_gain(paused, k, 12, levels(32000, 160), levels(32745, 160));
-        let before = t.snapshot(paused).unwrap();
-        assert!(!before.sampling);
-        assert_eq!(before.stages.global_gain_output.peak, 1000);
-        assert_eq!(before.stages.global_gain_output.samples, 160);
+        t.arm(Probe::Idle(s), now).unwrap();
+        let k = t.ticket(p, now).unwrap();
+        t.record_gain(p, now, k, 12, levels(100, 160), levels(398, 160));
+        assert_eq!(t.snapshot(p, now).unwrap().state, State::Sampling);
+        let reply = active(1, s, false, true);
+        assert!(t.ticket(reply, now).is_none());
+        assert_eq!(t.snapshot(reply, now).unwrap().state, State::Ready);
+        t.record_gain(p, now, k, 12, levels(30000, 160), levels(32745, 160));
+        let snap = t.snapshot(Probe::Idle(s), now).unwrap();
+        assert_eq!(snap.stages.vqe_input.samples, 160);
+        assert_eq!(snap.stages.global_gain_output.peak, 398);
+        assert_eq!(snap.state, State::Ready);
+        t.clear(); // explicit user acknowledgement
+        assert!(t.snapshot(Probe::Idle(s), now).is_none());
+    }
+
+    #[test]
+    fn expiry_profile_switch_gain_change_stop_mute_and_new_session_clear() {
+        let now = Instant::now();
+        let s = setup(1, 12, 10);
+        let p = active(1, s, true, false);
+        for invalid in [
+            Probe::Inactive,
+            Probe::Idle(setup(2, 12, 10)),
+            Probe::Idle(setup(1, 9, 10)),
+            active(2, s, true, false),
+        ] {
+            let mut t = Tracker::default();
+            t.arm(Probe::Idle(s), now).unwrap();
+            let k = t.ticket(p, now).unwrap();
+            t.record_gain(p, now, k, 12, levels(100, 160), levels(398, 160));
+            assert!(t.snapshot(invalid, now).is_none());
+            assert!(t.snapshot(p, now).is_none());
+        }
+        let mut t = Tracker::default();
+        t.arm(Probe::Idle(s), now).unwrap();
+        assert!(t.engaged(now + TTL - Duration::from_millis(1)));
+        assert_eq!(
+            t.snapshot(Probe::Idle(s), now + TTL - Duration::from_millis(1))
+                .unwrap()
+                .remaining_ms,
+            1
+        );
+        assert!(!t.engaged(now + TTL));
+        assert!(t.snapshot(p, now + TTL).is_none());
+    }
+
+    #[test]
+    fn stale_samples_contended_and_playback_do_not_create_new_measurement() {
+        let now = Instant::now();
+        let s = setup(1, 12, 10);
+        let p = active(1, s, true, false);
+        let paused = active(1, s, false, false);
+        let mut t = Tracker::default();
+        t.arm(Probe::Idle(s), now).unwrap();
+        let k = t.ticket(p, now).unwrap();
+        t.record_gain(p, now, k, 12, levels(300, 160), levels(1000, 160));
+        assert!(t.snapshot(Probe::Busy, now).is_none());
+        assert!(t.ticket(paused, now).is_none());
+        t.record_gain(paused, now, k, 12, levels(32000, 160), levels(32745, 160));
+        assert_eq!(
+            t.snapshot(p, now).unwrap().stages.global_gain_output.peak,
+            1000
+        );
+        t.clear();
+        t.record_gain(p, now, k, 12, levels(123, 160), levels(398, 160));
+        assert!(t.snapshot(p, now).is_none());
     }
 
     fn measured(
@@ -279,12 +442,22 @@ mod tests {
         gain_db: i64,
         boost_db: i64,
     ) -> Snapshot {
+        let now = Instant::now();
+        let s = setup(1, gain_db, boost_db);
         let mut t = Tracker::default();
-        let p = active(9, gain_db, boost_db, true);
-        let key = t.ticket(p).unwrap();
-        t.record_gain(p, key, gain_db, levels(raw, 32000), levels(gain, 32000));
-        t.record_boost(p, key, boost_db, levels(clean, 32000), levels(boost, 32000));
-        t.snapshot(p).unwrap()
+        t.arm(Probe::Idle(s), now).unwrap();
+        let p = active(1, s, true, false);
+        let k = t.ticket(p, now).unwrap();
+        t.record_gain(p, now, k, gain_db, levels(raw, 32000), levels(gain, 32000));
+        t.record_boost(
+            p,
+            now,
+            k,
+            boost_db,
+            levels(clean, 32000),
+            levels(boost, 32000),
+        );
+        t.snapshot(active(1, s, false, true), now).unwrap()
     }
 
     #[test]

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, icon } from "#helpers/core.js";
-  import { readInitialAudio, readVqeStatus, readVoiceInput, measurement, amplitudeMeasurement, gainMeasurement } from "./speechQuality.js";
+  import { readInitialAudio, readVqeStatus, readSpeechHardware, readCalibrationAction, calibrationErrorMessage, measurement, amplitudeMeasurement, gainMeasurement } from "./speechQuality.js";
 
   let audio = $state(null);
   let vqe = $state(null);
@@ -12,6 +12,18 @@
   let loading = $state(true);
   let controller;
 
+  let calibrationCap = $state(null);
+  let calibration = $state(null);
+  let uncertain = $state(false);
+  let consent = $state(false);
+  let calibrationNotice = $state("");
+  let action = $state("");
+  let actionController;
+  let calibrationTimer;
+  const canClear = $derived(Boolean(calibrationCap && (calibration || uncertain)));
+  const canStart = $derived(Boolean(calibrationCap?.available && calibrationCap.canArm &&
+    !calibration && !uncertain && !loading && !action && consent));
+
   const latest = $derived([
     ["До активации · накоплено", audio?.last?.prerollMs],
     ["До активации · передано", audio?.last?.prerollFedMs],
@@ -21,11 +33,100 @@
     ["После активации · отброшено", audio?.last?.droppedHoldMs],
   ]);
 
-  async function refresh() {
-    if (controller) return;
+  function disableArm() {
+    if (calibrationCap) calibrationCap = { ...calibrationCap, canArm: false };
+  }
+
+  function cancelExpiry() {
+    clearTimeout(calibrationTimer);
+    calibrationTimer = undefined;
+  }
+
+  function setCalibration(state, requestedAt) {
+    cancelExpiry();
+    calibration = state;
+    if (state?.remainingMs == null) return;
+    // Local expiry only: do not contact the device. Subtract the entire
+    // request duration conservatively; the server remains authoritative.
+    const delay = Math.max(0, state.remainingMs - (performance.now() - requestedAt));
+    calibrationTimer = setTimeout(() => {
+      calibration = null;
+      uncertain = false;
+      voice = null;
+      consent = false;
+      disableArm();
+      calibrationNotice = "Срок измерения истёк. Обновите статус для нового замера.";
+    }, delay);
+  }
+
+  function acceptHardware(next, requestedAt) {
+    const wasActive = Boolean(calibration || uncertain);
+    calibrationCap = next.capability;
+    voice = next.voice;
+    setCalibration(next.state, requestedAt);
+    // Null may also be a transient lock contention. Never repeat an arm
+    // until the backend actually reports eligibility again.
+    uncertain = Boolean(calibrationCap && !next.state && wasActive && !calibrationCap.canArm);
+    calibrationNotice = uncertain
+      ? "Состояние измерения не подтверждено. Обновите статус или очистите измерение."
+      : "";
+    if (!calibrationCap) {
+      cancelExpiry();
+      calibration = null; // older core fallback
+      uncertain = false;
+    }
+  }
+
+  async function changeCalibration(clearing = false) {
+    if (action || (clearing ? !canClear : !canStart)) return;
+    // Revocation must remain possible while the read request is pending.
+    if (controller) {
+      controller.abort();
+      controller = undefined;
+      loading = false;
+    }
     const request = new AbortController();
+    const requestedAt = performance.now();
+    actionController = request;
+    action = clearing ? "clear" : "start";
+    calibrationNotice = "";
+    consent = false; // every new arm requires a new user choice
+    disableArm();
+    try {
+      const result = await api(clearing ? "DELETE" : "POST", "/api/logs/voice-calibration",
+        clearing ? undefined : { consent_ack: true }, { signal: request.signal });
+      if (request.signal.aborted) return;
+      const next = readCalibrationAction(result);
+      if (!next || clearing && !next.cleared) throw new Error("Unconfirmed calibration state");
+      voice = next.voice;
+      voiceError = false;
+      setCalibration(next.state, requestedAt);
+      uncertain = !clearing && !next.state;
+      calibrationNotice = clearing ? "Измерение и его показатели очищены. Обновите статус перед новым замером."
+        : uncertain ? "Запуск запрошен, но состояние не подтверждено. Обновите статус или очистите измерение." : "";
+    } catch (error) {
+      if (request.signal.aborted) return;
+      const definiteRejection = !clearing && [400, 403, 409].includes(error.status);
+      cancelExpiry();
+      calibration = null;
+      voice = null;
+      uncertain = !definiteRejection;
+      calibrationNotice = calibrationErrorMessage(error.status, clearing);
+    } finally {
+      if (actionController === request) {
+        actionController = undefined;
+        action = "";
+      }
+    }
+  }
+
+  async function refresh() {
+    if (controller || action) return;
+    const request = new AbortController();
+    const requestedAt = performance.now();
     controller = request;
     loading = true;
+    consent = false;
     audioError = false;
     vqeError = false;
     voiceError = false;
@@ -40,15 +141,25 @@
       const results = await Promise.allSettled([
         api("GET", "/api/state", undefined, { signal }).then(readInitialAudio),
         api("GET", "/api/hw/vqe", undefined, { signal }).then(readVqeStatus),
-        api("GET", "/api/logs/hardware", undefined, { signal }).then(readVoiceInput),
+        api("GET", "/api/logs/hardware", undefined, { signal }).then(readSpeechHardware),
       ]);
       if (signal.aborted) return;
       audio = results[0].status === "fulfilled" ? results[0].value : null;
       vqe = results[1].status === "fulfilled" ? results[1].value : null;
       audioError = results[0].status === "rejected";
       vqeError = results[1].status === "rejected";
-      voice = results[2].status === "fulfilled" ? results[2].value : null;
       voiceError = results[2].status === "rejected";
+      if (!voiceError) {
+        acceptHardware(results[2].value, requestedAt);
+      } else {
+        const wasActive = Boolean(calibration || uncertain);
+        cancelExpiry();
+        calibration = null;
+        voice = null;
+        uncertain = wasActive;
+        disableArm();
+        if (calibrationCap) calibrationNotice = "Не удалось обновить состояние измерения.";
+      }
     } finally {
       if (controller === request) {
         controller = undefined;
@@ -59,7 +170,11 @@
 
   onMount(() => {
     void refresh();
-    return () => controller?.abort();
+    return () => {
+      controller?.abort();
+      actionController?.abort();
+      cancelExpiry();
+    };
   });
 </script>
 
@@ -69,10 +184,52 @@
       <h2 id="speech-quality-title">Качество речи</h2>
       <p class="quality-muted">Передача начала фразы и состояние захвата. Не оценка точности распознавания.</p>
     </div>
-    <button class="btn q-btn" type="button" disabled={loading} onclick={refresh} aria-label="Обновить качество речи">
+    <button class="btn q-btn" type="button" disabled={loading || !!action} onclick={refresh} aria-label="Обновить качество речи">
       {@html icon("refresh")} {loading ? "Обновляю…" : "Обновить"}
     </button>
   </header>
+
+  {#if calibrationCap}
+    <div class="quality-group" aria-labelledby="voice-calibration-title">
+      <div class="quality-group-head">
+        <h3 id="voice-calibration-title">Одноразовое измерение</h3>
+        <span class="quality-muted">До {Math.ceil(calibrationCap.ttlMs / 1000)} с с начала</span>
+      </div>
+      {#if calibration?.state === "armed"}
+        <p class="quality-muted" role="status">Разрешение получено. На главной нажмите «Поговорить», дождитесь режима слушания и произнесите одну обычную фразу длиннее двух секунд (не команду «стоп»). Сразу после ответа вернитесь к диагностике и нажмите «Обновить».</p>
+      {:else if calibration?.state === "sampling"}
+        <p class="quality-muted" role="status">{voice?.sampling === false ? "Замер начался, на момент обновления был приостановлен." : "Измерение одного голосового запроса."} Сразу после ответа нажмите «Обновить».</p>
+      {:else if calibration?.state === "ready"}
+        <p class="quality-muted" role="status">Результат готов. Показатели ниже доступны до очистки или конца единого срока измерения.</p>
+      {:else if !uncertain && calibrationCap.available}
+        <p class="quality-muted">Один обычный голосовой запрос. Замер сохраняет только числа, не запись и не расшифровку; обычная команда обрабатывается выбранным сервисом как всегда. Результат доступен до конца единого срока измерения. Источник, громкость и усиление не меняются.</p>
+      {:else if !uncertain}
+        <p class="quality-muted">Измерение доступно в домашней сети для выбранного голосового режима Gemini Live Bio.</p>
+      {/if}
+      {#if calibration}
+        <p class="quality-muted">{calibration.remainingMs === null ? "Оставшийся срок не измерен. Обновите статус." : "На момент обновления осталось " + Math.ceil(calibration.remainingMs / 1000) + " с."}</p>
+      {/if}
+      {#if calibrationNotice}<p class="quality-note" role="status">{calibrationNotice}</p>
+      {:else if calibrationCap.available && !calibrationCap.canArm && !canClear && !action}
+        <p class="quality-muted">Запуск сейчас недоступен. Проверьте, что голосовой разговор завершён, микрофон включён и не используется приватный режим, затем обновите статус.</p>
+      {/if}
+      <div class="quality-calibration-actions">
+        {#if canClear}
+          <button type="button" class="btn q-btn ghost" disabled={!!action} onclick={() => changeCalibration(true)}>
+            {action === "clear" ? "Очищаю…" : calibration?.state === "ready" ? "Очистить результат" : "Остановить измерение и очистить"}
+          </button>
+        {:else if calibrationCap.available}
+          <label class="quality-consent">
+            <input type="checkbox" bind:checked={consent} disabled={!calibrationCap.canArm || loading || !!action}>
+            <span>Разрешаю одно локальное измерение уровней голоса</span>
+          </label>
+          <button type="button" class="btn q-btn primary" disabled={!canStart} onclick={() => changeCalibration()}>
+            {action === "start" ? "Запускаю…" : "Начать измерение"}
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   {#if loading}
     <p class="quality-muted" role="status">Загружаю измерения…</p>
@@ -141,13 +298,14 @@
       {#if voiceError}
         <p class="quality-muted" role="status">Не удалось загрузить уровни входа. Нет измерения.</p>
       {:else if !voice}
-        <p class="quality-muted">Нет измерения текущей голосовой сессии. Уровни доступны только во время активной сессии, если ядро их предоставляет.</p>
+        <p class="quality-muted">{calibrationCap ? "Нет результата одноразового измерения." : "Нет измерения текущей голосовой сессии. Уровни доступны только во время активной сессии, если ядро их предоставляет."}</p>
       {:else if !voice.measured}
-        <p class="quality-muted">Нет измеренных отсчётов в текущей сессии. Обновите статус во время обычного голосового диалога.</p>
+        <p class="quality-muted">Нет измеренных отсчётов в текущей сессии. {calibrationCap ? "После обычного голосового запроса обновите статус." : "Обновите статус во время обычного голосового диалога."}</p>
       {:else}
         <p class="quality-muted">
           Общее усиление: {gainMeasurement(voice.gainDb)} · Усиление для ИИ: {gainMeasurement(voice.boostDb)}
-          {#if voice.sampling === true} · На момент обновления замер шёл
+          {#if calibration?.state === "ready"} · Замер завершён
+          {:else if voice.sampling === true} · На момент обновления замер шёл
           {:else if voice.sampling === false} · На момент обновления замер был приостановлен{/if}.
         </p>
         <div class="quality-grid" role="group" aria-label="Стадии измерения голосового входа">
@@ -223,6 +381,13 @@
   .quality-value { padding: 8px 10px; border-radius: var(--q-radius-inner, 8px); background: var(--q-surface, var(--raise)); min-width: 0; }
   .quality-value dt { color: var(--q-text-2, var(--fg2)); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
   .quality-value dd { font-size: 14px; margin: 4px 0 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .quality-calibration-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  }
+  .quality-calibration-actions .btn { min-height: 44px; max-width: 100%; }
+  .quality-consent { display: flex; flex: 1 1 190px; align-items: center; gap: 8px; min-height: 44px; font-size: 13px; line-height: 1.4; }
+  .quality-consent input { flex: none; width: 18px; height: 18px; accent-color: var(--q-accent, var(--acc)); }
+  .quality-consent span { min-width: 0; overflow-wrap: anywhere; }
   .quality-stage-title { font-size: 13px; line-height: 1.4; margin: 0; font-weight: 600; overflow-wrap: anywhere; }
   .quality-samples { margin-block: 4px 8px; }
   .quality-stage-values {

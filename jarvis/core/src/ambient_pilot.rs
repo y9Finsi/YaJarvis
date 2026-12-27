@@ -7,7 +7,7 @@ mod window;
 use crate::{
     ambient_audio::{AudioSegment, MicFrameSource, SegmentReason},
     ambient_policy::{
-        self, AllowedContext, AmbientPolicy, AmbientStatusSnapshot, Audience, Decision,
+        self, AllowedContext, AmbientConsentScope, AmbientPolicy, AmbientStatusSnapshot, Audience, Decision,
         DecisionRequest, EnableGrantRequest, GateStage, PILOT_AUDIENCE, SpeakerConfidence,
     },
     engine::Engine,
@@ -38,6 +38,13 @@ impl SttRoute {
                 .with(|s| crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint))
                 .map(Self::Vosk),
             _ => None,
+        }
+    }
+
+    fn destination(self) -> String {
+        match self {
+            Self::Rnnt => "на колонке".to_owned(),
+            Self::Vosk(address) => format!("локальный Vosk {address}; PCM передаётся по домашней сети без шифрования"),
         }
     }
 
@@ -187,6 +194,10 @@ impl Pilot {
         if self.scope != Some(scope) {
             return false;
         }
+        // Revoke a changed route even if refresh() was followed by a rapid
+        // profile/engine round trip before this stage acquired the policy lock.
+        let (profile, _, route_generation) = e.store.active_route_scope();
+        policy.bind_active_route(profile, route_generation);
         if self
             .capture
             .as_ref()
@@ -371,6 +382,29 @@ impl Drop for Pilot {
     }
 }
 
+fn consent_scope_locked(e: &Engine, policy: &AmbientPolicy) -> AmbientConsentScope {
+    let (profile, engine, route_generation) = e.store.active_route_scope();
+    AmbientConsentScope { profile, engine, route_generation, audience_generation: policy.audience_generation() }
+}
+
+pub(crate) fn consent_scope(e: &Engine) -> AmbientConsentScope {
+    consent_scope_locked(e, &e.ambient_policy.lock().unwrap())
+}
+
+fn verify_consent_scope(expected: &AmbientConsentScope, current: &AmbientConsentScope) -> Result<(), &'static str> {
+    if expected != current || current.profile.is_empty() {
+        return Err("Профиль, голосовой движок или аудитория изменились. Подтвердите согласие заново.");
+    }
+    Ok(())
+}
+
+fn verify_destination(route: SttRoute, expected: &str) -> Result<(), &'static str> {
+    if expected.is_empty() || route.destination() != expected {
+        return Err("Маршрут распознавания изменился. Проверьте адрес и подтвердите согласие заново.");
+    }
+    Ok(())
+}
+
 pub fn capability(e: &Engine) -> Value {
     let vosk_endpoint = e.store.with(|s| {
         crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint).map(|p| p.to_string())
@@ -381,11 +415,11 @@ pub fn capability(e: &Engine) -> Value {
     let mut routes = vec![];
     if rnnt.is_some() {
         routes.push(
-            json!({"id":RNNT_ID,"name":"Локальное распознавание RNNT","destination":"на колонке"}),
+            json!({"id":RNNT_ID,"name":"Локальное распознавание RNNT","destination":SttRoute::Rnnt.destination()}),
         );
     }
     if let Some(SttRoute::Vosk(address)) = vosk {
-        routes.push(json!({"id":VOSK_ID,"name":"Домашний Vosk (без TLS)","destination":format!("локальный Vosk {address}; PCM передаётся по домашней сети без шифрования")}));
+        routes.push(json!({"id":VOSK_ID,"name":"Домашний Vosk (без TLS)","destination":SttRoute::Vosk(address).destination()}));
     }
     let reason = if routes.is_empty() {
         Some(
@@ -401,6 +435,8 @@ pub fn capability(e: &Engine) -> Value {
         "available": reason.is_none(),
         "mode": "silent_pilot",
         "audible": false,
+        "scope_bound_consent": true,
+        "consent_scope": consent_scope(e),
         "audible_blockers": [
             "verified_isolated_tts_missing",
             "participant_consent_and_real_acoustic_acceptance_missing",
@@ -416,9 +452,8 @@ pub fn capability(e: &Engine) -> Value {
 /// Synchronize policy from actual hardware/activity and selected profile. Reads
 /// metadata only; this does not subscribe or start any recognition.
 pub(crate) fn refresh(e: &Engine, now: u64) {
-    let (active, memory, dnd, night_pause, limits) = e.store.with(|s| {
+    let (memory, dnd, night_pause, limits) = e.store.with(|s| {
         (
-            s.active_profile().id,
             !s.memory.off,
             s.dnd(),
             s.ambient.night_paused_at(now),
@@ -440,11 +475,9 @@ pub(crate) fn refresh(e: &Engine, now: u64) {
     let decision_ready =
         stt_id.is_some() && e.host.local_ambient_decision_available(DECISION_PLUGIN);
     let mut policy = e.ambient_policy.lock().unwrap();
-    policy.manual_focus.synchronize(&e.store.active_route_scope(), Instant::now());
-    if policy.active_profile != active {
-        policy.stop_and_revoke();
-        policy.set_profile(active);
-    }
+    let route = e.store.active_route_scope();
+    policy.manual_focus.synchronize(&route, Instant::now());
+    policy.bind_active_route(route.0, route.2);
     if policy.facts.memory_enabled() != memory {
         policy.set_memory_enabled(memory);
     }
@@ -474,23 +507,47 @@ pub(crate) fn snapshot(e: &Engine) -> AmbientStatusSnapshot {
     refresh(e, now);
     let mut pilot = e.ambient_pilot.lock().unwrap();
     let mut policy = e.ambient_policy.lock().unwrap();
-    pilot.status(&mut policy, Engine::now_ms())
+    let scope = consent_scope_locked(e, &policy);
+    policy.bind_active_route(scope.profile.clone(), scope.route_generation);
+    let mut status = pilot.status(&mut policy, Engine::now_ms());
+    status.consent_scope = Some(scope);
+    status
 }
 
-pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Result<(), String> {
+pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
+    expected_scope: AmbientConsentScope, expected_destination: &str) -> Result<(), String> {
     // Validate affirmative grant before making even a metadata-only probe.
     let mut validation = ambient_policy::AmbientGrant::default();
     validation
         .enable(request.clone(), Engine::now_ms())
         .map_err(|why| format!("Разрешение не выдано: {why:?}"))?;
-    if e.manual_focus_active() {
-        return Err("Фокус активен. Завершите паузу перед новым разрешением.".into());
-    }
-    let intent_generation = e.ambient_policy.lock().unwrap().generation();
+    // Refresh local metadata first. In particular, a rapid profile/engine
+    // switch must revoke the old grant before admitting a new one.
+    refresh(e, Engine::now_ms());
+    let intent_generation = {
+        let policy = e.ambient_policy.lock().unwrap();
+        verify_consent_scope(&expected_scope, &consent_scope_locked(e, &policy))?;
+        if policy.manual_focus.active_at(Instant::now()) {
+            return Err("Фокус активен. Завершите паузу перед новым разрешением.".into());
+        }
+        if e.is_private_mode() {
+            return Err("Приватный режим активен. Фоновое разрешение не выдано.".into());
+        }
+        policy.generation()
+    };
     let route = SttRoute::configured(e, &request.stt_provider)
         .ok_or("Указанный локальный провайдер не настроен.")?;
+    verify_destination(route, expected_destination)?;
     if !e.host.local_ambient_decision_available(DECISION_PLUGIN) {
         return Err("Не подключён локальный плагин решения.".into());
+    }
+    // Fail closed on a stale panel before even the optional route-only probe.
+    {
+        let policy = e.ambient_policy.lock().unwrap();
+        verify_consent_scope(&expected_scope, &consent_scope_locked(e, &policy))?;
+        if policy.generation() != intent_generation {
+            return Err("Разрешение изменилось. Повторите подтверждение.".into());
+        }
     }
     if let SttRoute::Vosk(address) = route
         && !tokio::time::timeout(Duration::from_secs(2), crate::ambient_vosk::probe(address))
@@ -508,7 +565,11 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
     let date = e.store.now().date();
     let scope = {
         let mut policy = e.ambient_policy.lock().unwrap();
-        if policy.generation() != intent_generation {
+        verify_consent_scope(&expected_scope, &consent_scope_locked(e, &policy))?;
+        let current_route = SttRoute::configured(e, &request.stt_provider)
+            .ok_or("Маршрут распознавания больше не настроен.")?;
+        verify_destination(current_route, expected_destination)?;
+        if current_route != route || policy.generation() != intent_generation {
             return Err("Разрешение изменилось во время проверки. Повторите подтверждение.".into());
         }
         if policy.manual_focus.active_at(Instant::now()) {

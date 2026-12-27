@@ -181,6 +181,7 @@ pub fn router(app: App) -> Router {
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
+        .route("/api/logs/voice-calibration", post(diagnostics::voice_calibration_arm).delete(diagnostics::voice_calibration_clear))
         .route("/api/logs/report", get(diagnostics::report))
         .route("/api/console/session", post(console::create))
         .route("/api/console/stream", get(console::stream))
@@ -349,6 +350,7 @@ pub fn router(app: App) -> Router {
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
         .route("/api/proactive/events", post(proactive_events))
+        .route("/api/proactive/events/test", post(proactive_event_test))
         .route("/api/focus", get(manual_focus_status).post(manual_focus_toggle))
         .route("/api/ambient/status", get(ambient_status))
         .route("/api/ambient/enable", post(ambient_enable))
@@ -918,6 +920,24 @@ async fn proactive_events(
     }
 }
 
+async fn proactive_event_test(
+    State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<crate::proactive_events::TestRequest>,
+) -> Response {
+    if !local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Тест разрешается только из доверенной домашней панели."}));
+    }
+    let ticket = match app.engine.prepare_proactive_test(&body) {
+        Ok(ticket) => ticket,
+        Err(error) => return reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
+    };
+    let engine = app.engine.clone();
+    match tokio::task::spawn_blocking(move || engine.play_proactive_audio(ticket)).await {
+        Ok(outcome) => reply(StatusCode::OK, json!({"ok":true,"outcome":outcome,"diagnostic_only":true})),
+        Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"ok":false,"error":"Тестовый вывод не подтверждён."})),
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManualFocusRequest {
@@ -1006,19 +1026,48 @@ async fn ambient_vosk_lan(
     }))
 }
 
-async fn ambient_enable(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(body): Json<Value>) -> Response {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AmbientEnableRequest {
+    silent_pilot: Option<bool>,
+    ttl_minutes: Option<u32>,
+    consent_ack: Option<bool>,
+    stt_provider: Option<String>,
+    expected_profile: Option<String>,
+    expected_engine: Option<String>,
+    route_generation: Option<u64>,
+    audience_generation: Option<u64>,
+    expected_stt_destination: Option<String>,
+}
+
+async fn ambient_enable(
+    State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<AmbientEnableRequest>,
+) -> Response {
     if !local_ip(peer.ip()) {
         return reply(StatusCode::FORBIDDEN, json!({"error":"Фоновый доступ можно разрешить только из домашней сети."}));
     }
-    if body["silent_pilot"].as_bool() != Some(true) {
+    if body.silent_pilot != Some(true) {
         return unsupported_mode("Пока доступна только явно подтверждённая проверка без озвучки.");
     }
-    let req = crate::ambient_policy::EnableGrantRequest {
-        ttl_minutes: body["ttl_minutes"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
-        consent_ack: body["consent_ack"].as_bool() == Some(true),
-        stt_provider: body["stt_provider"].as_str().unwrap_or("").trim().to_owned(),
+    if app.engine.manual_focus_active() {
+        return reply(StatusCode::CONFLICT, json!({"ok":false,"error":"Фокус активен. Завершите паузу перед новым разрешением."}));
+    }
+    // Old panels do not bind the audience, selected profile route and exact
+    // STT destination. Never start or probe a route from such a request.
+    let (Some(profile), Some(engine), Some(route_generation), Some(audience_generation), Some(destination)) = (
+        body.expected_profile, body.expected_engine, body.route_generation, body.audience_generation,
+        body.expected_stt_destination,
+    ) else {
+        return reply(StatusCode::CONFLICT, json!({"ok":false,"error":"Обновите панель и подтвердите согласие для текущего профиля, аудитории и маршрута."}));
     };
-    match crate::ambient_pilot::enable(&app.engine, req).await {
+    let scope = crate::ambient_policy::AmbientConsentScope { profile, engine, route_generation, audience_generation };
+    let req = crate::ambient_policy::EnableGrantRequest {
+        ttl_minutes: body.ttl_minutes.unwrap_or(0),
+        consent_ack: body.consent_ack == Some(true),
+        stt_provider: body.stt_provider.unwrap_or_default().trim().to_owned(),
+    };
+    match crate::ambient_pilot::enable(&app.engine, req, scope, &destination).await {
         Ok(()) => reply(StatusCode::OK, json!({"ok":true, "ambient":crate::ambient_pilot::snapshot(&app.engine)})),
         Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
     }
@@ -1204,6 +1253,37 @@ mod tests {
             .json(&json!({"silent_pilot":true,"ttl_minutes":10,"consent_ack":true,"stt_provider":"not_selected"}))
             .send().await.unwrap();
         assert_eq!(enable.status(), StatusCode::CONFLICT);
+        assert!(enable.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("Обновите панель"));
+        let ambient = crate::ambient_pilot::snapshot(&engine);
+        let scope = serde_json::to_value(ambient).unwrap()["consent_scope"].clone();
+        assert_eq!(crate::ambient_pilot::capability(&engine)["scope_bound_consent"], true);
+        assert_eq!(crate::ambient_pilot::capability(&engine)["consent_scope"], scope);
+        let bound = json!({
+            "silent_pilot":true,"ttl_minutes":10,"consent_ack":true,
+            "stt_provider":"not_selected","expected_stt_destination":"synthetic",
+            "expected_profile":scope["profile"],"expected_engine":scope["engine"],
+            "route_generation":scope["route_generation"],"audience_generation":scope["audience_generation"]
+        });
+        // Invalid provider is intentional: this exercises validation ordering
+        // without any microphone, provider probe, or task spawn.
+        for (field, wrong) in [
+            ("expected_profile", json!("synthetic-other")),
+            ("expected_engine", json!("synthetic-other")),
+            ("route_generation", json!(scope["route_generation"].as_u64().unwrap() + 2)),
+            ("audience_generation", json!(scope["audience_generation"].as_u64().unwrap() + 2)),
+        ] {
+            let mut stale = bound.clone();
+            stale[field] = wrong;
+            let response = request(reqwest::Method::POST, "/api/ambient/enable")
+                .json(&stale).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let error: Value = response.json().await.unwrap();
+            assert!(error["error"].as_str().unwrap().contains("изменились"), "{error}");
+        }
+        let response = request(reqwest::Method::POST, "/api/ambient/enable")
+            .json(&bound).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("провайдер не настроен"));
         assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
 
         let fact_delete = request(reqwest::Method::DELETE, "/api/ambient/facts/nonexistent")
@@ -1287,6 +1367,29 @@ mod tests {
         let fresh_scope = json!(engine.proactive_snapshot())["audio_scope"].clone();
         current_audio["audio_consent"]["audience_generation"] = fresh_scope["audience_generation"].clone();
         assert_eq!(request(reqwest::Method::POST, events_path).json(&current_audio).send().await.unwrap().status(), StatusCode::OK);
+        let test_path = "/api/proactive/events/test";
+        let current = json!(engine.proactive_snapshot());
+        let diagnostic = json!({
+            "profile":current_audio["profile"], "engine":current_audio["engine"],
+            "route_generation":current["audio_scope"]["route_generation"],
+            "audience_generation":current["audio_scope"]["audience_generation"],
+            "grant_revision":current["grant_revision"], "catalog_revision":catalog["revision"],
+            "phrase_id":"voice_reply_failed","consent_ack":true
+        });
+        // Do not call a valid admitted test here: this test must never open the
+        // physical player. Exercise authentication, malformed/invalid scope,
+        // and the Focus restriction instead.
+        assert_eq!(send(reqwest::Method::POST, test_path).header("X-Jarvis","1").json(&diagnostic).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(send(reqwest::Method::POST, test_path).header(header::COOKIE,&cookie).json(&diagnostic).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        let mut arbitrary = diagnostic.clone();
+        arbitrary["phrase_id"] = json!("synthetic arbitrary text");
+        assert_eq!(request(reqwest::Method::POST, test_path).json(&arbitrary).send().await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        for (field, invalid) in [("consent_ack",json!(false)),("grant_revision",json!(999999)),("phrase_id",json!("voice_reply_recovered"))] {
+            let mut denied = diagnostic.clone();
+            denied[field] = invalid;
+            assert_eq!(request(reqwest::Method::POST, test_path).json(&denied).send().await.unwrap().status(), StatusCode::CONFLICT);
+        }
+        assert!(json!(engine.proactive_snapshot())["last_event"].is_null());
         assert_eq!(engine.handle_ambient_voice_command("не вмешивайся"), Some("Фоновый режим выключен."));
         assert_eq!(json!(engine.proactive_snapshot())["enabled"], false);
         assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
@@ -1319,6 +1422,7 @@ mod tests {
         let focused_status = focused.status();
         let focused: Value = focused.json().await.unwrap();
         assert_eq!(focused_status, StatusCode::OK, "focus response: {focused}");
+        assert_eq!(request(reqwest::Method::POST, test_path).json(&diagnostic).send().await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(focused["manual_focus"]["active"], true);
         assert_eq!(focused["ambient"]["grant_active"], false);
         assert_eq!(focused["proactive_events"]["enabled"], false);

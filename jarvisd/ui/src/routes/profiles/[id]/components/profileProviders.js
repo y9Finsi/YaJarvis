@@ -29,3 +29,27 @@ export function liveModelFor(engine, original, draft, geminiModels) {
   // override on unrelated edits but never carry it to a different engine.
   return engine === original.engine ? original.live_model || "" : "";
 }
+
+/** The selected foreground conversation route, not a report of current connectivity. */
+export function speechRecognitionRoute(engine, dotEnabled = false) {
+  const classic = engine === "classic";
+  if (classic) return { classic, description: "Готовая фраза после паузы передаётся выбранному STT. Расшифровка идёт в текстовую модель или локальные команды." };
+  if (isGeminiLive(engine)) return { classic, description:
+    "Gemini Live получает аудио и возвращает расшифровку речи (inputTranscription)." +
+    (engine === GEMINI_BIO ? " Bio определяет, кто говорит, а не распознаёт слова." : "") +
+    " Отдельный STT своего пайплайна не используется в этом диалоге." };
+  const provider = ({
+    chatgpt: dotEnabled ? "Голосовой звонок Dot" : "GPT-Live по подписке",
+    openai: "GPT-Live", eleven_realtime: "ElevenLabs Realtime", grok: "Grok Voice",
+  })[engine];
+  return { classic, description: provider && typeof provider === "string"
+    ? `${provider} обрабатывает речь в живом разговоре. Отдельный STT своего пайплайна здесь не используется.`
+    : "Распознавание в живом разговоре обрабатывает выбранный Realtime-плагин. Отдельный STT своего пайплайна здесь не используется." };
+}
+
+// A hidden classic selection can still have a deliberate unsaved edit from
+// before switching to live. Do not materialize implicit defaults simply by
+// saving unrelated live settings.
+export function classicSttEdited(initialProvider, initialModel, provider, model) {
+  return initialProvider !== provider || initialModel !== model;
+}

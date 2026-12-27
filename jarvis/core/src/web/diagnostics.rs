@@ -1,7 +1,7 @@
 use super::{App, reply};
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{StatusCode, header},
     response::Response,
 };
@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     io::{Read, Seek, SeekFrom},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -75,8 +76,9 @@ fn sysfs_framebuffers() -> Vec<Value> {
 
 /// Deliberately separate from the log tail and crash report. The panel samples
 /// this only on request. No transcript, audio, device address or account data.
-pub async fn hardware(State(app): State<App>) -> Response {
+pub async fn hardware(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
     use std::sync::atomic::Ordering;
+    let local = super::local_ip(peer.ip());
     let result = tokio::task::spawn_blocking(move || {
         let s = app.store.get();
         let eng = &app.engine;
@@ -90,6 +92,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
                 .map(|b| json!({"mic":b.mics,"speaker":b.spk})).collect()
         };
         let model = crate::hardware::station_model();
+        let calibration_available = local && s.active_profile_ref().is_some_and(|p| p.engine == "gemini-live-bio" && !p.is_classic());
         json!({
             "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
             "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
@@ -104,7 +107,10 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "mic":{"online":eng.mic.online(), "delivery":eng.mic.delivery(), "muted":muted, "external":eng.mic.is_external_override(),
                    "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
             "vqe":vqe,
-            "voice_input":eng.mic.voice_input_diag(),
+            "voice_input":if local {eng.mic.voice_input_diag()} else {Value::Null},
+            "voice_calibration":{"version":"1.0", "available":calibration_available,
+                                 "can_arm":calibration_available && eng.mic.can_arm_voice_calibration(),
+                                 "ttl_ms":crate::voice_telemetry::TTL.as_millis() as u64},
             "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
                     "ready":eng.listener.ready.load(Ordering::Relaxed),
                     "probability":f32::from_bits(eng.listener.last_prob.load(Ordering::Relaxed)),
@@ -124,6 +130,41 @@ pub async fn hardware(State(app): State<App>) -> Response {
         Ok(value) => reply(StatusCode::OK, value),
         Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Не удалось опросить оборудование"})),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationConsent {
+    consent_ack: bool,
+}
+
+pub async fn voice_calibration_arm(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    axum::Json(body): axum::Json<CalibrationConsent>,
+) -> Response {
+    if !super::local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Измерение доступно только из домашней панели."}));
+    }
+    if !body.consent_ack {
+        return super::bad("Подтвердите одноразовое локальное измерение без записи звука.");
+    }
+    if let Err(error) = app.engine.mic.arm_voice_calibration() {
+        return reply(StatusCode::CONFLICT, json!({"ok":false,"error":error}));
+    }
+    let mic = std::sync::Arc::downgrade(&app.engine.mic);
+    tokio::spawn(async move {
+        tokio::time::sleep(crate::voice_telemetry::TTL).await;
+        if let Some(mic) = mic.upgrade() {
+            mic.expire_voice_calibration();
+        }
+    });
+    reply(StatusCode::OK, json!({"ok":true,"voice_input":app.engine.mic.voice_input_diag()}))
+}
+
+pub async fn voice_calibration_clear(State(app): State<App>) -> Response {
+    app.engine.mic.clear_voice_telemetry();
+    reply(StatusCode::OK,json!({"ok":true,"voice_input":Value::Null}))
 }
 
 pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {

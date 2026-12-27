@@ -5,7 +5,7 @@
   import { S } from "#state/panelState.js";
   import { spareAssistants, usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
-  import { GEMINI_BIO, liveModelFor, modelValue } from "../profileProviders.js";
+  import { GEMINI_BIO, liveModelFor, modelValue, speechRecognitionRoute, classicSttEdited } from "../profileProviders.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
@@ -16,13 +16,15 @@
   let { initial, profile, engines, ttsProvider, engineReady, onedit, onchange, onrefreshvoices } = $props();
   const original = untrack(() => initial);
   const { providers, models, initial: defaults } = brainOptions(S, original);
+  const initialStt = modelValue(defaults.stt, original.stt_engine).trim();
   let draft = $state(defaults);
   let idle = $state(original.idle_s);
   let sttSilence = $state(original.stt_silence_s || 0.7);
   let requestedEffort = $state(original.effort);
   let geminiAgents = $state.raw(defaultAgentPresets);
   let geminiAgentsLoaded = false;
-  let classic = $derived(profile.engine === "classic");
+  let speechRoute = $derived(speechRecognitionRoute(profile.engine, Boolean(profile.chatgpt_dot)));
+  let classic = $derived(speechRoute.classic);
   const spares = spareAssistants(S.profiles, original.id);
   let subscription = $derived(profile.engine === "chatgpt" || (classic && profile.llm_engine === "chatgpt"));
   let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
@@ -78,8 +80,10 @@
 
   export function getValues() {
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
+    const stt = modelValue(draft.stt, profile.stt_engine).trim();
     return {
-      backend: draft.backend, stt: modelValue(draft.stt, profile.stt_engine).trim(),
+      backend: draft.backend, stt,
+      sttEdited: classicSttEdited(original.stt_engine, initialStt, profile.stt_engine, stt),
       tts: modelValue(draft.tts, profile.tts_engine).trim(), customLlm: modelValue(draft.customLlm, profile.llm_engine).trim(),
       live: liveModelFor(profile.engine, original, draft, geminiModels),
       geminiModels,
@@ -130,6 +134,9 @@
         <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
           options={engineOptions} onchange={(engine) => onedit({ engine })} />
         <small class="meta">{engines.find(item => item.id === profile.engine)?.description || ""}</small>
+        {#if engineReady}
+          <small class="meta">Распознавание: {speechRoute.description}</small>
+        {/if}
       </div>
     {:else}
       <p class="note" id="p-no-engine">Установите и включите голосовой плагин в <a href="/connections/plugins">«Подключениях»</a>.</p>
@@ -207,7 +214,8 @@
       <div class="f">
         <span class="lbl">Модель, поиск и стиль Gemini Live + Bio</span>
         <a class="btn" href="/plugins/gemini-live-bio">Настройки плагина</a>
-        <small>Здесь задаётся характер профиля; юмор, прямота, эмпатия, подробность и настроение подключаются отдельно в плагине. Модель и Google Search тоже задаются там.</small>
+        <small>Здесь задаётся характер профиля; юмор, прямота, эмпатия, подробность и настроение подключаются отдельно в плагине. Google Search задаётся там же.</small>
+        <small>Модель: сначала выбор в плагине, затем сохранённая модель профиля, если задана, или модель по умолчанию. Отдельный STT на этот выбор не влияет.</small>
       </div>
     {:else if engineReady && profile.engine === "gemini"}
       <div class="f wide">

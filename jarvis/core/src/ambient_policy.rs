@@ -1196,9 +1196,22 @@ pub struct AmbientAggregatesSnapshot {
     pub cost_usd_today: f64,
 }
 
+/// Process-local scope the owner actually reviewed in the panel. No speech,
+/// facts, credentials, or biometric identifiers are included.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AmbientConsentScope {
+    pub profile: String,
+    pub engine: String,
+    pub route_generation: u64,
+    pub audience_generation: u64,
+}
+
 /// Безопасная сводка `ambient` для `GET /api/state` (W0 §3.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AmbientStatusSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) consent_scope: Option<AmbientConsentScope>,
     pub enabled: bool,
     pub state: AmbientState,
     pub pause_reason: PauseReason,
@@ -1214,6 +1227,7 @@ pub struct AmbientStatusSnapshot {
 pub struct AmbientPolicy {
     pub grant: AmbientGrant,
     pub active_profile: String,
+    active_route_generation: u64,
     pub audience: Audience,
     audience_generation: u64,
     pub silencers: Silencers,
@@ -1257,6 +1271,7 @@ impl AmbientPolicy {
         Self {
             grant,
             active_profile: active_profile.into(),
+            active_route_generation: 0,
             audience: Audience::Unknown,
             audience_generation: 0,
             silencers,
@@ -1363,6 +1378,16 @@ impl AmbientPolicy {
             self.active_profile = next;
             self.invalidate_continuation();
             self.bump_generation();
+        }
+    }
+
+    pub(crate) fn bind_active_route(&mut self, profile: String, route_generation: u64) {
+        if self.active_profile != profile || self.active_route_generation != route_generation {
+            // Profile or engine changed, even if a rapid A -> B -> A went
+            // unnoticed by the previous polling iteration. Consent never moves.
+            self.stop_and_revoke();
+            self.active_route_generation = route_generation;
+            self.set_profile(profile);
         }
     }
 
@@ -1754,6 +1779,7 @@ impl AmbientPolicy {
             AmbientState::Paused
         };
         AmbientStatusSnapshot {
+            consent_scope: None,
             enabled: self.grant.enabled && !gate.should_disable_ambient,
             state,
             pause_reason: gate.pause_reason,
@@ -1876,6 +1902,23 @@ pub fn filter_instructions_for_audience(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_route_roundtrip_revokes_old_ambient_grant_even_with_same_profile_id() {
+        let mut policy = AmbientPolicy::from_settings(&AmbientSettings::default(), "owner", true);
+        policy.bind_active_route("owner".into(), 4);
+        policy.enable_grant(EnableGrantRequest {
+            ttl_minutes:30, consent_ack:true, stt_provider:"synthetic".into(),
+        }, 1_000).unwrap();
+        let initial_generation = policy.generation();
+        policy.bind_active_route("owner".into(), 6);
+        assert!(policy.generation() > initial_generation);
+        assert!(!policy.grant.enabled);
+        assert!(!policy.status_snapshot(1_001).grant_active);
+        // Same current route cannot revive it.
+        policy.bind_active_route("owner".into(), 6);
+        assert!(!policy.grant.enabled);
+    }
+
     #[test]
     fn manual_focus_rejects_new_ambient_grants_without_touching_other_silencers() {
         let now = std::time::Instant::now();

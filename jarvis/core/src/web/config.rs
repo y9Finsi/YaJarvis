@@ -575,6 +575,7 @@ pub async fn active(State(app): State<App>, Json(v): Json<Value>) -> Response {
         Ok(())
     }) {
         Ok(()) => {
+            app.engine.mic.clear_voice_telemetry();
             app.engine.reset_last_profile();
             app.engine.leds.configure(&app.store.with(|s| s.led_for()));
             ok()

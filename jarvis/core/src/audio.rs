@@ -49,8 +49,15 @@ fn serialize_voice_diag(snapshot: Option<crate::voice_telemetry::Snapshot>) -> s
         Advice::AecOutputHigh => ("aec_output_high", None),
         Advice::NoCompressionEvidence => ("no_compression_evidence", None),
     };
+    let state = match s.state {
+        crate::voice_telemetry::State::Armed => "armed",
+        crate::voice_telemetry::State::Sampling => "sampling",
+        crate::voice_telemetry::State::Ready => "ready",
+    };
     json!({
         "scope": "foreground_listening_only",
+        "state": state,
+        "remaining_ms": s.remaining_ms,
         "sampling": s.sampling,
         "global_gain_db": s.gain_db,
         "ai_boost_db": s.boost_db,
@@ -135,22 +142,43 @@ impl Mic {
         self.voice_environment_ok.load(Ordering::Acquire)
     }
 
+    pub(crate) fn can_arm_voice_calibration(&self) -> bool {
+        let mut tracker = self.voice_telemetry.lock().unwrap();
+        !tracker.engaged(Instant::now()) && matches!(self.voice_probe(), Probe::Idle(_))
+    }
+
+    pub(crate) fn arm_voice_calibration(&self) -> Result<(), &'static str> {
+        let mut tracker = self.voice_telemetry.lock().unwrap();
+        tracker.arm(self.voice_probe(), Instant::now())
+    }
+
+    pub(crate) fn expire_voice_calibration(&self) {
+        self.voice_telemetry.lock().unwrap().engaged(Instant::now());
+    }
+
     pub(crate) fn voice_ticket(&self) -> Option<VoiceKey> {
-        if self.voice_probe.get().is_none() {
+        let mut tracker = self.voice_telemetry.try_lock().ok()?;
+        let now = Instant::now();
+        if !tracker.engaged(now) {
             return None;
         }
-        self.voice_telemetry.try_lock().ok()?.ticket(self.voice_probe())
+        tracker.ticket(self.voice_probe(), now)
     }
 
     pub(crate) fn record_voice_boost(&self, key: VoiceKey, db: i64, before: &[i16], after: &[i16]) {
         let (before, after) = (Levels::from(before), Levels::from(after));
         if let Ok(mut tracker) = self.voice_telemetry.try_lock() {
-            tracker.record_boost(self.voice_probe(), key, db, before, after);
+            tracker.record_boost(self.voice_probe(), Instant::now(), key, db, before, after);
         }
     }
 
     pub(crate) fn voice_input_diag(&self) -> serde_json::Value {
-        serialize_voice_diag(self.voice_telemetry.lock().unwrap().snapshot(self.voice_probe()))
+        let mut tracker = self.voice_telemetry.lock().unwrap();
+        let now = Instant::now();
+        if !tracker.engaged(now) {
+            return serde_json::Value::Null;
+        }
+        serialize_voice_diag(tracker.snapshot(self.voice_probe(), now))
     }
 
     pub fn is_muted(&self) -> bool {
@@ -314,7 +342,7 @@ impl Mic {
             if let Some((key, before)) = before {
                 let after = Levels::from(&pcm);
                 if let Ok(mut tracker) = self.voice_telemetry.try_lock() {
-                    tracker.record_gain(self.voice_probe(), key, gain, before, after);
+                    tracker.record_gain(self.voice_probe(), Instant::now(), key, gain, before, after);
                 }
             }
         }
@@ -1392,38 +1420,50 @@ mod tests {
     }
 
     #[test]
-    fn foreground_voice_diagnostic_only_emits_numeric_stats_and_allowlisted_advice() {
-        use crate::voice_telemetry::{Key, Probe};
+    fn foreground_voice_diagnostic_only_emits_opted_in_numeric_stats_and_allowlisted_advice() {
+        use crate::voice_telemetry::{Key, Probe, Setup};
         let mic = super::Mic::new(std::path::PathBuf::from("unused-synthetic-mic"), Box::new(|| 12));
-        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let active_probe = active.clone();
-        let key = Key {epoch: 777, session: 998877, gain_db: 12, boost_db: 10};
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let phase_probe = phase.clone();
+        let setup = Setup {route_generation:12345, gain_db:12, boost_db:10};
+        let key = Key {epoch:777, session:998877, route_generation:12345, gain_db:12, boost_db:10};
         mic.set_voice_probe(Box::new(move || {
-            if active_probe.load(std::sync::atomic::Ordering::Acquire) {
-                Probe::Active {key,sampling: true}
-            } else {
-                Probe::Inactive
+            match phase_probe.load(std::sync::atomic::Ordering::Acquire) {
+                0 => Probe::Idle(setup),
+                1 => Probe::Active {key,sampling:true,turn_done:false},
+                2 => Probe::Active {key,sampling:false,turn_done:true},
+                _ => Probe::Inactive,
             }
         }));
-        mic.publish(vec![100, -500, 300]);
-        let result = mic.voice_input_diag();
-        assert_eq!(result["vqe_input"]["samples"], 3);
-        assert_eq!(result["vqe_input"]["peak"], 500);
-        assert_eq!(result["global_gain_output"]["samples"], 3);
-        assert_eq!(result["provider_input"]["samples"], 0);
-        assert_eq!(result["advice"]["manual_test_required"], true);
+        mic.publish(vec![32745;160]); // idle audio remains unmetered
+        assert!(mic.voice_input_diag().is_null());
+        mic.arm_voice_calibration().unwrap();
+        assert_eq!(mic.voice_input_diag()["state"], "armed");
+        phase.store(1,std::sync::atomic::Ordering::Release);
+        mic.publish(vec![100,-500,300]);
+        let result=mic.voice_input_diag();
+        assert_eq!(result["state"],"sampling");
+        assert_eq!(result["vqe_input"]["samples"],3);
+        assert_eq!(result["vqe_input"]["peak"],500);
+        assert_eq!(result["global_gain_output"]["samples"],3);
+        assert_eq!(result["provider_input"]["samples"],0);
+        assert_eq!(result["advice"]["manual_test_required"],true);
         let keys: std::collections::BTreeSet<_> = result.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["scope", "sampling", "global_gain_db", "ai_boost_db", "vqe_input", "global_gain_output",
-                          "aec_output", "provider_input", "advice"].into_iter().collect());
+        assert_eq!(keys, ["scope","state","remaining_ms","sampling","global_gain_db","ai_boost_db","vqe_input","global_gain_output",
+                          "aec_output","provider_input","advice"].into_iter().collect());
         for stage in ["vqe_input","global_gain_output","aec_output","provider_input"] {
             let keys: std::collections::BTreeSet<_> = result[stage].as_object().unwrap().keys().map(String::as_str).collect();
             assert_eq!(keys, ["samples","peak","rms","knee_samples","near_clip_samples","rail_samples","energetic_samples"].into_iter().collect());
         }
-        active.store(false, std::sync::atomic::Ordering::Release);
+        phase.store(2,std::sync::atomic::Ordering::Release);
+        assert_eq!(mic.voice_input_diag()["state"],"ready");
+        phase.store(0,std::sync::atomic::Ordering::Release);
+        assert_eq!(mic.voice_input_diag()["vqe_input"]["samples"],3);
+        mic.clear_voice_telemetry(); // read acknowledged
         assert!(mic.voice_input_diag().is_null());
-        mic.publish(vec![32745; 160]); // idle audio remains unmetered
-        active.store(true, std::sync::atomic::Ordering::Release);
-        assert_eq!(mic.voice_input_diag()["vqe_input"]["samples"], 0);
+        mic.publish(vec![32745;160]);
+        phase.store(1,std::sync::atomic::Ordering::Release);
+        assert!(mic.voice_input_diag().is_null());
     }
 
     #[test]

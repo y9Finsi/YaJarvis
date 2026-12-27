@@ -1534,35 +1534,58 @@ impl Engine {
     /// The Mic calls this without owning the engine state. Use try_lock on
     /// dialogue/private state; contention loses only a metric, not PCM.
     fn voice_calibration_probe(&self) -> crate::voice_telemetry::Probe {
-        use crate::voice_telemetry::{Key, Probe};
+        use crate::voice_telemetry::{Key, Probe, Setup};
         if self.mic.is_muted() || self.journal.is_private() {
             return Probe::Inactive;
         }
-        let (key, quiet) = {
-            let Ok(st) = self.st.try_lock() else { return Probe::Busy };
-            let Some(live) = st.live.as_ref() else { return Probe::Inactive };
-            if st.aborted || st.holding || !live.confirms_barge_in_before_cloud()
-                || live.dialog().close_requested() || live.dialog().stop_requested() {
-                return Probe::Inactive;
-            }
-            let key = Key {
-                epoch: self.speech_generation(),
-                session: Arc::as_ptr(live) as *const () as usize,
-                gain_db: self.store.mic_gain_db(),
-                boost_db: self.store.mic_boost_db(),
-            };
-            let quiet = !st.echo.muted(Instant::now())
-                && !live.dialog().followups_blocked()
-                && !live.dialog().close_after_reply_requested();
-            (key, quiet)
-        };
         let Ok(private) = self.private_session.try_lock() else { return Probe::Busy };
         if private.is_active() || self.journal.is_private() {
             return Probe::Inactive;
         }
         drop(private);
+        let Some((profile, allowed, route_generation)) = self.store.try_calibration_route() else {
+            return Probe::Busy;
+        };
+        if !allowed {
+            return Probe::Inactive;
+        }
+        let setup = Setup {
+            route_generation,
+            gain_db: self.store.mic_gain_db(),
+            boost_db: self.store.mic_boost_db(),
+        };
+        let (key, quiet, turn_done) = {
+            let Ok(st) = self.st.try_lock() else { return Probe::Busy };
+            if st.aborted || st.dialog_profile_id.as_deref().is_some_and(|id| id != profile.as_str()) {
+                return Probe::Inactive;
+            }
+            let Some(live) = st.live.as_ref() else {
+                return if st.busy || st.holding || self.saying.load(Ordering::Relaxed) {
+                    Probe::Waiting(setup)
+                } else {
+                    Probe::Idle(setup)
+                };
+            };
+            if st.holding || st.dialog_profile_id.as_deref() != Some(profile.as_str())
+                || !live.confirms_barge_in_before_cloud()
+                || live.dialog().close_requested() || live.dialog().stop_requested() {
+                return Probe::Inactive;
+            }
+            let Some(turn_done) = live.dialog().calibration_turn_done() else { return Probe::Busy };
+            let key = Key {
+                epoch: self.speech_generation(),
+                session: Arc::as_ptr(live) as *const () as usize,
+                route_generation,
+                gain_db: setup.gain_db,
+                boost_db: setup.boost_db,
+            };
+            let quiet = !st.echo.muted(Instant::now())
+                && !live.dialog().followups_blocked()
+                && !live.dialog().close_after_reply_requested();
+            (key, quiet, turn_done)
+        };
         let sampling = quiet && !self.saying.load(Ordering::Relaxed) && self.mic.voice_environment_quiet();
-        Probe::Active {key,sampling}
+        Probe::Active {key,sampling,turn_done}
     }
 
     /// Не содержащие речи счётчики передачи начального буфера (для диагностики issue #35).
@@ -2305,6 +2328,7 @@ impl Engine {
     }
 
     fn switch_live_dialog(&self, live: &Arc<dyn Session>, next: PendingWake) {
+        self.mic.clear_voice_telemetry();
         log::info!(
             "Джарвис: переключение на другого ассистента («{}», уверенность {:.2})",
             next.phrase,
@@ -4337,7 +4361,9 @@ impl Engine {
             stop_session: {
                 let flag = stop_session_flag.clone();
                 let active = active_session.clone();
+                let mic = self.mic.clone();
                 Arc::new(move || {
+                    mic.clear_voice_telemetry();
                     flag.store(true, Ordering::SeqCst);
                     if let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) {
                         let d = s.dialog();
@@ -5111,6 +5137,7 @@ impl Engine {
             }
         }
         if fastcmd::is_stop(&cmd) {
+            self.mic.clear_voice_telemetry();
             if self.alarm_requires_button() {
                 x.dialog().mute();
                 log::info!("Джарвис: «{text}» — будильник выключается только кнопкой паузы на колонке");
@@ -5924,12 +5951,44 @@ impl Engine {
             && policy.audience != crate::ambient_policy::Audience::Guest
     }
 
-    fn play_proactive_audio(&self, ticket: crate::proactive_events::AudioTicket) {
+    pub(crate) fn prepare_proactive_test(
+        &self, request: &crate::proactive_events::TestRequest,
+    ) -> Result<crate::proactive_events::AudioTicket, &'static str> {
         let epoch = self.speech_generation();
-        let Some(pcm) = ticket.samples() else { return };
+        // An explicit test is not a reason to interrupt any ordinary speech,
+        // media, alarm, mute, quiet mode, private mode, or active ambient pilot.
+        if !self.proactive_audio_allowed(epoch, false) {
+            return Err("Колонка занята или действует ограничение звука. Тест не запущен.");
+        }
+        let mut events = self.proactive_events.lock().unwrap();
+        let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
+        let now = Instant::now();
+        events.synchronize(&profile, &engine, generation, audience, private || focused, now);
+        events.take_test_audio(request, now)
+    }
+
+    pub(crate) fn play_proactive_audio(
+        &self, ticket: crate::proactive_events::AudioTicket,
+    ) -> crate::proactive_events::PlaybackOutcome {
+        use crate::proactive_events::PlaybackOutcome;
+        // A failed device open, blocked gate, or stale ticket must release only
+        // its own slot. This also keeps the single slot consistent when an
+        // explicit test competes with a real event.
+        struct FinishTicket<'a> {
+            engine: &'a Engine,
+            ticket: crate::proactive_events::AudioTicket,
+        }
+        impl Drop for FinishTicket<'_> {
+            fn drop(&mut self) {
+                self.engine.proactive_events.lock().unwrap().finish_audio(self.ticket);
+            }
+        }
+        let _finish = FinishTicket { engine:self, ticket };
+        let epoch = self.speech_generation();
+        let Some(pcm) = ticket.samples() else { return PlaybackOutcome::OutputError };
         if !self.proactive_audio_allowed(epoch, false)
             || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
-        { return; }
+        { return PlaybackOutcome::Skipped; }
         struct Speaking<'a>(&'a AtomicBool);
         impl Drop for Speaking<'_> {
             fn drop(&mut self) { self.0.store(false, Ordering::Release); }
@@ -5937,11 +5996,14 @@ impl Engine {
         let _speaking = Speaking(&self.saying);
         if !self.proactive_audio_allowed(epoch, true)
             || !self.proactive_events.lock().unwrap().audio_current(ticket, Instant::now())
-        { return; }
-        let Ok(lease) = self.player.try_start_idle(16000) else { return };
+        { return PlaybackOutcome::Skipped; }
+        let Ok(lease) = self.player.try_start_idle(16000) else { return PlaybackOutcome::OutputError };
         let attached = {
-            let events = self.proactive_events.lock().unwrap();
-            if !events.audio_current(ticket, Instant::now()) || self.speech_generation() != epoch {
+            let mut events = self.proactive_events.lock().unwrap();
+            let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
+            let now = Instant::now();
+            events.synchronize(&profile, &engine, generation, audience, private || focused, now);
+            if !events.audio_current(ticket, now) || self.speech_generation() != epoch {
                 false
             } else {
                 *self.proactive_lease.lock().unwrap() = Some(lease);
@@ -5950,11 +6012,12 @@ impl Engine {
         };
         if !attached {
             self.player.interrupt_idle(lease);
-            return;
+            return PlaybackOutcome::Skipped;
         }
         let started = Instant::now();
         let mut first = true;
         let mut completed = true;
+        let mut output_error = false;
         let mut sent = 0usize;
         for chunk in pcm.chunks(320) {
             if !self.proactive_audio_allowed(epoch, true) || started.elapsed() > Duration::from_secs(4) {
@@ -5966,10 +6029,13 @@ impl Engine {
                 let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
                 let now = Instant::now();
                 events.synchronize(&profile, &engine, generation, audience, private || focused, now);
-                if self.speech_generation() != epoch || !events.audio_current(ticket, now)
-                    || self.player.write_idle(lease, chunk).is_err()
-                {
+                if self.speech_generation() != epoch || !events.audio_current(ticket, now) {
                     completed = false;
+                    break;
+                }
+                if self.player.write_idle(lease, chunk).is_err() {
+                    completed = false;
+                    output_error = true;
                     break;
                 }
                 if first {
@@ -5984,21 +6050,28 @@ impl Engine {
             std::thread::sleep(pacing.saturating_sub(started.elapsed()));
         }
         // Drain (max 1s) only our own generation. Wake/stop invalidates the lease.
-        if completed && self.proactive_audio_allowed(epoch, true) {
-            let _ = self.player.finish_idle_guarded(lease, Duration::from_secs(1), || {
+        let outcome = if completed && !first && self.proactive_audio_allowed(epoch, true) {
+            match self.player.finish_idle_guarded(lease, Duration::from_secs(1), || {
                 if !self.proactive_audio_allowed(epoch, true) { return false; }
                 let mut events = self.proactive_events.lock().unwrap();
                 let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
-                events.synchronize(&profile, &engine, generation, audience, private || focused, Instant::now());
-                events.audio_current(ticket, Instant::now())
-            });
+                let now = Instant::now();
+                events.synchronize(&profile, &engine, generation, audience, private || focused, now);
+                events.audio_current(ticket, now)
+            }) {
+                Ok(()) => PlaybackOutcome::LocalOutputCompleted,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => PlaybackOutcome::Interrupted,
+                Err(_) => PlaybackOutcome::OutputError,
+            }
         } else {
             self.player.interrupt_idle(lease);
-        }
-        let mut events = self.proactive_events.lock().unwrap();
-        events.finish_audio(ticket);
+            if output_error { PlaybackOutcome::OutputError }
+            else if first { PlaybackOutcome::Skipped }
+            else { PlaybackOutcome::Interrupted }
+        };
         let mut slot = self.proactive_lease.lock().unwrap();
         if *slot == Some(lease) { *slot = None; }
+        outcome
     }
 
     pub(crate) fn current_audience(&self) -> crate::ambient_policy::Audience {

@@ -105,3 +105,56 @@ export function amplitudeMeasurement(value) {
 export function gainMeasurement(value) {
   return Number.isSafeInteger(value) ? value.toLocaleString("ru-RU") + " дБ" : "Нет измерения";
 }
+
+
+const CALIBRATION_MAX_TTL_MS = 90_000;
+const CALIBRATION_STATES = ["armed", "sampling", "ready"];
+
+export function readCalibrationCapability(hardware) {
+  const cap = hardware?.voice_calibration;
+  if (!object(cap) || cap.version !== "1.0" ||
+      typeof cap.available !== "boolean" || typeof cap.can_arm !== "boolean") return null;
+  const ttlMs = count(cap.ttl_ms);
+  if (!ttlMs || ttlMs > CALIBRATION_MAX_TTL_MS) return null;
+  return { available: cap.available, canArm: cap.available && cap.can_arm, ttlMs };
+}
+
+export function readCalibrationState(voice) {
+  if (!object(voice) || voice.scope !== "foreground_listening_only" ||
+      !CALIBRATION_STATES.includes(voice.state)) return null;
+  const remaining = count(voice.remaining_ms);
+  // A malformed duration is unknown, not zero. Retain the ability to revoke
+  // a recognized active state without inventing its expiry.
+  if (remaining === 0) return null;
+  return {
+    state: voice.state,
+    remainingMs: remaining !== null && remaining <= CALIBRATION_MAX_TTL_MS ? remaining : null,
+  };
+}
+
+export function readSpeechHardware(hardware) {
+  const capability = readCalibrationCapability(hardware);
+  const state = readCalibrationState(hardware?.voice_input);
+  // On a versioned core, do not treat expired/invalid one-shot data as the
+  // previous passive foreground contract. Older cores still render as before.
+  const oneShotStateKnown = object(hardware?.voice_input) && Object.hasOwn(hardware.voice_input, "state");
+  const voice = ((capability || oneShotStateKnown) && !state || state?.remainingMs === null)
+    ? null : readVoiceInput(hardware);
+  return { capability, state, voice };
+}
+
+export function readCalibrationAction(response) {
+  if (response?.ok !== true || !Object.hasOwn(response, "voice_input")) return null;
+  if (response.voice_input === null) return { state: null, voice: null, cleared: true };
+  const state = readCalibrationState(response.voice_input);
+  return state ? {state, voice: state.remainingMs === null ? null : readVoiceInput(response), cleared: false} : null;
+}
+
+export function calibrationErrorMessage(status, clearing) {
+  if (!clearing && status === 403) return "Измерение доступно только из домашней сети.";
+  if (!clearing && status === 409) return "Сейчас измерение нельзя начать. Обновите статус.";
+  if (!clearing && status === 400) return "Разрешение не подтверждено. Обновите статус.";
+  return clearing
+    ? "Не удалось подтвердить очистку измерения. Обновите статус или повторите очистку."
+    : "Не удалось подтвердить запуск измерения. Обновите статус перед повторной попыткой.";
+}

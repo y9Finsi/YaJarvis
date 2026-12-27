@@ -216,6 +216,13 @@ impl Dialog {
         self.st.lock().unwrap().turn_complete
     }
 
+    /// No text access: only the first turn boundary/reply flag for an explicit
+    /// one-shot acoustic calibration. Contention skips a measurement tick.
+    pub(crate) fn calibration_turn_done(&self) -> Option<bool> {
+        self.st.try_lock().ok().map(|st|
+            st.turn_complete || st.reply_audio || st.turn_bot_t0.is_some() || st.user_turns > 1)
+    }
+
     pub fn responding_to_user(&self) -> bool {
         let st = self.st.lock().unwrap();
         st.user_turns > 0 && (st.turn_bot_t0.is_some() || st.delegations > 0)

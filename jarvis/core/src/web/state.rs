@@ -372,7 +372,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "capabilities": {
             "ambient": crate::ambient_pilot::capability(&app.engine),
             "manual_focus": {"version":"1.0","available":true},
-            "proactive_events": {"version":"1.0", "available":true, "audible":true, "uses_microphone":false,
+            "proactive_events": {"version":"1.0", "available":true, "audible":true, "uses_microphone":false, "test_audio":true,
                                  "audio_catalog": crate::proactive_events::audio_catalog()},
             "private_mode": { "version": "1.0", "available": false, "reason": super::PRIVATE_UNAVAILABLE },
             "commitments": { "version": "1.0", "available": crate::commitments::available(&app.engine), "panel_only": true }

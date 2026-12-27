@@ -4,14 +4,13 @@
   import { speaker } from "#state/panelState.js";
   import { ambientStateLabel, hasAmbientCapability, isAmbientActive } from "./ambientApi.js";
 
+  let contract = $derived($speaker?.capabilities?.ambient?.version === "1.0");
   let supported = $derived(hasAmbientCapability($speaker));
   let ambient = $derived($speaker?.ambient);
   let active = $derived(supported && ambient?.state === "active");
-  let warn = $derived((!supported && isAmbientActive($speaker)) || ambient?.state === "paused");
+  let warn = $derived(contract && ((!supported && isAmbientActive($speaker)) || ambient?.state === "paused"));
   let statusText = $derived(
-    ambient || $speaker?.capabilities?.ambient
-      ? ambientStateLabel(ambient, supported)
-      : "не поддерживается"
+    contract ? ambientStateLabel(ambient, supported) : "не поддерживается"
   );
 </script>
 

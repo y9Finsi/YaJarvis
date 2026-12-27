@@ -9,6 +9,7 @@
   import PinButton from "#components/Shell/PinButton.svelte";
   import QuasarPinned from "./QuasarPinned.svelte";
   import { capabilityReason, hasCapability, summarizeAggregates } from "./ambientApi.js";
+  import { optionalCapabilityStatus } from "./optionalCapabilities.js";
   import {
     LITE_COLORS,
     quasarModel,
@@ -49,8 +50,8 @@
     if (!ambientAvailable) return { text: "не подключено", cls: "" };
     return { text: "нет данных", cls: "" };
   });
-  let quietCap = $derived(state?.capabilities?.quiet_hours);
-  let quietSupported = $derived(hasCapability(state, "quiet_hours"));
+  let quietContract = $derived(optionalCapabilityStatus(state, "quiet_hours"));
+  let quietSupported = $derived(quietContract === "available");
   let agg = $derived(summarizeAggregates(state?.ambient));
   let logText = $state("Загрузка лога…");
   let logError = $state("");
@@ -328,13 +329,13 @@
     <div class="q-section-head">
       <h2 class="q-section-title">Тихие часы и фокус</h2>
       <span class="q-badge" class:ok={quietSupported}>
-        {quietSupported ? "доступно" : quietCap ? "не подключено" : "не поддерживается"}
+        {quietSupported ? "доступно" : quietContract === "unavailable" ? "не подключено" : "не поддерживается"}
       </span>
     </div>
     <div class="q-panel">
       {#if !quietSupported}
         <p class="q-muted">
-          {#if quietCap}
+          {#if quietContract === "unavailable"}
             {capabilityReason(state, "quiet_hours", "Расширенные индикаторы тихих часов и фокуса пока не подключены.")}
           {:else}
             Расширенные индикаторы тихих часов, фокуса и созвонов не поддерживаются в этой версии ядра.

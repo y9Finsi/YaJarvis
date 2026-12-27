@@ -585,7 +585,7 @@
           <div class="vgroup"><div class="gh">Понравившиеся · Gemini 4 Live</div>{@render options(likedItems)}</div>
         {/if}
         {#if engine === GEMINI_BIO}
-          <p class="note">Голос из <a href="/plugins/gemini-live-bio">настроек плагина</a> или голос, заданный командой смены стиля, может переопределить выбор профиля. Проба звучит через штатный Gemini.</p>
+          <p class="note">При включённом характере в первую очередь используется сохранённый голос персонажа, затем голос из <a href="/plugins/gemini-live-bio">настроек плагина</a>, если задан, затем совместимый голос профиля или голос по умолчанию. Проба звучит через штатный Gemini.</p>
         {/if}
         {#if gemini}
           <div class="vgroup"><div class="gh">Каталог Gemini 4 Live</div>

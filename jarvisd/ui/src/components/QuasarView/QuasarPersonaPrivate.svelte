@@ -1,6 +1,7 @@
 <script>
   import { speaker } from "#state/panelState.js";
-  import { capabilityReason, hasCapability, privateModeLabel } from "./ambientApi.js";
+  import { capabilityReason, privateModeLabel } from "./ambientApi.js";
+  import { optionalCapabilityStatus } from "./optionalCapabilities.js";
 
   const MOODS = [
     ["warm", "Тёплый"],
@@ -13,11 +14,12 @@
   let state = $derived($speaker);
   let personaCap = $derived(state?.capabilities?.persona);
   let bioPlugin = $derived(state?.realtime_plugins?.find((plugin) => plugin.id === "gemini-live-bio"));
-  let hasPersona = $derived(hasCapability(state, "persona"));
-  let privateCap = $derived(state?.capabilities?.private_mode);
-  let hasPrivate = $derived(hasCapability(state, "private_mode"));
-  let personaStatus = $derived(hasPersona ? "доступно" : bioPlugin?.running ? "в плагине" : bioPlugin ? "плагин выключен" : "в профиле");
-  let privateStatus = $derived(hasPrivate ? privateModeLabel(state?.private_mode) : privateCap ? "не подключено" : "не поддерживается");
+  let personaContract = $derived(optionalCapabilityStatus(state, "persona"));
+  let hasPersona = $derived(personaContract === "available");
+  let privateContract = $derived(optionalCapabilityStatus(state, "private_mode"));
+  let hasPrivate = $derived(privateContract === "available");
+  let personaStatus = $derived(hasPersona ? "доступно" : bioPlugin?.running ? "в плагине" : bioPlugin ? "плагин выключен" : personaCap && personaContract === "unsupported" ? "не поддерживается" : "в профиле");
+  let privateStatus = $derived(hasPrivate ? privateModeLabel(state?.private_mode) : privateContract === "unavailable" ? "не подключено" : "не поддерживается");
 </script>
 
 <section class="q-section" aria-label="Характер и настроение">
@@ -30,8 +32,10 @@
       <p class="q-muted">
         Характер выбирается в профиле ассистента. {#if bioPlugin}
           Юмор, прямота, эмпатия, подробность и настроение Gemini Live + Bio настраиваются отдельно в плагине. Состояние текущего разговора здесь не показывается.
-        {:else if personaCap}
+        {:else if personaContract === "unavailable"}
           {capabilityReason(state, "persona", "Дополнительные настройки настроения не подключены.")}
+        {:else if personaCap}
+          Дополнительные индикаторы настроения не поддерживаются в этой версии ядра.
         {:else}
           Дополнительные настройки настроения требуют плагина Gemini Live + Bio.
         {/if}
@@ -66,19 +70,25 @@
   <div class="q-panel">
     {#if !hasPrivate}
       <p class="q-muted">
-        {#if privateCap}
+        {#if privateContract === "unavailable"}
           {capabilityReason(state, "private_mode", "Приватный режим пока не подключён.")}
         {:else}
           Приватный режим не поддерживается в этой версии ядра.
         {/if}
       </p>
     {:else}
-      {#if state?.private_mode?.active && state?.private_mode?.expires_at_ms}
-        <p class="q-small">Действует до {new Date(state.private_mode.expires_at_ms).toLocaleString("ru-RU")}.</p>
-      {:else if state?.private_mode?.pending_panel_confirm}
+      {#if state?.private_mode?.active === true}
+        {#if Number.isSafeInteger(state.private_mode.expires_at_ms) && state.private_mode.expires_at_ms > 0 && Number.isFinite(new Date(state.private_mode.expires_at_ms).getTime())}
+          <p class="q-small">Действует до {new Date(state.private_mode.expires_at_ms).toLocaleString("ru-RU")}.</p>
+        {:else}
+          <p class="q-small">Приватный режим активен. Срок не указан.</p>
+        {/if}
+      {:else if state?.private_mode?.pending_panel_confirm === true}
         <p class="q-small">Ожидает подтверждения.</p>
-      {:else}
+      {:else if state?.private_mode?.active === false}
         <p class="q-small">Сейчас приватный режим выключен.</p>
+      {:else}
+        <p class="q-small">Статус приватного режима недоступен.</p>
       {/if}
       <p class="q-muted">Здесь показан только статус. Вход и подтверждение в этой панели не поддерживаются.</p>
     {/if}

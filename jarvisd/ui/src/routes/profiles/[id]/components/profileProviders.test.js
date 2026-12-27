@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createProfile } from "./profileDraft.js";
-import { GEMINI_BIO, liveModelFor, modelValue, voiceSelectionKey, voiceSelections } from "./profileProviders.js";
+import { GEMINI_BIO, liveModelFor, modelValue, voiceSelectionKey, voiceSelections, speechRecognitionRoute, classicSttEdited } from "./profileProviders.js";
 
 const panel = { prompts: [{ id: "custom", name: "Custom" }], profiles: [], settings: {}, backend_models: [] };
 const classic = { id: "p1", name: "Test", engine: "classic", tts_engine: "openai" };
@@ -83,4 +83,54 @@ test("loaded provider catalogue preserves unavailable profiles and isolates mode
   const bioDraft = brainOptions(S, bio).initial;
   assert.equal(liveModelFor(GEMINI_BIO, bio, bioDraft, bioDraft.geminiModels), "gemini-4-live");
   assert.equal(liveModelFor("openai", bio, bioDraft, bioDraft.geminiModels), "gpt-live-1.2");
+});
+
+test("foreground speech route is provider-specific; only classic exposes separate STT", () => {
+  const classic = speechRecognitionRoute("classic");
+  assert.equal(classic.classic, true);
+  assert.match(classic.description, /выбранному STT/);
+  const gemini = speechRecognitionRoute("gemini"), bio = speechRecognitionRoute(GEMINI_BIO);
+  for (const route of [gemini, bio]) {
+    assert.equal(route.classic, false);
+    assert.match(route.description, /inputTranscription/);
+    assert.match(route.description, /не используется/);
+  }
+  assert.doesNotMatch(gemini.description, /Bio/);
+  assert.match(bio.description, /Bio определяет, кто говорит, а не распознаёт слова/);
+  for (const [engine, label] of [["openai", "GPT-Live"], ["chatgpt", "GPT-Live по подписке"],
+    ["eleven_realtime", "ElevenLabs Realtime"], ["grok", "Grok Voice"], ["custom-plugin", "Realtime-плагин"]]) {
+    const route = speechRecognitionRoute(engine);
+    assert.equal(route.classic, false);
+    assert.ok(route.description.includes(label));
+    assert.match(route.description, /не используется/);
+  }
+  assert.match(speechRecognitionRoute("chatgpt", true).description, /Dot/);
+});
+
+test("classic STT draft survives switching to a live provider without overwriting hidden defaults", async () => {
+  const { profilePayload } = await import("./profileDraft.js");
+  const base = { ...classic, prompt: "", stt_engine: "openai", stt_model: "gpt-4o-transcribe", stt_silence_s: 1.3 };
+  const other = { stt: "gpt-4o-mini-transcribe", idle: 8, sttSilence: 1.3, effort: "low" };
+  for (const engine of ["gemini", GEMINI_BIO, "openai", "chatgpt", "grok", "eleven_realtime", "plugin"]) {
+    const liveProfile = { ...base, engine };
+    // Merely changing foreground engine never chooses the implicit draft model.
+    const unchanged = profilePayload(liveProfile, { ...other, sttEdited: false });
+    assert.equal(unchanged.stt_engine, "openai");
+    assert.equal(unchanged.stt_model, "gpt-4o-transcribe");
+    assert.equal(unchanged.stt_silence_s, 1.3);
+    const edited = classicSttEdited("openai", "gpt-4o-transcribe", "openai", other.stt);
+    const stored = profilePayload(liveProfile, { ...other, sttEdited: edited });
+    assert.equal(stored.stt_model, other.stt);
+    assert.equal(stored.mode, "live");
+    const back = profilePayload({ ...stored, engine: "classic" }, { ...other, sttEdited: false });
+    assert.equal(back.stt_model, other.stt);
+    const switched = profilePayload({ ...liveProfile, stt_engine: "custom" }, {
+      ...other, stt: "", sttEdited: classicSttEdited("openai", "gpt-4o-transcribe", "custom", ""),
+    });
+    assert.equal(switched.stt_engine, "custom");
+    assert.equal(switched.stt_model, "", "avoid carrying a foreign model to a different STT provider");
+  }
+  assert.equal(classicSttEdited("openai", "gpt-4o-transcribe", "openai", "gpt-4o-transcribe"), false);
+  assert.equal(profilePayload({ ...base, engine: GEMINI_BIO, stt_model: "" },
+    { ...other, sttEdited: false }).stt_model, "");
 });

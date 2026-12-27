@@ -3,7 +3,7 @@
   import { speaker } from "#state/panelState.js";
   import { capabilityReason } from "./ambientApi.js";
   import { activeCommitments, canViewCommitments, completeCommitment, newDraftIdentity, proposeCommitment,
-    confirmCommitment, cancelPendingCommitment, commitmentRouteGeneration } from "./commitmentsApi.js";
+    confirmCommitment, cancelPendingCommitment, commitmentRouteGeneration, draftReadbackMatches } from "./commitmentsApi.js";
 
   let state = $derived($speaker);
   let cap = $derived(state?.capabilities?.commitments);
@@ -59,9 +59,10 @@
         mutation = undefined; finishing = "";
         if (saved) void load();
         else if (uncertain) {
-          const attemptId = draftAttempt?.id, attemptGoal = goal.trim(), attemptZone = draftZone;
+          const attempt = { id: draftAttempt?.id, goal: goal.trim(), dueLocal, timeZone: draftZone };
           const rows = await load();
-          if (open && rows?.some(item => item.id === attemptId && item.status === "pending" && item.goal === attemptGoal && item.timeZone === attemptZone)) {
+          const currentDraft = { id: draftAttempt?.id, goal: goal.trim(), dueLocal, timeZone: draftZone };
+          if (open && drafting && !finishing && draftReadbackMatches(attempt, currentDraft, rows)) {
             clearDraft();
             completionMessage = "Черновик найден в обновлённом списке. Проверьте срок; напоминание ещё не создано.";
           }
@@ -100,9 +101,9 @@
         if (saved) void load();
         else if (uncertain) {
           const rows = await load();
-          if (open && rows) {
+          if (open && !finishing && rows) {
             const current = rows.find(row => row.id === item.id);
-            if (confirmDraft && current?.status === "active" && current.goal === item.goal && current.dueMs === item.dueMs && current.timeZone === item.timeZone)
+            if (confirmDraft && current?.status === "active" && current.reminderConsent === true && current.goal === item.goal && current.dueMs === item.dueMs && current.timeZone === item.timeZone)
               completionMessage = "Обновлённый список: договорённость уже подтверждена.";
             else if (!confirmDraft && !current)
               completionMessage = "Обновлённый список: черновик больше не отображается.";

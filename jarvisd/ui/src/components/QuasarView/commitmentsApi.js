@@ -38,6 +38,7 @@ export async function activeCommitments(state, signal) {
       id: item.id,
       goal: item.goal,
       status: item.status,
+      reminderConsent: typeof item.reminder_consent === "boolean" ? item.reminder_consent : undefined,
       dueMs: Number.isSafeInteger(item.due_at_ms) && item.due_at_ms > 0 ? item.due_at_ms : null,
       timeZone: typeof item.timezone === "string" ? item.timezone : undefined,
       expired: item.status === "pending" && Number.isSafeInteger(serverNow) &&
@@ -73,6 +74,16 @@ export function draftPayload(state, draft) {
   if (!draft.timeZone || draft.timeZone !== state.settings?.timezone) throw new Error("Часовой пояс изменился. Проверьте срок.");
   return { action: "propose", expected_profile: state.active, ...routeGuard(state), id: draft.id, event_id: draft.event_id,
     goal, due_local: draft.dueLocal, timezone: draft.timeZone };
+}
+
+// A lost proposal acknowledgement triggers readback, not another write.
+// Do not discard a newer edit or an entirely different draft when that GET returns.
+export function draftReadbackMatches(attempt, currentDraft, rows) {
+  return !!attempt?.id && attempt.id === currentDraft?.id &&
+    attempt.goal === currentDraft.goal && attempt.dueLocal === currentDraft.dueLocal &&
+    attempt.timeZone === currentDraft.timeZone &&
+    !!rows?.some(item => item.id === attempt.id && item.status === "pending" &&
+      item.goal === attempt.goal && item.timeZone === attempt.timeZone && item.reminderConsent === false);
 }
 
 export async function proposeCommitment(state, draft, signal) {

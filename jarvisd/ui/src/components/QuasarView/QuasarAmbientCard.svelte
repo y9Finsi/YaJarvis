@@ -1,5 +1,6 @@
 <script>
   import { untrack } from "svelte";
+  import { ambientConsentFields, ambientConsentScope } from "./optionalCapabilities.js";
   import ProactiveEvents from "#components/ProactiveEvents.svelte";
   import { toast } from "#helpers/core.js";
   import { ambientStopPending, stopAmbientFromPanel } from "#state/ambientControl.js";
@@ -40,16 +41,13 @@
   let sttOptions = $derived(ambientSttOptions(state));
   let activeSttLabel = $derived(sttOptions.find((p) => p.id === ambient?.stt_provider)?.name || ambient?.stt_provider || "не указан");
   let explicitPauseReason = $derived(
-    ambient?.pause_reason && !["none", "disabled"].includes(ambient.pause_reason) && ["paused", "disabled"].includes(ambient?.state)
+    ambientContract && ambient?.pause_reason && !["none", "disabled"].includes(ambient.pause_reason) && ["paused", "disabled"].includes(ambient?.state)
       ? pauseReasonLabel(ambient.pause_reason)
       : ""
   );
   let badgeText = $derived(
-    supported || ambient
-      ? ambientStateLabel(ambient, supported)
-      : ambientCap?.version === "1.0"
-        ? "не подключено"
-        : "не поддерживается"
+    !ambientContract ? "не поддерживается" :
+      supported || ambient ? ambientStateLabel(ambient, supported) : "не подключено"
   );
   let profileId = $derived(state?.profiles?.find((p) => p.id === state?.active)?.id || "");
   let ttlMinutes = $state(30);
@@ -88,11 +86,16 @@
   });
 
   let consentRouteFingerprint;
+  let consentScope = $derived(ambientConsentScope(state, sttRoute, savedVoskEndpoint, focused));
+  let acknowledgedConsentScope = $state("");
+  let consentFields = $derived(ambientConsentFields(state, sttRoute));
+  let hasCurrentConsent = $derived(!!consentScope && consentAck && acknowledgedConsentScope === consentScope);
   $effect(() => {
-    const next = JSON.stringify([sttRoute?.id, sttRoute?.destination, savedVoskEndpoint, focused]);
+    const next = consentScope;
     if (consentRouteFingerprint !== next) {
       consentRouteFingerprint = next;
       consentAck = false;
+      acknowledgedConsentScope = "";
     }
   });
 
@@ -160,14 +163,15 @@
   }
 
   async function handleEnable() {
-    if (!supported || running || busy || focused) return;
+    if (!supported || running || busy || focused || !hasCurrentConsent || !consentFields) return;
     busy = true;
     try {
       if (voskChanged || voskInvalid || voskSetupError) throw new Error("Сохраните или отмените настройку Vosk перед выдачей согласия.");
       await enableAmbient(state, {
         ttl_minutes: ttlMinutes,
-        consent_ack: consentAck,
+        consent_ack: hasCurrentConsent,
         stt_provider: selectedStt,
+        ...consentFields,
       });
       await reload();
       if (isAmbientActive($speaker)) toast("Разрешение на фоновое участие выдано");
@@ -242,7 +246,7 @@
 <section class="q-section" aria-label="Участие в разговоре">
   <div class="q-section-head">
     <h2 class="q-section-title">Участие в разговоре</h2>
-    <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={(!supported && running) || ambient?.state === "paused"}>
+    <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={ambientContract && ((!supported && running) || ambient?.state === "paused")}>
       {badgeText}
     </span>
   </div>
@@ -256,7 +260,7 @@
           {capabilityReason(state, "ambient", "Фоновый режим пока не подключён.")}
         {/if}
       </p>
-      {#if ambient?.error}
+      {#if ambientContract && ambient?.error}
         <p class="q-small q-err-text" role="alert">{ambient.error}</p>
       {/if}
       {#if explicitPauseReason}
@@ -280,7 +284,7 @@
       {#if silentPilot}
         <p class="q-small">Проверка без озвучки: решение на колонке, распознавание — по выбранному STT-маршруту. Реплики не звучат.</p>
       {/if}
-      {#if ambient?.error}
+      {#if ambientContract && ambient?.error}
         <p class="q-small q-err-text" role="alert">{ambient.error}</p>
       {/if}
       {#if explicitPauseReason}
@@ -314,16 +318,20 @@
             bind:value={ttlMinutes} disabled={busy} oninput={() => { consentAck = false; }} />
         </div>
         <label class="q-check">
-          <input type="checkbox" bind:checked={consentAck} disabled={busy || !sttRoute || voskChanged || voskInvalid || !!voskSetupError} />
+          <input type="checkbox" bind:checked={consentAck} disabled={busy || !consentFields || voskChanged || voskInvalid || !!voskSetupError}
+            onchange={(event) => { acknowledgedConsentScope = event.currentTarget.checked ? consentScope : ""; }} />
           <span>Все присутствующие уведомлены и согласны на временное распознавание новой речи выбранным STT.</span>
         </label>
+        {#if sttRoute && !consentFields}
+          <p class="q-small">Не удалось подтвердить текущий профиль и маршрут согласия. Обновите состояние панели; фон пока включить нельзя.</p>
+        {/if}
         {#if silentPilot}
           <p class="q-muted">Для локального решения используется недавний распознанный текст только в оперативной памяти (до 60 с). Он не записывается и не отправляется по сети.</p>
         {/if}
         <p class="q-muted">Используется один маршрут, без перебора провайдеров. При обнаруженной смене аудитории потребуется новое согласие. После перезагрузки фон выключен.</p>
         <div class="q-section-actions">
           <button type="button" class="q-btn primary"
-            disabled={busy || voskChanged || voskInvalid || !!voskSetupError || !consentAck || !sttRoute || !Number.isInteger(ttlMinutes) || ttlMinutes < AMBIENT_MIN_TTL_MINUTES || ttlMinutes > AMBIENT_MAX_TTL_MINUTES}
+            disabled={busy || voskChanged || voskInvalid || !!voskSetupError || !hasCurrentConsent || !sttRoute || !Number.isInteger(ttlMinutes) || ttlMinutes < AMBIENT_MIN_TTL_MINUTES || ttlMinutes > AMBIENT_MAX_TTL_MINUTES}
             onclick={handleEnable}>{silentPilot ? "Начать тихую проверку" : "Включить фон"}</button>
         </div>
       {:else}

@@ -10,7 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
 };
@@ -1337,13 +1337,37 @@ struct Hot {
     active_route_generation: AtomicU64,
 }
 
+// Panel consent scopes survive only for the lifetime of an exact local route.
+// A restarted process uses fresh OS randomness, so an old authenticated tab
+// cannot accidentally reuse the same initial generation. Within a process,
+// allocations (including a re-opened Store) are strictly monotonic and unique.
+// Keep all values exact in browser JS numbers; fail closed on RNG failure or
+// exhaustion rather than wrapping/reusing a generation.
+const ROUTE_GENERATION_LIMIT: u64 = 1 << 52;
+static NEXT_ROUTE_GENERATION: OnceLock<AtomicU64> = OnceLock::new();
+
+fn next_route_generation() -> io::Result<u64> {
+    let next = if let Some(next) = NEXT_ROUTE_GENERATION.get() {
+        next
+    } else {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|_| io::Error::other("Невозможно создать новый идентификатор маршрута"))?;
+        let seed = (u64::from_le_bytes(random) & ((1 << 51) - 1)).max(1);
+        NEXT_ROUTE_GENERATION.get_or_init(|| AtomicU64::new(seed))
+    };
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |generation| generation.checked_add(1).filter(|n| *n < ROUTE_GENERATION_LIMIT))
+        .map_err(|_| io::Error::other("Исчерпан срок действия идентификаторов маршрута"))
+}
+
 impl Hot {
     fn parse_tz(name: &str) -> jiff::tz::TimeZone {
         jiff::tz::TimeZone::get(name).unwrap_or(jiff::tz::TimeZone::UTC)
     }
 
-    fn new(s: &Settings) -> Self {
-        Self {
+    fn new(s: &Settings) -> io::Result<Self> {
+        Ok(Self {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
             voice_barge_in: AtomicBool::new(s.voice_barge_in),
@@ -1357,8 +1381,8 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
-            active_route_generation: AtomicU64::new(0),
-        }
+            active_route_generation: AtomicU64::new(next_route_generation()?),
+        })
     }
 
     fn sync(&self, s: &Settings) {
@@ -1395,7 +1419,7 @@ impl Store {
         };
         let Some(data) = data else {
             let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
-            let hot = Arc::new(Hot::new(&s));
+            let hot = Arc::new(Hot::new(&s)?);
             let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
             st.save(&st.inner.read().unwrap())?;
             st.apply_seed()?;
@@ -1410,7 +1434,7 @@ impl Store {
             s.auto_once = 1;
             dirty = true;
         }
-        let hot = Arc::new(Hot::new(&s));
+        let hot = Arc::new(Hot::new(&s)?);
         let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
         if dirty {
             st.save(&st.inner.read().unwrap())?;
@@ -1476,6 +1500,15 @@ impl Store {
         })
     }
 
+    /// Calibration's short-lived consent binds to the selected foreground
+    /// route. Return None on contention, rather than delaying mic delivery.
+    pub(crate) fn try_calibration_route(&self) -> Option<(String, bool, u64)> {
+        let s = self.inner.try_read().ok()?;
+        let p = s.active_profile_ref()?;
+        Some((p.id.clone(), p.engine == "gemini-live-bio" && !p.is_classic(),
+            self.hot.active_route_generation.load(Ordering::Relaxed)))
+    }
+
     /// Копия настроек.
     pub fn get(&self) -> Settings {
         self.inner.read().unwrap().clone()
@@ -1491,11 +1524,14 @@ impl Store {
         let mut g = self.inner.write().unwrap();
         let mut next = g.clone();
         f(&mut next)?;
+        let route_changed = g.active_profile_ref().map(|p| (&p.id, &p.engine))
+            != next.active_profile_ref().map(|p| (&p.id, &p.engine));
+        // Reserve before saving, so exhaustion cannot persist a route change
+        // that still uses the previous consent scope.
+        let generation = if route_changed { Some(next_route_generation()?) } else { None };
         self.save(&next)?;
-        if g.active_profile_ref().map(|p| (&p.id, &p.engine))
-            != next.active_profile_ref().map(|p| (&p.id, &p.engine))
-        {
-            self.hot.active_route_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(generation) = generation {
+            self.hot.active_route_generation.store(generation, Ordering::Relaxed);
         }
         self.hot.sync(&next);
         *g = next;
@@ -1719,7 +1755,29 @@ mod tests {
         }).unwrap();
         let restored = store.active_route_scope();
         assert_eq!((&restored.0, &restored.1), (&original.0, &original.1));
-        assert_eq!(restored.2, original.2 + 2);
+        assert!(restored.2 >= original.2 + 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reopened_store_never_reuses_previous_panel_scope() {
+        let dir = std::env::temp_dir().join(format!("jarvis-reopened-route-{}", rand_hex(8)));
+        let path = dir.join("settings.json");
+        let store = Store::open(&path).unwrap();
+        let stale = store.active_route_scope();
+        assert!((1..ROUTE_GENERATION_LIMIT).contains(&stale.2));
+        // No persistence or actual device: reopening the same synthetic
+        // settings is deterministic within this process's generation allocator.
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let current = reopened.active_route_scope();
+        assert_eq!((&stale.0, &stale.1), (&current.0, &current.1));
+        assert!(current.2 > stale.2 && current.2 < ROUTE_GENERATION_LIMIT);
+        let now = std::time::Instant::now();
+        let mut focus = crate::manual_focus::ManualFocus::default();
+        assert!(focus.activate(&current, Some(&stale.0), Some(&stale.1), Some(stale.2), true, 10, now, 0).is_err());
+        assert!(!focus.active_at(now));
+        assert!(focus.activate(&current, Some(&current.0), Some(&current.1), Some(current.2), true, 10, now, 0).is_ok());
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readInitialAudio, readVqeStatus, readVoiceInput, measurement, amplitudeMeasurement, gainMeasurement } from "./speechQuality.js";
+import { readInitialAudio, readVqeStatus, readVoiceInput, measurement, amplitudeMeasurement, gainMeasurement, readCalibrationCapability, readCalibrationState, readCalibrationAction, readSpeechHardware, calibrationErrorMessage } from "./speechQuality.js";
 
 test("initial audio contract preserves real zero and missing fields without coercion", () => {
   assert.equal(readInitialAudio({}), null);
@@ -81,4 +81,44 @@ test("zero amplitude from measured samples is real; invalid amplitude and imposs
   assert.equal(gainMeasurement("3"),"Нет измерения");
   assert.equal(readVoiceInput({voice_input:{scope:"foreground_listening_only",sampling:true,
     vqe_input:{samples:0,peak:0,rms:null,near_clip_samples:0}}}).measured,false);
+});
+
+
+test("one-shot controls require exact explicit versioned capability and supported TTL", () => {
+  const cap={version:"1.0",available:true,can_arm:true,ttl_ms:90000};
+  assert.deepEqual(readCalibrationCapability({voice_calibration:cap}),{available:true,canArm:true,ttlMs:90000});
+  assert.equal(readCalibrationCapability({voice_input:{scope:"foreground_listening_only"}}),null);
+  for(const invalid of [{...cap,version:"2"}, {...cap,available:"true"}, {...cap,can_arm:1}, {...cap,ttl_ms:0}, {...cap,ttl_ms:90001}]) {
+    assert.equal(readCalibrationCapability({voice_calibration:invalid}),null);
+  }
+  assert.equal(readCalibrationCapability({voice_calibration:{...cap,available:false}}).canArm,false);
+});
+
+test("one-shot states preserve real remaining duration, reject unknown/expired and keep uncertain duration unguessed", () => {
+  const scope="foreground_listening_only";
+  assert.deepEqual(readCalibrationState({scope,state:"armed",remaining_ms:89920}),{state:"armed",remainingMs:89920});
+  assert.deepEqual(readCalibrationState({scope,state:"ready",remaining_ms:null}),{state:"ready",remainingMs:null});
+  assert.deepEqual(readCalibrationState({scope,state:"sampling",remaining_ms:123456}),{state:"sampling",remainingMs:null});
+  assert.equal(readCalibrationState({scope,state:"ready",remaining_ms:0}),null);
+  assert.equal(readCalibrationState({scope,state:"idle",remaining_ms:300}),null);
+  assert.equal(readCalibrationState({scope:"ambient",state:"ready",remaining_ms:300}),null);
+});
+
+test("expired one-shot result cannot be displayed as passive foreground snapshot; old core is compatible", () => {
+  const voice_input={scope:"foreground_listening_only",sampling:false,state:"ready",remaining_ms:1000,vqe_input:{samples:160,peak:3,rms:2,near_clip_samples:0}};
+  const cap={version:"1.0",available:true,can_arm:false,ttl_ms:90000};
+  const ready=readSpeechHardware({voice_input,voice_calibration:cap});
+  assert.equal(ready.state.state,"ready");
+  assert.equal(ready.voice.measured,true);
+  const expired=readSpeechHardware({voice_input:{...voice_input,remaining_ms:0},voice_calibration:cap});
+  assert.equal(expired.state,null);
+  assert.equal(expired.voice,null);
+  const legacy=readSpeechHardware({voice_input:{scope:"foreground_listening_only",sampling:false,vqe_input:{samples:160,peak:3,rms:2,near_clip_samples:0}}});
+  assert.equal(legacy.capability,null);
+  assert.equal(legacy.voice.measured,true);
+  assert.equal(readCalibrationAction({ok:true}),null);
+  assert.deepEqual(readCalibrationAction({ok:true,voice_input:null}),{state:null,voice:null,cleared:true});
+  assert.equal(readCalibrationAction({ok:false,voice_input}),null);
+  assert.equal(readCalibrationAction({ok:true,voice_input}).state.state,"ready");
+  assert.doesNotMatch(calibrationErrorMessage(500,false),/https|token|key/);
 });

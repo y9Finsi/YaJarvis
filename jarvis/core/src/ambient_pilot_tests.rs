@@ -750,3 +750,41 @@ fn status_never_claims_an_active_grant_after_consent_changes_or_expires() {
         );
     }
 }
+
+#[test]
+fn ambient_panel_consent_rejects_stale_profile_engine_route_and_audience() {
+    let current = AmbientConsentScope {
+        profile: "synthetic-owner".into(),
+        engine: "synthetic-engine".into(),
+        route_generation: 19,
+        audience_generation: 8,
+    };
+    assert!(verify_consent_scope(&current, &current).is_ok());
+    let mut stale = current.clone();
+    stale.profile = "other".into();
+    assert!(verify_consent_scope(&stale, &current).is_err());
+    stale = current.clone();
+    stale.engine = "other".into();
+    assert!(verify_consent_scope(&stale, &current).is_err());
+    stale = current.clone();
+    stale.route_generation -= 2;
+    assert!(verify_consent_scope(&stale, &current).is_err());
+    stale = current.clone();
+    stale.audience_generation -= 2;
+    assert!(verify_consent_scope(&stale, &current).is_err());
+    stale = current.clone();
+    stale.profile.clear();
+    assert!(verify_consent_scope(&stale, &stale).is_err());
+}
+
+#[test]
+fn ambient_stt_destination_ack_is_exact_and_never_implicitly_substituted() {
+    let current = SttRoute::Vosk("127.0.0.1:2700".parse().unwrap());
+    let previous = SttRoute::Vosk("127.0.0.1:2701".parse().unwrap());
+    assert!(verify_destination(current, &current.destination()).is_ok());
+    assert!(verify_destination(current, &previous.destination()).is_err());
+    assert!(verify_destination(current, &SttRoute::Rnnt.destination()).is_err());
+    assert!(verify_destination(current, "").is_err());
+    assert!(verify_destination(SttRoute::Rnnt, &SttRoute::Rnnt.destination()).is_ok());
+    assert!(verify_destination(SttRoute::Rnnt, &current.destination()).is_err());
+}

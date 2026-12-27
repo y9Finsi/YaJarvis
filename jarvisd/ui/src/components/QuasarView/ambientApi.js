@@ -1,5 +1,6 @@
 // UI-2/3 contract adapter. Use the same authenticated transport as the stock panel.
 import { api } from "#helpers/core.js";
+import { ambientConsentFields } from "./optionalCapabilities.js";
 
 export const AMBIENT_MIN_TTL_MINUTES = 1;
 export const AMBIENT_MAX_TTL_MINUTES = 480;
@@ -150,13 +151,18 @@ export async function enableAmbient(state, input = {}, req = api) {
     throw new Error(`Срок действия должен быть от ${AMBIENT_MIN_TTL_MINUTES} до ${AMBIENT_MAX_TTL_MINUTES} минут.`);
   }
   const stt = typeof input.stt_provider === "string" ? input.stt_provider.trim() : "";
-  if (!ambientSttOptions(state).some((route) => route.id === stt)) {
+  const route = ambientSttOptions(state).find(route => route.id === stt);
+  if (!route) {
     throw new Error("Выберите одного поставщика STT для фонового режима.");
+  }
+  const fields = ambientConsentFields(state, route);
+  if (!fields || Object.entries(fields).some(([key, value]) => input[key] !== value)) {
+    throw new Error("Профиль или маршрут согласия изменился. Подтвердите согласие заново.");
   }
   return req(
     "POST",
     "/api/ambient/enable",
-    { ttl_minutes: ttl, consent_ack: true, stt_provider: stt, ...(isSilentPilot(state) ? { silent_pilot: true } : {}) }
+    { ttl_minutes: ttl, consent_ack: true, stt_provider: stt, ...fields, ...(isSilentPilot(state) ? { silent_pilot: true } : {}) }
   );
 }
 

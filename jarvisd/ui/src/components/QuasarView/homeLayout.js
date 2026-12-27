@@ -1,28 +1,34 @@
 export const HOME_LAYOUT_KEY = "yajarvis.quasar.home-layout";
 export const HOME_WIDGETS = Object.freeze({
-  stats: "Состояние колонки",
   chat: "Общение",
-  events: "События",
   player: "Плеер",
   schedule: "Расписание",
+  stats: "Состояние колонки",
+  events: "События",
+  updates: "Обновления",
   metrics: "Диагностика",
   logs: "Логи",
-  updates: "Обновления",
 });
 const widgetIds = Object.keys(HOME_WIDGETS);
-const fullWidth = ["stats", "chat", "events", "updates"];
+const fullWidth = ["chat", "stats", "events", "updates"];
+const defaultHidden = ["metrics", "logs"];
+
+function isRecord(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
 
 function widgetList(value, fallback) {
   return Array.isArray(value) ? [...new Set(value.filter((id) => widgetIds.includes(id)))] : [...fallback];
 }
 
 export function normalizeHomeLayout(value) {
-  const order = widgetList(value?.order, []);
+  const saved = isRecord(value);
+  const order = widgetList(saved ? value.order : null, []);
   return {
-    columns: value?.columns === 1 ? 1 : 2,
+    columns: saved && value.columns === 1 ? 1 : 2,
     order: [...order, ...widgetIds.filter((id) => !order.includes(id))],
-    full: widgetList(value?.full, fullWidth),
-    hidden: widgetList(value?.hidden, value && typeof value === "object" ? [] : ["metrics", "logs"]),
+    full: widgetList(saved ? value.full : null, fullWidth),
+    hidden: widgetList(saved ? value.hidden : null, saved ? [] : defaultHidden),
   };
 }
 

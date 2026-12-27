@@ -12,10 +12,11 @@
 
   let state = $derived($speaker);
   let personaCap = $derived(state?.capabilities?.persona);
+  let bioPlugin = $derived(state?.realtime_plugins?.find((plugin) => plugin.id === "gemini-live-bio"));
   let hasPersona = $derived(hasCapability(state, "persona"));
   let privateCap = $derived(state?.capabilities?.private_mode);
   let hasPrivate = $derived(hasCapability(state, "private_mode"));
-  let personaStatus = $derived(hasPersona ? "доступно" : personaCap ? "не подключено" : "не поддерживается");
+  let personaStatus = $derived(hasPersona ? "доступно" : bioPlugin?.running ? "в плагине" : bioPlugin ? "плагин выключен" : "в профиле");
   let privateStatus = $derived(hasPrivate ? privateModeLabel(state?.private_mode) : privateCap ? "не подключено" : "не поддерживается");
 </script>
 
@@ -27,12 +28,18 @@
   <div class="q-panel">
     {#if !hasPersona}
       <p class="q-muted">
-        {#if personaCap}
-          {capabilityReason(state, "persona", "Настройка характера и настроений пока не подключена.")}
+        Характер выбирается в профиле ассистента. {#if bioPlugin}
+          Юмор, прямота, эмпатия, подробность и настроение Gemini Live + Bio настраиваются отдельно в плагине. Состояние текущего разговора здесь не показывается.
+        {:else if personaCap}
+          {capabilityReason(state, "persona", "Дополнительные настройки настроения не подключены.")}
         {:else}
-          Настройка характера и настроений не поддерживается в этой версии ядра.
+          Дополнительные настройки настроения требуют плагина Gemini Live + Bio.
         {/if}
       </p>
+      <div class="row">
+        <a class="btn sm" href="/characters">Открыть характеры</a>
+        {#if bioPlugin}<a class="btn sm" href="/plugins/gemini-live-bio">Настройки Gemini Live + Bio</a>{/if}
+      </div>
     {:else}
       {@const persona = state?.persona || {}}
       <div class="q-chip-row">

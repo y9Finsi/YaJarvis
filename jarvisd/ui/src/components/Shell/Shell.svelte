@@ -7,7 +7,7 @@
   import PinButton from "./PinButton.svelte";
   import HouseCall from "./HouseCall.svelte";
   import QuickFind from "./QuickFind.svelte";
-  import { onMount, setContext } from "svelte";
+  import { onMount, setContext, tick, untrack } from "svelte";
   import { act, api, icon, observePills, tip, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import { subscribeMusic } from "#state/player.js";
@@ -70,7 +70,24 @@
   let selected=$derived(index ? "" : current?.[2]);
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
-  let isQuasarSettingsOverlay = $derived(useQuasar && desktop && isQuasarSettingsOverlayUrl(route.url));
+  let quasarOverlayFamily = $derived(useQuasar && isQuasarSettingsOverlayUrl(route.url));
+  let viewportReady = $state(false);
+  let quasarOverlayMode = $state(null);
+  let quasarSettingsFrame = $state();
+  let mobileSections = $state(false);
+  let mobileSectionsButton = $state();
+  let quasarBackScroll = 0;
+  let quasarBackLink = "";
+  let isQuasarSettingsOverlay = $derived(quasarOverlayFamily && quasarOverlayMode === true);
+  // Moving the {children} snippet from the inline frame to the dialog remounts
+  // form controls. Pick a presentation on entry; resize changes CSS, not owner.
+  $effect.pre(() => {
+    if (!viewportReady || !quasarOverlayFamily) {
+      quasarOverlayMode = null;
+    } else if (untrack(() => quasarOverlayMode) === null) {
+      quasarOverlayMode = untrack(() => desktop);
+    }
+  });
   let modal=$derived((!useQuasar && active && desktop && !!current && !pinnedView) || isQuasarSettingsOverlay);
   let links=$derived(destinations.filter(([group,label,,,keys]) => matches(filter,group,label,keys)));
   let showQuasarSettingsLink = $derived(useQuasar && matches(filter, "Настройки Quasar", "вид оформление 3D фон приватность"));
@@ -83,16 +100,19 @@
     loadPinnedSections();
     const mq=matchMedia("(min-width:861px)");
     const refresh=()=>desktop=mq.matches;
-    refresh();mq.addEventListener("change",refresh);
+    refresh();viewportReady=true;mq.addEventListener("change",refresh);
     return ()=>mq.removeEventListener("change",refresh);
   });
   beforeNavigate(({from,to})=>{
-    if(!desktop||!to||!from)return;
+    if(!to||!from)return;
     if(useQuasar) {
       if(isQuasarSettingsOverlayUrl(from.url)||!isQuasarSettingsOverlayUrl(to.url))return;
       previous=from.url.pathname+from.url.search+from.url.hash;
+      quasarBackScroll=window.scrollY;
+      quasarBackLink=to.url.pathname+to.url.search+to.url.hash;
       return;
     }
+    if(!desktop)return;
     if(settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
     previous=from.url.pathname+from.url.search+from.url.hash;
     // Keep an inert visual copy of the page under the modal. Never clone form values.
@@ -114,19 +134,65 @@
     if(!modal) backdrop?.replaceChildren();
     if(!current) filter="";
     if(nextSelected && nextSelected !== prevSelected){
-      if((modal || pinnedView) && panel) panel.scrollTop=0;
-      if(modal && panel){
+      if(!useQuasar && (modal || pinnedView) && panel) panel.scrollTop=0;
+      if(!useQuasar && modal && panel){
         panel.focus({preventScroll:true});
         document.querySelector(".preferences .chosen")?.scrollIntoView({block:"nearest"});
       }
     }
     prevSelected = nextSelected;
   });
-  function closeSettings(){void goto(previous,{replaceState:true,keepFocus:false})}
+  $effect(() => {
+    // Includes hash-only destinations and directly opened dialogs. A resize is
+    // deliberately not a dependency, so text selection/caret are left alone.
+    route.url;
+    const target = isQuasarSettingsOverlay && panel;
+    mobileSections = false;
+    if (!target) return;
+    target.scrollTop = 0;
+    target.focus({preventScroll:true});
+  });
+  async function closeSettings(){
+    if (!isQuasarSettingsOverlay) {
+      void goto(previous,{replaceState:true,keepFocus:false});
+      return;
+    }
+    const target=previous, trigger=quasarBackLink, offset=quasarBackScroll;
+    try {
+      await goto(target,{replaceState:true,keepFocus:false,noScroll:true});
+      await tick();
+      if (isQuasarSettingsOverlay) return;
+      window.scrollTo({top:offset,behavior:"instant"});
+      const view=document.getElementById("view");
+      const source=Array.from(document.querySelectorAll(".qview a[href]")).find((a)=>
+        a.getAttribute("href")===trigger && a.getClientRects().length);
+      (source || view)?.focus({preventScroll:true});
+    } catch { /* an unsaved-draft guard can cancel the close */ }
+  }
   function keydown(event){
-    if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
+    if(document.querySelector("dialog[open]")||event.defaultPrevented)return;
+    if(event.key==="Tab" && isQuasarSettingsOverlay && quasarSettingsFrame){
+      const controls=Array.from(quasarSettingsFrame.querySelectorAll(
+        'a[href],button,input:not([type="hidden"]),select,textarea,[tabindex]'
+      )).filter((el)=>el.tabIndex>=0 && !el.matches(":disabled") && el.getClientRects().length);
+      if(!controls.length)return;
+      const current=document.activeElement, first=controls[0], last=controls.at(-1);
+      const outside=!quasarSettingsFrame.contains(current);
+      if(outside||(event.shiftKey ? current===first : current===last)){
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      }
+      return;
+    }
+    if(event.key!=="Escape")return;
     if($wizardRequest){event.preventDefault();closeWizard();return;}
-    if (modal) closeSettings();
+    if(isQuasarSettingsOverlay && !desktop && mobileSections){
+      event.preventDefault();
+      mobileSections=false;
+      mobileSectionsButton?.focus();
+      return;
+    }
+    if(modal)void closeSettings();
   }
   let dockHidden = $state(false);
   let dragged = $state("");
@@ -228,8 +294,8 @@
 
 <svelte:window onkeydown={keydown} />
 
-{#snippet preferences()}
-    <nav class="preferences" aria-label="Разделы настроек">
+{#snippet preferences(quasarOverlay = false)}
+    <nav id={quasarOverlay ? "q-overlay-sections" : undefined} class="preferences" aria-label="Разделы настроек">
       <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
       {#if showQuasarSettingsLink}
         <div class="pref-row"><a href="/speaker">{@html icon("tune")}<span class="pref-t">Вид Quasar и приватность</span></a></div>
@@ -264,9 +330,13 @@
   </div>
   {#if isQuasarSettingsOverlay}
     <button class="dim-settings q-dim-settings" tabindex="-1" aria-label="Закрыть настройки" onclick={closeSettings}></button>
-    <div class="settings-frame overlay q-settings-overlay" role="dialog" aria-modal="true" aria-label="Настройки">
-      {@render preferences()}
+    <div class="settings-frame overlay q-settings-overlay" class:mobile-sections-open={mobileSections}
+      bind:this={quasarSettingsFrame} role="dialog" aria-modal="true" aria-label="Настройки">
+      {@render preferences(true)}
       <header class="preferences-head"><span>Настройки</span>{@html icon("right")}<b>{current?.[0] || "Система"}</b>
+        <button type="button" class="q-btn q-overlay-sections-toggle" aria-expanded={mobileSections}
+          aria-controls="q-overlay-sections" bind:this={mobileSectionsButton}
+          onclick={() => mobileSections=!mobileSections}>Разделы</button>
         <button type="button" class="ib" aria-label="Закрыть" onclick={closeSettings}>{@html icon("x")}</button>
       </header>
       <main class="view settings-list" data-route={page} id="view" tabindex="-1" use:observePills bind:this={panel}>
@@ -378,7 +448,34 @@
 <div id="toast" class="toast" role="status" popover="manual"></div>
 
 <style>
-  .phone-dock {display:none}
+  .phone-dock, .q-settings-overlay .q-overlay-sections-toggle {display:none}
+  @media(max-width:860px) {
+    :global(body:has(.q-settings-overlay)) {overflow:hidden}
+    .q-dim-settings {position:fixed;inset:0;border:0}
+    .settings-frame.overlay.q-settings-overlay {
+      position:fixed;inset:8px;
+      display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);
+      overflow:hidden;border:1px solid var(--q-border-strong);
+    }
+    .q-settings-overlay .preferences-head {
+      grid-column:1;grid-row:1;min-width:0;min-height:56px;padding:4px 8px;gap:8px;
+    }
+    .q-settings-overlay .preferences-head > span,
+    .q-settings-overlay .preferences-head > :global(.ic) {display:none}
+    .q-settings-overlay .preferences-head b {flex:1;min-width:0;overflow-wrap:anywhere}
+    .q-settings-overlay .preferences-head .ib {margin:0;flex:none;min-width:44px;min-height:44px}
+    .q-settings-overlay .q-overlay-sections-toggle {display:inline-flex;flex:none}
+    .q-settings-overlay :global(.preferences) {
+      display:none;grid-column:1;grid-row:2;max-height:min(38dvh,320px);
+      border-right:0;border-bottom:1px solid var(--q-border);
+    }
+    .q-settings-overlay.mobile-sections-open :global(.preferences) {display:block}
+    .q-settings-overlay > .view {
+      grid-column:1;grid-row:3;min-width:0;min-height:0;
+      max-height:none;width:100%;margin:0;padding:12px 14px max(16px,env(safe-area-inset-bottom));
+      overflow:auto;overscroll-behavior:contain;
+    }
+  }
   .pref-quasar-foot {display:flex;gap:6px;padding:12px 6px 4px;margin-top:12px;border-top:1px solid var(--soft-line)}
   .pref-quasar-foot .btn {flex:1;justify-content:center;font-size:12px;min-height:32px;border-radius:999px}
   .phone-foot {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:28px;color:var(--fg3);font-size:13px}

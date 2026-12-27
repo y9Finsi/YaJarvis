@@ -5,6 +5,12 @@ export let S = null;
 export let journal = [];
 export let journalHasMore = false;
 
+let stateRevision = 0;
+let reloadRequest = 0;
+let reloadApplied = 0;
+let journalRequest = 0;
+let journalApplied = 0;
+
 export const speaker = writable(null);
 export const access = writable({ status: "loading" });
 export const routeRequests = writable(0);
@@ -18,7 +24,10 @@ export function refreshRoute() {
 }
 
 export async function reload(signal) {
+  const request = ++reloadRequest;
   const state = await api("GET", "/api/state", undefined, { signal });
+  if (request < reloadApplied) return;
+  reloadApplied = request;
   state.live_voices ||= [];
   state.prompts ||= [];
   state.profiles ||= [];
@@ -30,12 +39,32 @@ export async function reload(signal) {
   state.grok_voice_groups ||= [];
   state.chatgpt ||= {};
   state.sys ||= {};
+  stateRevision++;
   S = state;
   speaker.set(state);
 }
 
+// PUT Vosk setup returns the new capability and redacted status together.
+// Publish them immediately; a stale GET begun before changing the destination
+// must never restore the old route or present stale informed-consent text.
+export function acceptAmbientSetupState(result) {
+  if (!S || result?.ok !== true || result?.capability?.version !== "1.0" ||
+      result.capability.vosk_lan_setup !== true || !result.ambient) return false;
+  reloadApplied = ++reloadRequest;
+  stateRevision++;
+  S.capabilities = { ...S.capabilities, ambient: result.capability };
+  S.ambient = result.ambient;
+  speaker.set({ ...S });
+  return true;
+}
+
 export async function readJournal(signal) {
+  const revision = stateRevision;
+  const request = ++journalRequest;
   const data = await api("GET", "/api/journal", undefined, { signal });
+  // An older poll must not replace newly confirmed stop/status or a new login's state.
+  if (revision !== stateRevision || request < journalApplied) return true;
+  journalApplied = request;
   if (data.version && S.version && data.version !== S.version) {
     location.reload();
     return false;
@@ -50,15 +79,28 @@ export async function readJournal(signal) {
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
   if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
+  let changed = false;
   if ((data.last_profile || null) !== (S.last_profile || null)) {
     S.last_profile = data.last_profile || null;
-    speaker.set({ ...S });
+    changed = true;
   }
   S.sys = data.sys || {};
   if (data.active && S.active !== data.active) {
     S.active = data.active;
-    speaker.set({ ...S });
+    changed = true;
   }
+  // Existing authenticated journal poll supplies only redacted mode snapshots.
+  // Older cores omit them; no second timer or read request is added.
+  for (const key of ["ambient", "private_mode"]) {
+    if (S.capabilities?.[key]?.version !== "1.0") continue;
+    const snapshot = data[key];
+    if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot) &&
+        JSON.stringify(snapshot) !== JSON.stringify(S[key])) {
+      S[key] = snapshot;
+      changed = true;
+    }
+  }
+  if (changed) speaker.set({ ...S });
   return true;
 }
 

@@ -75,6 +75,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
+  import { setUiView, uiView } from "#components/QuasarView/viewMode.js";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { page } from "$app/state";
@@ -537,6 +538,16 @@
     "Если микрофон пропал на три минуты или панель не отвечает, Джарвис перезапускает сам себя (не чаще раза в полчаса и трёх раз за загрузку; не во время будильника). Алису и саму колонку не трогает.")}
 {/snippet}
 
+{#snippet uiViewFields()}
+  <div class="f">
+    <label for="panel-ui-view">Вид панели</label>
+    <SettingSelect id="panel-ui-view" label="Вид панели" value={$uiView}
+      options={[["stock", "Штатный (YaJarvis)"], ["quasar", "Quasar Bridge"]]}
+      onchange={(mode) => setUiView(mode)} />
+    <small>При сбое Quasar всегда доступен прямой вход в штатный вид по адресу <code>/?view=stock</code>.</small>
+  </div>
+{/snippet}
+
 {#snippet languageFields()}
   <div class="f">
     <label for="speaker-language">Язык общения</label>
@@ -689,6 +700,7 @@
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}
   {@render settingSection("Умный дом и музыка", "", homeFields)}
   {@render settingSection("Обслуживание", "", maintenanceFields)}
+  {@render settingSection("Оформление панели", "Выбор хранится только в этом браузере", uiViewFields)}
 {/if}
 
 </div>

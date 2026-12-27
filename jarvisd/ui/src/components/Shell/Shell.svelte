@@ -12,9 +12,29 @@
   import { closeWizard, wizardRequest } from "#state/wizard.js";
   import { profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
+  import { applyInitialViewFromUrl, setUiView, uiView } from "#components/QuasarView/viewMode.js";
 
   let { access, login, logout, sidebar, orb, navigation, children } = $props();
   let active = $derived(access.status === "active");
+  let QuasarShell = $state.raw(null);
+  let quasarError = $state("");
+  let useQuasar = $derived(active && $uiView === "quasar");
+
+  $effect(() => {
+    if (!useQuasar || QuasarShell) return;
+    let cancelled = false;
+    quasarError = "";
+    void import("#components/QuasarView/QuasarShell.svelte").then(({ default: component }) => {
+      if (!cancelled) QuasarShell = component;
+    }).catch((error) => {
+      if (!cancelled) {
+        quasarError = error?.message || "Не удалось загрузить вид Quasar";
+        toast("Ошибка загрузки Quasar — возвращаю штатный вид", true);
+        setUiView("stock", { force: true });
+      }
+    });
+    return () => { cancelled = true; };
+  });
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
@@ -40,7 +60,7 @@
     }
   });
 
-  let desktop=$state(false), filter=$state(""), previous=$state("/"), backdrop, panel=$state();
+  let desktop=$state(false), filter=$state(""), previous=$state("/"), backdrop=$state(), panel=$state();
   let current=$derived(settingFor(route.url));
   let index=$derived(active && !desktop && route.url.pathname==="/speaker" && !route.url.hash);
   let selected=$derived(index ? "" : current?.[2]);
@@ -64,6 +84,7 @@
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
   let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id)));
   onMount(()=>{
+    applyInitialViewFromUrl();
     try {
       const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
       if(Array.isArray(saved))pins=[...new Set(saved.filter(p=>typeof p==="string"))];
@@ -107,7 +128,7 @@
   function keydown(event){
     if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
     if($wizardRequest){event.preventDefault();closeWizard();return;}
-    if(modal)closeSettings();
+    if (!useQuasar && modal) closeSettings();
   }
   let dockHidden = $state(false);
   let dragged = $state("");
@@ -210,6 +231,17 @@
 <svelte:window onkeydown={keydown} />
 
 <Gate {access} {login} />
+{#if useQuasar && QuasarShell}
+  <QuasarShell {logout} {sidebar} {orb} {navigation} {children} />
+  {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
+  {#if active}<HouseCall />{/if}
+{:else}
+{#if quasarError}
+  <div class="offline" role="alert">
+    {quasarError}
+    <button type="button" class="btn sm" onclick={() => { quasarError = ""; setUiView("stock", { force: true }); }}>Штатный вид</button>
+  </div>
+{/if}
 <div id="app" class="app" class:hidden={!active}>
   <aside inert={modal} class="side" id="side">
     <a class="brand" href="/"><span class="orb" id="orb" data-s={orb.state} role="img" aria-label={orb.text} title={orb.text}><i></i></span><span class="brand-t"><b>YaJarvis</b><small id="ver">v{sidebar?.version ?? "…"}</small></span></a>
@@ -323,6 +355,7 @@
   </div>
   {#if active}<HouseCall />{/if}
 </div>
+{/if}
 <div id="toast" class="toast" role="status" popover="manual"></div>
 
 <style>

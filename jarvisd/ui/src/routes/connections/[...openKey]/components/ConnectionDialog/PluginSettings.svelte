@@ -5,7 +5,8 @@
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { trackDraft } from "#helpers/drafts.js";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
@@ -116,6 +117,8 @@
     }
     return Object.is(value, initial) ? [] : [[key, value]];
   })));
+
+  onMount(() => trackDraft(() => Object.keys(changes).length > 0));
 
   async function save() {
     if (saving || !Object.keys(changes).length) return;

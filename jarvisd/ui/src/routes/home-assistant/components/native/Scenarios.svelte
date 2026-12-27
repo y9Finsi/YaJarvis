@@ -1,15 +1,16 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api, toast } from "#helpers/core.js";
   import { QUESTION, trackDraft } from "#helpers/drafts.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
 
-  let { data, reload } = $props();
+  let { data, reload, requestedScenario = "" } = $props();
 
   const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
   const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство" };
   const ACTION_TYPES = { device: "Устройства", ha: "Устройства Home Assistant", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
+  const TEMPLATE_ACTIONS = { night_pause: "Ночная пауза", briefing: "Утренняя сводка" };
   const OPS = { eq: "равно", ne: "не равно", gt: "больше", lt: "меньше", changed: "изменилось" };
   // Подписи булевых состояний датчиков: дверь «открыто/закрыто», движение «движение/тихо».
   const BOOL_LABELS = {
@@ -31,7 +32,20 @@
   let draft = $state(null);
   let origin = "";
   const changed = () => Boolean(draft) && JSON.stringify(draft) !== origin;
-  onMount(() => trackDraft(changed, (url) => url.pathname === "/home-assistant"));
+  onMount(() => trackDraft(changed, (url) =>
+    url.pathname === "/home-assistant" && (url.searchParams.get("scenario") || "") === requestedScenario));
+
+  $effect(() => {
+    const target = requestedScenario;
+    if (!target) return;
+    untrack(() => {
+      if (target === "new") edit(null);
+      else {
+        const match = scenarios.find((s) => s.id === target);
+        if (match) edit(match);
+      }
+    });
+  });
 
   function open(scenario) {
     for (const t of scenario.triggers || []) if (t.type === "device" && t.for == null) t.for = 0;
@@ -229,14 +243,15 @@
     <button type="button" class="btn sm" onclick={() => edit(null)}>{@html svg("plus", "ti")} Новый сценарий</button>
   </div>
 
-  {#if scenarios.length === 0}
+  {#if data.templates?.length}
     <div class="tpl">
       <span class="lead">Готовые:</span>
       {#each data.templates || [] as t (t.name)}
         <button type="button" class="btn ghost sm" onclick={() => fromTemplate(t)}>{t.name}</button>
       {/each}
     </div>
-  {:else}
+  {/if}
+  {#if scenarios.length}
     <div class="list">
       {#each scenarios as s (s.id)}
         <div class="sc" class:off={!s.enabled}>
@@ -364,10 +379,12 @@
 
     <section class="blk">
       <h2>Сделать</h2>
+      {#if draft.once_per_day}<small>Сценарий выполняется не чаще одного раза в день.</small>{/if}
+      {#if draft.wait_for_speech_end}<small>Следующие действия ждут, пока закончится озвучка.</small>{/if}
       {#each draft.actions as a, i (i)}
         <div class="item">
           <div class="item-h">
-            <b>{ACTION_TYPES[a.type]}</b>
+            <b>{ACTION_TYPES[a.type] || TEMPLATE_ACTIONS[a.type] || "Действие из шаблона"}</b>
             <span class="mv">
               {#if i > 0}<button type="button" class="x" aria-label="Выше" onclick={() => { const [x] = draft.actions.splice(i, 1); draft.actions.splice(i - 1, 0, x); }}>{@html svg("up")}</button>{/if}
               <button type="button" class="x" aria-label="Убрать" onclick={() => draft.actions.splice(i, 1)}>{@html svg("x")}</button>
@@ -425,6 +442,10 @@
             <div class="row"><input type="number" min="0" max="3600" class="num" bind:value={a.seconds}> секунд</div>
           {:else if a.type === "volume"}
             <div class="row"><input type="number" min="0" max="10" class="num" bind:value={a.level}> из 10</div>
+          {:else if a.type === "night_pause"}
+            <small>{a.enabled ? "Включает" : "Выключает"} ночную паузу{a.until ? ` до ${a.until}` : ""}{a.respect_dnd ? " · учитывает «Не беспокоить»" : ""}.</small>
+          {:else if a.type === "briefing"}
+            <small>Источники: {(a.sources || []).join(", ") || "не указаны"}.</small>
           {:else if a.type === "scenario"}
             <select bind:value={a.id}>{#each scenarios.filter((s) => s.id !== draft.id) as s (s.id)}<option value={s.id}>{s.name}</option>{/each}</select>
           {/if}

@@ -10,6 +10,8 @@
   // Одна страница: всё в одном списке, настройки — под шестерёнкой (?view=settings).
   let view = $derived(page.url.searchParams.get("view") === "settings" ? "settings" : "list");
   let section = $derived(page.url.searchParams.get("section") || "");
+  let requestedScenario = $derived(page.url.searchParams.get("scenario") || "");
+  let showScenarios = $derived(page.url.hash === "#scenarios" || !!requestedScenario);
   let data = $state.raw(null);
   let error = $state("");
   let timer = null;
@@ -81,7 +83,7 @@
 {/snippet}
 
 {#snippet nativeScenarios()}
-  {#if data}<Scenarios {data} reload={load} />{/if}
+  {#if data}<Scenarios {data} {requestedScenario} reload={load} />{/if}
 {/snippet}
 
 {#snippet nativeDevices()}
@@ -96,7 +98,7 @@
   {/if}
 {/snippet}
 
-<SmartHome {view} {section} {header} {nativeScenarios} nativeScenarioCount={scenarios.length} {nativeDevices} {settingsExtra} />
+<SmartHome {view} {section} {header} {showScenarios} {nativeScenarios} nativeScenarioCount={scenarios.length} {nativeDevices} {settingsExtra} />
 
 <style>
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

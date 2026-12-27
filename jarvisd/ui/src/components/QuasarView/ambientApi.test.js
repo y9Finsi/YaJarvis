@@ -1,0 +1,225 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  ambientStateLabel,
+  approvedPublicFacts,
+  enableAmbient,
+  filterNeutralEvents,
+  getAmbientFacts,
+  getAmbientStatus,
+  hasAmbientCapability,
+  hasVoskLanSetup,
+  hasCapability,
+  isAmbientActive,
+  isSilentPilot,
+  normalizeVoskLanEndpoint,
+  privateModeLabel,
+  revokeAmbientFact,
+  saveAmbientFact,
+  saveVoskLanEndpoint,
+  sendAmbientFeedback,
+  stopAmbient,
+  summarizeAggregates,
+} from "./ambientApi.js";
+
+function makeRecorder(response = { ok: true }) {
+  const calls = [];
+  const fn = async (method, url, body) => {
+    calls.push({ method, url, body });
+    return response;
+  };
+  return { calls, fn };
+}
+
+test("fx-15 old core without capabilities.ambient blocks all ambient calls", async () => {
+  const oldCoreState = { version: "0.11.6", plugins: [] };
+  assert.equal(hasAmbientCapability(oldCoreState), false);
+  assert.equal(isAmbientActive(oldCoreState), false);
+
+  const rec = makeRecorder();
+  await assert.rejects(() => getAmbientStatus(oldCoreState, rec.fn));
+  await assert.rejects(() => enableAmbient(oldCoreState, { ttl_minutes: 30, consent_ack: true, stt_provider: "local" }, rec.fn));
+  await assert.rejects(() => stopAmbient(oldCoreState, rec.fn));
+  await assert.rejects(() => sendAmbientFeedback(oldCoreState, { rating: "good", ts_ms: 1000 }, rec.fn));
+  assert.equal(rec.calls.length, 0);
+});
+
+test("enableAmbient rejects missing consent_ack and out-of-range TTL", async () => {
+  const state = { capabilities: { ambient: { available: true, version: "1.0" } }, stt_plugins: [{ id: "my-stt" }] };
+  const rec = makeRecorder();
+
+  await assert.rejects(() => enableAmbient(state, { ttl_minutes: 30, consent_ack: false, stt_provider: "local" }, rec.fn));
+  await assert.rejects(() => enableAmbient(state, { ttl_minutes: 0, consent_ack: true, stt_provider: "local" }, rec.fn));
+  await assert.rejects(() => enableAmbient(state, { ttl_minutes: 481, consent_ack: true, stt_provider: "local" }, rec.fn));
+  await assert.rejects(() => enableAmbient(state, { ttl_minutes: 30, consent_ack: true, stt_provider: "" }, rec.fn));
+  assert.equal(rec.calls.length, 0);
+
+  await enableAmbient(state, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt", extra: "ignored" }, rec.fn);
+  assert.equal(rec.calls.length, 1);
+  assert.equal(rec.calls[0].method, "POST");
+  assert.equal(rec.calls[0].url, "/api/ambient/enable");
+  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 60, consent_ack: true, stt_provider: "my-stt" });
+});
+
+test("stopAmbient sends POST /api/ambient/stop", async () => {
+  const state = { capabilities: { ambient: { available: true, version: "1.0" } } };
+  const rec = makeRecorder();
+
+  await stopAmbient(state, rec.fn);
+  assert.equal(rec.calls.length, 1);
+  assert.equal(rec.calls[0].method, "POST");
+  assert.equal(rec.calls[0].url, "/api/ambient/stop");
+  assert.deepEqual(rec.calls[0].body, { revoke_grant: true });
+});
+
+test("sendAmbientFeedback strips extra text fields and sends only rating + ts_ms", async () => {
+  const state = { capabilities: { ambient: { available: true, version: "1.0" } } };
+  const rec = makeRecorder();
+
+  await sendAmbientFeedback(
+    state,
+    { rating: "interrupted", ts_ms: 1798346490000, text: "secret", transcript: "raw audio", note: "private" },
+    rec.fn
+  );
+  assert.equal(rec.calls.length, 1);
+  assert.equal(rec.calls[0].url, "/api/ambient/feedback");
+  assert.deepEqual(rec.calls[0].body, { rating: "interrupted", ts_ms: 1798346490000 });
+});
+
+test("UI-3 capabilities stay inert when missing", () => {
+  const oldCore = { version: "0.11.6", capabilities: {} };
+  for (const cap of ["persona", "commitments", "mac", "private_mode", "quiet_hours", "events"]) {
+    assert.equal(hasCapability(oldCore, cap), false);
+  }
+});
+
+test("guest mode strips private items and raw output from neutral events summary", () => {
+  const events = [
+    { event_id: "e1", neutral_summary: "Задача завершена", status: "completed", private: false, raw_output: "secret log" },
+    { event_id: "e2", neutral_summary: "Личное напоминание", status: "info", private: true },
+    { event_id: "e3", neutral_summary: "Секрет владельца", status: "info", audience_scope: "owner_only" },
+  ];
+  const guestView = filterNeutralEvents(events, "guest");
+  assert.equal(guestView.length, 1);
+  assert.equal(guestView[0].id, "e1");
+  assert.equal(guestView[0].title, "Задача завершена");
+  assert.equal("raw_output" in guestView[0], false);
+  assert.equal(filterNeutralEvents(events, "owner_only").length, 3);
+});
+
+const ready = { capabilities: { ambient: { available: true, version: "1.0" } }, profiles: [{ id: "test-profile" }] };
+
+test("facts round trip the strict v1 schema and cannot include a private or unapproved phrase", async () => {
+  const expiry = Date.now() + 60_000;
+  const rec = makeRecorder({ removed: true });
+  const input = {
+    profile: "test-profile", topic: " bikes ", line: " Our group cycles ", source_ref: "synthetic note",
+    audience_scope: "public", expires_at_ms: expiry, approved: false, revoked: true, transcript: "ignored",
+  };
+  await saveAmbientFact(ready, input, rec.fn);
+  const { id, ...fields } = rec.calls[0].body;
+  assert.match(id, /^fact-[a-f0-9]{32}$/);
+  assert.deepEqual(fields, { profile: "test-profile", topic: "bikes", line: "Our group cycles", source_ref: "synthetic note",
+    audience_scope: "public", approved: true, expires_at_ms: expiry, revoked: false });
+  await getAmbientFacts(ready, rec.fn);
+  await revokeAmbientFact(ready, "test/fact", rec.fn);
+  assert.deepEqual(rec.calls.map(({ method, url }) => [method, url]), [
+    ["POST", "/api/ambient/facts"], ["GET", "/api/ambient/facts"], ["DELETE", "/api/ambient/facts/test%2Ffact"],
+  ]);
+  for (const patch of [{ profile: "unknown" }, { topic: "" }, { source_ref: "" }, { expires_at_ms: null },
+                       { expires_at_ms: 0 }, { expires_at_ms: "123" }, { audience_scope: "owner_only" }]) {
+    await assert.rejects(() => saveAmbientFact(ready, { ...input, ...patch }, rec.fn));
+  }
+  assert.equal(rec.calls.length, 3);
+
+  const fact = { id, ...fields };
+  assert.deepEqual(approvedPublicFacts({ schema_version: "1.0", facts: [
+    fact, { ...fact, id: "b", revoked: true }, { ...fact, id: "c", expires_at_ms: 0 },
+    { ...fact, id: "d", audience_scope: "owner_only" }, { ...fact, id: "e", profile: "unknown" },
+    { ...fact, id: "f", approved: false },
+  ] }, "test-profile"), [{ id, line: fact.line, topic: fact.topic, expires_at_ms: expiry }]);
+  assert.deepEqual(approvedPublicFacts({ schema_version: "1.0", items: [fact] }, "test-profile"), []);
+});
+
+test("advertised but unavailable and unknown versions are inert", async () => {
+  for (const capability of [
+    { version: "1.0", available: false, reason: "Фоновый STT ещё не подключён" },
+    { version: "2.0", available: true },
+  ]) {
+    const state = { capabilities: { ambient: capability } };
+    const rec = makeRecorder();
+    await assert.rejects(() => getAmbientFacts(state, rec.fn));
+    await assert.rejects(() => saveAmbientFact(state, {}, rec.fn));
+    await assert.rejects(() => revokeAmbientFact(state, "id", rec.fn));
+    await assert.rejects(() => stopAmbient(state, rec.fn));
+    assert.deepEqual(rec.calls, []);
+  }
+});
+
+test("ambient and private labels follow core snapshot without invented states or zero latency", () => {
+  assert.equal(ambientStateLabel({ enabled: true, state: "active" }), "фон активен");
+  assert.equal(ambientStateLabel({ enabled: true, state: "paused", pause_reason: "mic_muted" }), "пауза: микрофон выключен");
+  assert.equal(ambientStateLabel({ enabled: false, state: "disabled", pause_reason: "budget_exhausted" }), "выключен: исчерпан лимит");
+  assert.equal(ambientStateLabel({ enabled: true, state: "unexpected" }), "статус недоступен");
+  assert.equal(isAmbientActive({ ...ready, ambient: { enabled: true, state: "paused" } }), true);
+  assert.equal(privateModeLabel({ active: false, pending_panel_confirm: true }), "ожидает подтверждения");
+  assert.equal(summarizeAggregates({ aggregates: { skipped_today: 0, latency_p50_ms: null } }).skipped, 0);
+  assert.equal(summarizeAggregates({ aggregates: { latency_p50_ms: null } }).latencyP50Ms, null);
+});
+
+test("real shared transport sends X-Jarvis and uses same-origin credentials", async (t) => {
+  const mocked = t.mock.method(globalThis, "fetch", async () => new Response('{"ok":true}'));
+  await stopAmbient(ready);
+  const [url, options] = mocked.mock.calls[0].arguments;
+  assert.equal(url, "/api/ambient/stop");
+  assert.equal(options.headers["X-Jarvis"], "1");
+  assert.equal(options.credentials, "same-origin");
+  assert.deepEqual(JSON.parse(options.body), { revoke_grant: true });
+});
+
+test("silent pilot sends explicit opt-in via the declared local route only", async () => {
+  const pilot = { ...ready, capabilities: { ambient: {
+    available: true, version: "1.0", mode: "silent_pilot",
+    stt_providers: [{ id: "local-rnnt-test", name: "Test", destination: "On device" }],
+  } }, stt_plugins: [{ id: "remote-test" }] };
+  const rec = makeRecorder();
+  assert.equal(isSilentPilot(pilot), true);
+  await assert.rejects(() => enableAmbient(pilot, { ttl_minutes: 15, consent_ack: true, stt_provider: "remote-test" }, rec.fn));
+  await enableAmbient(pilot, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test" }, rec.fn);
+  assert.deepEqual(rec.calls[0].body, { ttl_minutes: 15, consent_ack: true, stt_provider: "local-rnnt-test", silent_pilot: true });
+});
+
+test("Vosk setup can be configured or cleared while recognition is unavailable; only an explicit settings PUT is sent", async (t) => {
+  const state = { capabilities: { ambient: { version: "1.0", available: false, vosk_lan_setup: true, vosk_lan_endpoint: null } } };
+  assert.equal(hasAmbientCapability(state), false);
+  assert.equal(hasVoskLanSetup(state), true);
+  assert.equal(hasVoskLanSetup({ capabilities: { ambient: { version: "2.0", vosk_lan_setup: true } } }), false);
+  for (const addr of ["10.0.0.2:2700", "127.0.0.1:2700", "172.16.0.5:2700", "172.31.0.8:2700", "192.168.10.2:2700"]) {
+    assert.equal(normalizeVoskLanEndpoint(addr), addr);
+  }
+  for (const addr of ["1.0.0.1:2700", "172.32.0.1:2700", "172.15.0.1:2700", "169.254.0.1:2700",
+    "ws://192.168.10.2:2700", "host.local:2700", "192.168.10.2:443", "192.168.010.2:2700", "192.168.256.1:2700",
+    "192.168.10.2:2700/extra", "192.168.10.2:2700?extra", 123, undefined]) {
+    assert.equal(normalizeVoskLanEndpoint(addr), undefined);
+  }
+  const fetchCalls = t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(url, "/api/ambient/vosk-lan");
+    assert.equal(opts.method, "PUT");
+    assert.equal(opts.credentials, "same-origin");
+    assert.equal(opts.headers["X-Jarvis"], "1");
+    const { endpoint } = JSON.parse(opts.body);
+    assert.deepEqual(Object.keys(JSON.parse(opts.body)), ["endpoint"]);
+    return new Response(JSON.stringify({
+      ok: true, endpoint, capability: { ...state.capabilities.ambient, vosk_lan_endpoint: endpoint },
+      ambient: { enabled: false, state: "disabled" },
+    }));
+  });
+  await assert.rejects(() => saveVoskLanEndpoint({}, "192.168.10.2:2700"));
+  await assert.rejects(() => saveVoskLanEndpoint(state, "example.test:2700"));
+  await saveVoskLanEndpoint(state, "192.168.10.2:2700");
+  await saveVoskLanEndpoint(state, null);
+  assert.equal(fetchCalls.mock.calls.length, 2);
+  assert.deepEqual(fetchCalls.mock.calls.map(c => JSON.parse(c.arguments[1].body)), [
+    { endpoint: "192.168.10.2:2700" }, { endpoint: null }
+  ]);
+});

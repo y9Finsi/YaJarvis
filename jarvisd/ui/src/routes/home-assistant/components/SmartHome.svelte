@@ -15,7 +15,7 @@
 
   /** view: "list" — устройства и сценарии одним списком, "settings" — то, что под шестерёнкой.
       header получает сводку Home Assistant; native* — своё у колонки (сценарии и Zigbee). */
-  let { view = "list", section = "", header, nativeScenarios, nativeScenarioCount = 0, nativeDevices, settingsExtra } = $props();
+  let { view = "list", section = "", header, nativeScenarios, nativeScenarioCount = 0, showScenarios = false, nativeDevices, settingsExtra } = $props();
   const POLL_MS = 6000;
   // Группы, которыми пользуются каждый день, открыты сразу; датчики и прочее свёрнуты.
   const OPEN_GROUPS = ["light", "climate", "power", "cover", "vacuum", "security"];
@@ -382,7 +382,7 @@
   {/if}
 
   <div class="scen">
-    <Fold title="Сценарии" key="home-scenarios" count={nativeScenarioCount + (pluginMissing || !ha.configured ? 0 : scenarioCount) || ""}>
+    <Fold id="scenarios" title="Сценарии" key="home-scenarios" force={showScenarios} count={nativeScenarioCount + (pluginMissing || !ha.configured ? 0 : scenarioCount) || ""}>
       {@render nativeScenarios?.()}
       {#if !pluginMissing && ha.configured}
         <div class="ha-scen">

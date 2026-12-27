@@ -4,6 +4,7 @@
   import { onMount, tick } from "svelte";
   import { api, icon, ring, toast } from "#helpers/core.js";
   import { avatar, journal, journalHasMore, S, speaker, speakerState } from "#state/panelState.js";
+  import { trackDraft } from "#helpers/drafts.js";
   import { profilePath } from "#helpers/paths.js";
   import { chatMessages } from "./messages.js";
   import Message from "./Message/Message.svelte";
@@ -40,7 +41,9 @@
   let typing = $derived(draft.trim() !== "");
 
   onMount(() => {
+    const untrackDraft = trackDraft(() => !!draft.trim());
     return () => {
+      untrackDraft();
       controller.abort();
       clearTimeout(pollTimer);
     };

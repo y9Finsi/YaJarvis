@@ -100,14 +100,18 @@ export async function readJournal(signal) {
 
   journal = data.items || [];
   journalHasMore = !!data.has_more;
+  let changed = false;
   S.speaker.mic = data.mic;
-  if (typeof data.muted === "boolean") S.speaker.muted = data.muted;
+  // Mute alone must invalidate prepared/active calibration in subscribers.
+  if (typeof data.muted === "boolean" && data.muted !== S.speaker.muted) {
+    S.speaker.muted = data.muted;
+    changed = true;
+  }
   S.speaker.mic_why = data.mic_why || "";
   S.speaker.talking = data.talking;
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
   if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
-  let changed = false;
   if ((data.last_profile || null) !== (S.last_profile || null)) {
     S.last_profile = data.last_profile || null;
     changed = true;

@@ -112,11 +112,22 @@ const CALIBRATION_STATES = ["armed", "sampling", "ready"];
 
 export function readCalibrationCapability(hardware) {
   const cap = hardware?.voice_calibration;
-  if (!object(cap) || cap.version !== "1.0" ||
+  if (!object(cap) || !["1.0", "2.0"].includes(cap.version) ||
       typeof cap.available !== "boolean" || typeof cap.can_arm !== "boolean") return null;
   const ttlMs = count(cap.ttl_ms);
   if (!ttlMs || ttlMs > CALIBRATION_MAX_TTL_MS) return null;
-  return { available: cap.available, canArm: cap.available && cap.can_arm, ttlMs };
+  const scope = cap.version === "2.0" ? readCalibrationConsentScope(cap.consent_scope) : null;
+  const idleReported = cap.available && cap.can_arm;
+  return { version: cap.version, available: cap.available, idleReported,
+    canArm: idleReported && scope !== null, ttlMs, scope };
+}
+
+function readCalibrationConsentScope(value) {
+  if (!object(value) || count(value.route_generation) === null ||
+      !Number.isSafeInteger(value.gain_db) || !Number.isSafeInteger(value.boost_db) ||
+      !Number.isSafeInteger(value.consent_epoch) || value.consent_epoch <= 0) return null;
+  return { route_generation: value.route_generation, gain_db: value.gain_db, boost_db: value.boost_db,
+    consent_epoch: value.consent_epoch };
 }
 
 export function readCalibrationState(voice) {
@@ -134,11 +145,11 @@ export function readCalibrationState(voice) {
 
 export function readSpeechHardware(hardware) {
   const capability = readCalibrationCapability(hardware);
-  const state = readCalibrationState(hardware?.voice_input);
+  const state = capability ? readCalibrationState(hardware?.voice_input) : null;
   // On a versioned core, do not treat expired/invalid one-shot data as the
   // previous passive foreground contract. Older cores still render as before.
   const oneShotStateKnown = object(hardware?.voice_input) && Object.hasOwn(hardware.voice_input, "state");
-  const voice = ((capability || oneShotStateKnown) && !state || state?.remainingMs === null)
+  const voice = ((capability || oneShotStateKnown || object(hardware?.voice_calibration)) && !state || state?.remainingMs === null)
     ? null : readVoiceInput(hardware);
   return { capability, state, voice };
 }
@@ -157,4 +168,56 @@ export function calibrationErrorMessage(status, clearing) {
   return clearing
     ? "Не удалось подтвердить очистку измерения. Обновите статус или повторите очистку."
     : "Не удалось подтвердить запуск измерения. Обновите статус перед повторной попыткой.";
+}
+
+// Observe the active route on the existing journal/store. Its process-local
+// generation distinguishes A → B → A even if the intermediate poll was missed.
+function observedCalibrationRoute(state) {
+  const active = typeof state?.active === "string" ? state.active : null;
+  const profileEngine = state?.profiles?.find(profile => profile.id === active)?.engine ?? null;
+  const caps = state?.capabilities;
+  const ambient = caps?.ambient?.version === "1.0"
+    ? (state?.ambient && Object.hasOwn(state.ambient, "consent_scope")
+      ? state.ambient.consent_scope : caps.ambient.consent_scope) : null;
+  const focus = caps?.manual_focus?.version === "1.0" ? state?.manual_focus : null;
+  const proactiveGeneration = caps?.proactive_events?.version === "1.0" ? state?.proactive_events?.audio_scope?.route_generation : null;
+  // Journal route snapshots include the live engine even when the profile
+  // list has not yet been reloaded after an edit in another tab.
+  const scopedEngine = scope => scope?.profile === active && typeof scope.engine === "string" ? scope.engine : null;
+  const engine = scopedEngine(ambient) ?? scopedEngine(focus) ?? profileEngine;
+  const matchesRoute = scope => !scope || (scope.profile == null || scope.profile === active) &&
+    (scope.engine == null || scope.engine === engine);
+  const routeGeneration = !matchesRoute(ambient) || !matchesRoute(focus)
+    ? null : count(ambient?.route_generation) ?? count(focus?.route_generation) ?? count(proactiveGeneration);
+  return { active, engine, routeGeneration, gain: state?.settings?.mic_gain_db ?? null,
+    boost: state?.settings?.mic_boost_db ?? null, muted: state?.speaker?.muted === true,
+    private: caps?.private_mode?.version === "1.0" && state?.private_mode?.active === true };
+}
+
+export function calibrationScope(state) {
+  return JSON.stringify(observedCalibrationRoute(state));
+}
+
+// Retain only the scope from the existing diagnostic state GET, never the
+// raw profile or hardware response. The journal does not publish gain changes.
+export function readCalibrationPanelScope(state) {
+  const scope = observedCalibrationRoute(state);
+  const profileEngine = state?.profiles?.find(profile => profile.id === scope.active)?.engine;
+  if (!scope.active || !scope.engine || profileEngine !== scope.engine || scope.routeGeneration === null ||
+      !Number.isSafeInteger(scope.gain) || !Number.isSafeInteger(scope.boost)) return null;
+  return scope;
+}
+
+// Hardware's exact idle scope must agree with the new state GET and the live
+// journal identity. Gain changes need a new manual GET, not a page reload.
+export function calibrationConsentMatches(capability, state, panelScope) {
+  if (!capability?.canArm || capability.version !== "2.0" || !panelScope) return false;
+  const scope = capability.scope;
+  const current = observedCalibrationRoute(state);
+  return Boolean(scope && current.active && current.engine &&
+    !current.muted && !current.private && !panelScope.muted && !panelScope.private &&
+    panelScope.active === current.active && panelScope.engine === current.engine &&
+    panelScope.routeGeneration === current.routeGeneration &&
+    scope.route_generation === panelScope.routeGeneration &&
+    scope.gain_db === panelScope.gain && scope.boost_db === panelScope.boost);
 }

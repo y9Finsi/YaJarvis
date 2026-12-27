@@ -19,7 +19,7 @@ use std::{
 };
 
 pub const MIC_RATE: u32 = 16000;
-use crate::voice_telemetry::{Advice, Key as VoiceKey, Levels, Probe, Tracker as VoiceTracker};
+use crate::voice_telemetry::{Advice, ConsentScope, Key as VoiceKey, Levels, Probe, Tracker as VoiceTracker};
 
 pub type Frame = Arc<[i16]>;
 
@@ -142,14 +142,17 @@ impl Mic {
         self.voice_environment_ok.load(Ordering::Acquire)
     }
 
-    pub(crate) fn can_arm_voice_calibration(&self) -> bool {
+    pub(crate) fn voice_calibration_scope(&self) -> Option<ConsentScope> {
         let mut tracker = self.voice_telemetry.lock().unwrap();
-        !tracker.engaged(Instant::now()) && matches!(self.voice_probe(), Probe::Idle(_))
+        tracker.offer(self.voice_probe(), Instant::now())
     }
 
-    pub(crate) fn arm_voice_calibration(&self) -> Result<(), &'static str> {
+    pub(crate) fn arm_voice_calibration(&self, expected: ConsentScope) -> Result<(), &'static str> {
         let mut tracker = self.voice_telemetry.lock().unwrap();
-        tracker.arm(self.voice_probe(), Instant::now())
+        // Compare and arm from the same probe while holding the tracker lock.
+        // If the route changes after the probe, subsequent tickets/snapshots
+        // reject the old expected setup; the new route was never armed.
+        tracker.arm(self.voice_probe(), expected, Instant::now())
     }
 
     pub(crate) fn expire_voice_calibration(&self) {
@@ -1420,13 +1423,39 @@ mod tests {
     }
 
     #[test]
+    fn calibration_scope_rejects_delayed_panel_consent_after_route_change_without_sampling() {
+        use crate::voice_telemetry::{Probe, Setup};
+        let mic = super::Mic::new(std::path::PathBuf::from("unused-synthetic-calibration"), Box::new(|| 12));
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let probe_generation = generation.clone();
+        mic.set_voice_probe(Box::new(move || Probe::Idle(Setup {
+            route_generation: probe_generation.load(std::sync::atomic::Ordering::Acquire),
+            calibration_revision: 1, gain_db: 12, boost_db: 10,
+        })));
+        let shown = mic.voice_calibration_scope().unwrap();
+        for next in [2, 3] {
+            generation.store(next, std::sync::atomic::Ordering::Release);
+            assert!(mic.arm_voice_calibration(shown).is_err());
+            assert!(mic.voice_input_diag().is_null());
+        }
+        let current = mic.voice_calibration_scope().unwrap();
+        mic.arm_voice_calibration(current).unwrap();
+        assert_eq!(mic.voice_input_diag()["state"], "armed");
+        assert!(mic.voice_calibration_scope().is_none());
+        generation.store(4, std::sync::atomic::Ordering::Release);
+        assert!(mic.voice_input_diag().is_null());
+        assert!(mic.arm_voice_calibration(current).is_err());
+        assert!(mic.voice_input_diag().is_null());
+    }
+
+    #[test]
     fn foreground_voice_diagnostic_only_emits_opted_in_numeric_stats_and_allowlisted_advice() {
         use crate::voice_telemetry::{Key, Probe, Setup};
         let mic = super::Mic::new(std::path::PathBuf::from("unused-synthetic-mic"), Box::new(|| 12));
         let phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let phase_probe = phase.clone();
-        let setup = Setup {route_generation:12345, gain_db:12, boost_db:10};
-        let key = Key {epoch:777, session:998877, route_generation:12345, gain_db:12, boost_db:10};
+        let setup = Setup {route_generation:12345, calibration_revision:42, gain_db:12, boost_db:10};
+        let key = Key {epoch:777, session:998877, route_generation:12345, calibration_revision:42, gain_db:12, boost_db:10};
         mic.set_voice_probe(Box::new(move || {
             match phase_probe.load(std::sync::atomic::Ordering::Acquire) {
                 0 => Probe::Idle(setup),
@@ -1437,7 +1466,7 @@ mod tests {
         }));
         mic.publish(vec![32745;160]); // idle audio remains unmetered
         assert!(mic.voice_input_diag().is_null());
-        mic.arm_voice_calibration().unwrap();
+        mic.arm_voice_calibration(mic.voice_calibration_scope().unwrap()).unwrap();
         assert_eq!(mic.voice_input_diag()["state"], "armed");
         phase.store(1,std::sync::atomic::Ordering::Release);
         mic.publish(vec![100,-500,300]);

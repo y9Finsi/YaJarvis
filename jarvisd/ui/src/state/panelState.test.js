@@ -206,3 +206,25 @@ test("manual focus publishes grant revocation and stale poll cannot quietly rest
   assert.equal(get(speaker).ambient.grant_active,false);
   assert.equal(get(speaker).proactive_events.enabled,false);
 });
+
+test("journal mute-only transition publishes once and unchanged/malformed mute does not", async (t) => {
+  const snapshot = { version: "fixture", speaker: { mic: true, muted: false }, settings: {}, sys: { mem_avail_mb: 200 } };
+  let journalReply = { version: "fixture", mic: true, muted: false, sys: snapshot.sys };
+  const fetchCalls = t.mock.method(globalThis, "fetch", async (url) => Response.json(url === "/api/state" ? snapshot : journalReply));
+  await reload();
+  const values = [];
+  const unsubscribe = speaker.subscribe((state) => values.push(state.speaker.muted));
+  t.after(unsubscribe);
+  await readJournal();
+  journalReply = { ...journalReply, muted: true };
+  await readJournal();
+  await readJournal();
+  journalReply = { ...journalReply, muted: "false" };
+  await readJournal();
+  journalReply = { ...journalReply, muted: false };
+  await readJournal();
+  assert.deepEqual(values, [false, true, false]);
+  assert.deepEqual(fetchCalls.mock.calls.map(c=>c.arguments[0]), [
+    "/api/state", "/api/journal", "/api/journal", "/api/journal", "/api/journal", "/api/journal"
+  ]);
+});

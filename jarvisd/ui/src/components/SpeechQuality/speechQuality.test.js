@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readInitialAudio, readVqeStatus, readVoiceInput, measurement, amplitudeMeasurement, gainMeasurement, readCalibrationCapability, readCalibrationState, readCalibrationAction, readSpeechHardware, calibrationErrorMessage } from "./speechQuality.js";
+import { readInitialAudio, readVqeStatus, readVoiceInput, measurement, amplitudeMeasurement, gainMeasurement, readCalibrationCapability, readCalibrationState, readCalibrationAction, readSpeechHardware, calibrationErrorMessage, calibrationScope, calibrationConsentMatches, readCalibrationPanelScope } from "./speechQuality.js";
 
 test("initial audio contract preserves real zero and missing fields without coercion", () => {
   assert.equal(readInitialAudio({}), null);
@@ -85,10 +85,18 @@ test("zero amplitude from measured samples is real; invalid amplitude and imposs
 
 
 test("one-shot controls require exact explicit versioned capability and supported TTL", () => {
-  const cap={version:"1.0",available:true,can_arm:true,ttl_ms:90000};
-  assert.deepEqual(readCalibrationCapability({voice_calibration:cap}),{available:true,canArm:true,ttlMs:90000});
+  const legacy={version:"1.0",available:true,can_arm:true,ttl_ms:90000};
+  const consent_scope={route_generation:12,gain_db:10,boost_db:0,consent_epoch:1};
+  const cap={...legacy,version:"2.0",consent_scope};
+  assert.deepEqual(readCalibrationCapability({voice_calibration:cap}),{version:"2.0",available:true,idleReported:true,canArm:true,ttlMs:90000,scope:consent_scope});
+  assert.equal(readCalibrationCapability({voice_calibration:legacy}).canArm,false);
+  assert.equal(readCalibrationCapability({voice_calibration:legacy}).idleReported,true);
+  for (const scope of [null, {}, {route_generation:-1,gain_db:0,boost_db:0},{...consent_scope,gain_db:"10"},{...consent_scope,boost_db:NaN},{...consent_scope,consent_epoch:undefined},
+    {...consent_scope,consent_epoch:0},{...consent_scope,consent_epoch:-1},{...consent_scope,consent_epoch:"1"},
+    {...consent_scope,consent_epoch:Number.MAX_SAFE_INTEGER+1}])
+    assert.equal(readCalibrationCapability({voice_calibration:{...cap,consent_scope:scope}}).canArm,false);
   assert.equal(readCalibrationCapability({voice_input:{scope:"foreground_listening_only"}}),null);
-  for(const invalid of [{...cap,version:"2"}, {...cap,available:"true"}, {...cap,can_arm:1}, {...cap,ttl_ms:0}, {...cap,ttl_ms:90001}]) {
+  for(const invalid of [{...cap,version:"3.0"}, {...cap,available:"true"}, {...cap,can_arm:1}, {...cap,ttl_ms:0}, {...cap,ttl_ms:90001}]) {
     assert.equal(readCalibrationCapability({voice_calibration:invalid}),null);
   }
   assert.equal(readCalibrationCapability({voice_calibration:{...cap,available:false}}).canArm,false);
@@ -113,6 +121,9 @@ test("expired one-shot result cannot be displayed as passive foreground snapshot
   const expired=readSpeechHardware({voice_input:{...voice_input,remaining_ms:0},voice_calibration:cap});
   assert.equal(expired.state,null);
   assert.equal(expired.voice,null);
+  const unknown=readSpeechHardware({voice_input,voice_calibration:{...cap,version:"3.0"}});
+  assert.equal(unknown.state,null);
+  assert.equal(unknown.voice,null);
   const legacy=readSpeechHardware({voice_input:{scope:"foreground_listening_only",sampling:false,vqe_input:{samples:160,peak:3,rms:2,near_clip_samples:0}}});
   assert.equal(legacy.capability,null);
   assert.equal(legacy.voice.measured,true);
@@ -121,4 +132,56 @@ test("expired one-shot result cannot be displayed as passive foreground snapshot
   assert.equal(readCalibrationAction({ok:false,voice_input}),null);
   assert.equal(readCalibrationAction({ok:true,voice_input}).state.state,"ready");
   assert.doesNotMatch(calibrationErrorMessage(500,false),/https|token|key/);
+});
+
+test("foreground scope rejects A→B→A generation changes but not unrelated journal ticks", () => {
+  const state = { active:"a", profiles:[{id:"a",engine:"gemini-live-bio"},{id:"b",engine:"gemini-live-bio"}],
+    capabilities:{ambient:{version:"1.0",consent_scope:{route_generation:10}},private_mode:{version:"1.0"}},
+    ambient:{consent_scope:{route_generation:10}}, speaker:{muted:false},
+    private_mode:{active:false}, settings:{mic_gain_db:12,mic_boost_db:10}};
+  const scope=calibrationScope(state);
+  assert.equal(calibrationScope({...state,sys:{uptime_s:123},speaker:{...state.speaker,volume:9}},),scope);
+  assert.notEqual(calibrationScope({...state,active:"b"}),scope);
+  assert.notEqual(calibrationScope({...state,ambient:{consent_scope:{route_generation:12}}}),scope);
+  assert.notEqual(calibrationScope({...state,profiles:[{id:"a",engine:"openai"}]}),scope);
+  assert.notEqual(calibrationScope({...state,settings:{...state.settings,mic_gain_db:13}}),scope);
+  assert.notEqual(calibrationScope({...state,speaker:{muted:true}}),scope);
+  assert.notEqual(calibrationScope({...state,private_mode:{active:true}}),scope);
+  assert.equal(calibrationScope({...state,ambient:{consent_scope:{route_generation:10}},capabilities:{...state.capabilities,ambient:{version:"1.0",consent_scope:{route_generation:9}}}}),scope);
+  assert.notEqual(calibrationScope({active:"a",profiles:state.profiles}),calibrationScope({active:"b",profiles:state.profiles}));
+});
+
+test("v2 arm requires exact live route and gains, old core remains clear-only", () => {
+  const state={active:"a",profiles:[{id:"a",engine:"gemini-live-bio"}],
+    settings:{mic_gain_db:12,mic_boost_db:10},capabilities:{ambient:{version:"1.0"},private_mode:{version:"1.0"}},
+    ambient:{consent_scope:{profile:"a",engine:"gemini-live-bio",route_generation:5}},speaker:{muted:false}};
+  const cap=readCalibrationCapability({voice_calibration:{version:"2.0",available:true,can_arm:true,ttl_ms:90000,
+    consent_scope:{route_generation:5,gain_db:12,boost_db:10,consent_epoch:2}}});
+  assert.equal(calibrationConsentMatches(cap,state,readCalibrationPanelScope(state)),true);
+  assert.equal(cap.scope.consent_epoch,2);
+  for(const changed of [{...state,active:"b"},{...state,ambient:{consent_scope:{profile:"a",engine:"gemini-live-bio",route_generation:7}}},
+    {...state,ambient:{consent_scope:{profile:"b",engine:"gemini-live-bio",route_generation:5}}},
+    {...state,settings:{mic_gain_db:10,mic_boost_db:10}},{...state,speaker:{muted:true}},{...state,private_mode:{active:true}},
+    {...state,capabilities:{},ambient:{}}])
+    assert.equal(calibrationConsentMatches(cap,changed,readCalibrationPanelScope(changed)),false);
+  assert.equal(calibrationConsentMatches({...cap,version:"1.0"},state,readCalibrationPanelScope(state)),false);
+  assert.equal(calibrationConsentMatches(cap,state,null),false);
+});
+
+test("fresh diagnostic state GET can recover after external gain/engine edit without trusting stale routes", () => {
+  const old = {active:"a",profiles:[{id:"a",engine:"gemini-live-bio"}],
+    settings:{mic_gain_db:12,mic_boost_db:10},capabilities:{ambient:{version:"1.0"}},
+    ambient:{consent_scope:{profile:"a",engine:"gemini-live-bio",route_generation:7}}};
+  const freshGain = {...old, settings:{mic_gain_db:15,mic_boost_db:10}};
+  const cap=readCalibrationCapability({voice_calibration:{version:"2.0",available:true,can_arm:true,ttl_ms:90000,
+    consent_scope:{route_generation:7,gain_db:15,boost_db:10,consent_epoch:4}}});
+  assert.equal(calibrationConsentMatches(cap,old,readCalibrationPanelScope(freshGain)),true);
+  assert.equal(calibrationConsentMatches(cap,old,readCalibrationPanelScope(old)),false);
+  const liveNewEngine = {...old, ambient:{consent_scope:{profile:"a",engine:"new-engine",route_generation:8}}};
+  const freshEngine = {...liveNewEngine,profiles:[{id:"a",engine:"new-engine"}],settings:freshGain.settings};
+  const newCap={...cap,scope:{...cap.scope,route_generation:8}};
+  assert.equal(readCalibrationPanelScope(liveNewEngine),null);
+  assert.equal(calibrationConsentMatches(newCap,liveNewEngine,readCalibrationPanelScope(freshEngine)),true);
+  assert.equal(calibrationConsentMatches(newCap,old,readCalibrationPanelScope(freshEngine)),false);
+  assert.equal(calibrationConsentMatches(newCap,liveNewEngine,readCalibrationPanelScope(freshGain)),false);
 });

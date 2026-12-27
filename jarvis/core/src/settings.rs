@@ -1335,6 +1335,7 @@ struct Hot {
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
     active_route_generation: AtomicU64,
+    calibration_revision: AtomicU64,
 }
 
 // Panel consent scopes survive only for the lifetime of an exact local route.
@@ -1367,6 +1368,7 @@ impl Hot {
     }
 
     fn new(s: &Settings) -> io::Result<Self> {
+        let generation = next_route_generation()?;
         Ok(Self {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
@@ -1381,7 +1383,8 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
-            active_route_generation: AtomicU64::new(next_route_generation()?),
+            active_route_generation: AtomicU64::new(generation),
+            calibration_revision: AtomicU64::new(generation),
         })
     }
 
@@ -1502,11 +1505,17 @@ impl Store {
 
     /// Calibration's short-lived consent binds to the selected foreground
     /// route. Return None on contention, rather than delaying mic delivery.
-    pub(crate) fn try_calibration_route(&self) -> Option<(String, bool, u64)> {
+    pub(crate) fn try_calibration_route(&self) -> Option<(String, bool, crate::voice_telemetry::Setup)> {
         let s = self.inner.try_read().ok()?;
         let p = s.active_profile_ref()?;
-        Some((p.id.clone(), p.engine == "gemini-live-bio" && !p.is_classic(),
-            self.hot.active_route_generation.load(Ordering::Relaxed)))
+        // Capture every consent field under the same settings snapshot.
+        let setup = crate::voice_telemetry::Setup {
+            route_generation: self.hot.active_route_generation.load(Ordering::Relaxed),
+            calibration_revision: self.hot.calibration_revision.load(Ordering::Relaxed),
+            gain_db: s.mic_gain_db,
+            boost_db: s.mic_boost_db,
+        };
+        Some((p.id.clone(), p.engine == "gemini-live-bio" && !p.is_classic(), setup))
     }
 
     /// Копия настроек.
@@ -1529,9 +1538,16 @@ impl Store {
         // Reserve before saving, so exhaustion cannot persist a route change
         // that still uses the previous consent scope.
         let generation = if route_changed { Some(next_route_generation()?) } else { None };
+        let calibration_changed = route_changed || g.mic_gain_db != next.mic_gain_db || g.mic_boost_db != next.mic_boost_db
+            || g.active_profile_ref().map(Profile::is_classic) != next.active_profile_ref().map(Profile::is_classic);
+        let calibration_revision = if let Some(generation) = generation { Some(generation) }
+            else if calibration_changed { Some(next_route_generation()?) } else { None };
         self.save(&next)?;
         if let Some(generation) = generation {
             self.hot.active_route_generation.store(generation, Ordering::Relaxed);
+        }
+        if let Some(revision) = calibration_revision {
+            self.hot.calibration_revision.store(revision, Ordering::Relaxed);
         }
         self.hot.sync(&next);
         *g = next;
@@ -1756,6 +1772,22 @@ mod tests {
         let restored = store.active_route_scope();
         assert_eq!((&restored.0, &restored.1), (&original.0, &original.1));
         assert!(restored.2 >= original.2 + 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calibration_revision_changes_after_gain_is_restored_without_changing_other_route_scopes() {
+        let dir = std::env::temp_dir().join(format!("jarvis-calibration-scope-{}", rand_hex(8)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let (_, _, original) = store.try_calibration_route().unwrap();
+        let route = store.active_route_scope();
+        store.update::<io::Error>(|s| { s.mic_gain_db = original.gain_db + 1; Ok(()) }).unwrap();
+        store.update::<io::Error>(|s| { s.mic_gain_db = original.gain_db; Ok(()) }).unwrap();
+        let (_, _, restored) = store.try_calibration_route().unwrap();
+        assert_eq!((restored.route_generation, restored.gain_db, restored.boost_db),
+            (original.route_generation, original.gain_db, original.boost_db));
+        assert!(restored.calibration_revision > original.calibration_revision);
+        assert_eq!(store.active_route_scope(), route);
         let _ = fs::remove_dir_all(dir);
     }
 

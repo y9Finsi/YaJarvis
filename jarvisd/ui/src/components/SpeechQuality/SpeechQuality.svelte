@@ -1,7 +1,8 @@
 <script>
   import { onMount } from "svelte";
   import { api, icon } from "#helpers/core.js";
-  import { readInitialAudio, readVqeStatus, readSpeechHardware, readCalibrationAction, calibrationErrorMessage, measurement, amplitudeMeasurement, gainMeasurement } from "./speechQuality.js";
+  import { speaker } from "#state/panelState.js";
+  import { readInitialAudio, readVqeStatus, readSpeechHardware, readCalibrationAction, calibrationErrorMessage, measurement, amplitudeMeasurement, gainMeasurement, calibrationScope, calibrationConsentMatches, readCalibrationPanelScope } from "./speechQuality.js";
 
   let audio = $state(null);
   let vqe = $state(null);
@@ -14,14 +15,18 @@
 
   let calibrationCap = $state(null);
   let calibration = $state(null);
+  let panelScope = $state(null);
   let uncertain = $state(false);
   let consent = $state(false);
   let calibrationNotice = $state("");
   let action = $state("");
   let actionController;
   let calibrationTimer;
+  let observedScope;
+  let scopeRevision = 0;
   const canClear = $derived(Boolean(calibrationCap && (calibration || uncertain)));
-  const canStart = $derived(Boolean(calibrationCap?.available && calibrationCap.canArm &&
+  const scopeReady = $derived(calibrationConsentMatches(calibrationCap, $speaker, panelScope));
+  const canStart = $derived(Boolean(scopeReady &&
     !calibration && !uncertain && !loading && !action && consent));
 
   const latest = $derived([
@@ -66,7 +71,7 @@
     setCalibration(next.state, requestedAt);
     // Null may also be a transient lock contention. Never repeat an arm
     // until the backend actually reports eligibility again.
-    uncertain = Boolean(calibrationCap && !next.state && wasActive && !calibrationCap.canArm);
+    uncertain = Boolean(calibrationCap && !next.state && wasActive && !calibrationCap.idleReported);
     calibrationNotice = uncertain
       ? "Состояние измерения не подтверждено. Обновите статус или очистите измерение."
       : "";
@@ -75,6 +80,34 @@
       calibration = null; // older core fallback
       uncertain = false;
     }
+  }
+
+  function observeScope(snapshot) {
+    const next = calibrationScope(snapshot);
+    if (observedScope === undefined) {
+      observedScope = next;
+      return;
+    }
+    if (observedScope === next) return;
+    observedScope = next;
+    scopeRevision++;
+    // A previous request may still have reached the server. Hide its result,
+    // disable consent and keep explicit revocation available if it was active.
+    const wasActive = Boolean(calibration || uncertain || actionController);
+    controller?.abort();
+    controller = undefined;
+    actionController?.abort();
+    actionController = undefined;
+    loading = false;
+    action = "";
+    cancelExpiry();
+    calibration = null;
+    voice = null;
+    panelScope = null;
+    consent = false;
+    disableArm();
+    uncertain = Boolean(calibrationCap && wasActive);
+    calibrationNotice = "Профиль, голосовой маршрут или условия измерения изменились. Обновите статус перед новым замером.";
   }
 
   async function changeCalibration(clearing = false) {
@@ -87,15 +120,17 @@
     }
     const request = new AbortController();
     const requestedAt = performance.now();
+    const revision = scopeRevision;
     actionController = request;
     action = clearing ? "clear" : "start";
     calibrationNotice = "";
+    const expectedScope = clearing ? undefined : calibrationCap.scope;
     consent = false; // every new arm requires a new user choice
     disableArm();
     try {
       const result = await api(clearing ? "DELETE" : "POST", "/api/logs/voice-calibration",
-        clearing ? undefined : { consent_ack: true }, { signal: request.signal });
-      if (request.signal.aborted) return;
+        clearing ? undefined : { consent_ack: true, expected_scope: expectedScope }, { signal: request.signal });
+      if (request.signal.aborted || revision !== scopeRevision) return;
       const next = readCalibrationAction(result);
       if (!next || clearing && !next.cleared) throw new Error("Unconfirmed calibration state");
       voice = next.voice;
@@ -105,7 +140,7 @@
       calibrationNotice = clearing ? "Измерение и его показатели очищены. Обновите статус перед новым замером."
         : uncertain ? "Запуск запрошен, но состояние не подтверждено. Обновите статус или очистите измерение." : "";
     } catch (error) {
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || revision !== scopeRevision) return;
       const definiteRejection = !clearing && [400, 403, 409].includes(error.status);
       cancelExpiry();
       calibration = null;
@@ -124,8 +159,10 @@
     if (controller || action) return;
     const request = new AbortController();
     const requestedAt = performance.now();
+    const revision = scopeRevision;
     controller = request;
     loading = true;
+    panelScope = null;
     consent = false;
     audioError = false;
     vqeError = false;
@@ -139,12 +176,13 @@
     // only its aggregate voice_input field is selected. No audio or transcript calls.
     try {
       const results = await Promise.allSettled([
-        api("GET", "/api/state", undefined, { signal }).then(readInitialAudio),
+        api("GET", "/api/state", undefined, { signal }).then(state => ({ audio: readInitialAudio(state), scope: readCalibrationPanelScope(state) })),
         api("GET", "/api/hw/vqe", undefined, { signal }).then(readVqeStatus),
         api("GET", "/api/logs/hardware", undefined, { signal }).then(readSpeechHardware),
       ]);
-      if (signal.aborted) return;
-      audio = results[0].status === "fulfilled" ? results[0].value : null;
+      if (signal.aborted || revision !== scopeRevision) return;
+      audio = results[0].status === "fulfilled" ? results[0].value.audio : null;
+      panelScope = results[0].status === "fulfilled" ? results[0].value.scope : null;
       vqe = results[1].status === "fulfilled" ? results[1].value : null;
       audioError = results[0].status === "rejected";
       vqeError = results[1].status === "rejected";
@@ -169,8 +207,10 @@
   }
 
   onMount(() => {
+    const unsubscribe = speaker.subscribe(observeScope);
     void refresh();
     return () => {
+      unsubscribe();
       controller?.abort();
       actionController?.abort();
       cancelExpiry();
@@ -189,6 +229,7 @@
     </button>
   </header>
 
+  {#if calibrationNotice && !calibrationCap}<p class="quality-note" role="status">{calibrationNotice}</p>{/if}
   {#if calibrationCap}
     <div class="quality-group" aria-labelledby="voice-calibration-title">
       <div class="quality-group-head">
@@ -210,7 +251,11 @@
         <p class="quality-muted">{calibration.remainingMs === null ? "Оставшийся срок не измерен. Обновите статус." : "На момент обновления осталось " + Math.ceil(calibration.remainingMs / 1000) + " с."}</p>
       {/if}
       {#if calibrationNotice}<p class="quality-note" role="status">{calibrationNotice}</p>
-      {:else if calibrationCap.available && !calibrationCap.canArm && !canClear && !action}
+      {:else if calibrationCap.available && calibrationCap.version === "1.0" && !canClear && !action}
+        <p class="quality-muted">Для нового замера обновите ядро: эта версия не подтверждает текущий маршрут согласия.</p>
+      {:else if calibrationCap.available && calibrationCap.idleReported && !scopeReady && !canClear && !action}
+        <p class="quality-muted">Не удалось подтвердить текущий маршрут и усиление. Обновите состояние панели перед новым замером.</p>
+      {:else if calibrationCap.available && !scopeReady && !canClear && !action}
         <p class="quality-muted">Запуск сейчас недоступен. Проверьте, что голосовой разговор завершён, микрофон включён и не используется приватный режим, затем обновите статус.</p>
       {/if}
       <div class="quality-calibration-actions">
@@ -220,7 +265,7 @@
           </button>
         {:else if calibrationCap.available}
           <label class="quality-consent">
-            <input type="checkbox" bind:checked={consent} disabled={!calibrationCap.canArm || loading || !!action}>
+            <input type="checkbox" bind:checked={consent} disabled={!scopeReady || loading || !!action}>
             <span>Разрешаю одно локальное измерение уровней голоса</span>
           </label>
           <button type="button" class="btn q-btn primary" disabled={!canStart} onclick={() => changeCalibration()}>

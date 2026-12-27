@@ -93,6 +93,7 @@ pub async fn hardware(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Soc
         };
         let model = crate::hardware::station_model();
         let calibration_available = local && s.active_profile_ref().is_some_and(|p| p.engine == "gemini-live-bio" && !p.is_classic());
+        let calibration_scope = calibration_available.then(|| eng.mic.voice_calibration_scope()).flatten();
         json!({
             "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
             "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
@@ -108,8 +109,8 @@ pub async fn hardware(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Soc
                    "gain_db":s.mic_gain_db, "boost_db":s.mic_boost_db, "levels_dbfs":levels},
             "vqe":vqe,
             "voice_input":if local {eng.mic.voice_input_diag()} else {Value::Null},
-            "voice_calibration":{"version":"1.0", "available":calibration_available,
-                                 "can_arm":calibration_available && eng.mic.can_arm_voice_calibration(),
+            "voice_calibration":{"version":"2.0", "available":calibration_available,
+                                 "can_arm":calibration_scope.is_some(), "consent_scope":calibration_scope,
                                  "ttl_ms":crate::voice_telemetry::TTL.as_millis() as u64},
             "wake":{"enabled":s.wake_enabled, "sensitivity":s.wake_sensitivity,
                     "ready":eng.listener.ready.load(Ordering::Relaxed),
@@ -136,6 +137,16 @@ pub async fn hardware(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Soc
 #[serde(deny_unknown_fields)]
 pub struct CalibrationConsent {
     consent_ack: bool,
+    expected_scope: Option<crate::voice_telemetry::ConsentScope>,
+}
+
+impl CalibrationConsent {
+    fn confirmed_scope(self) -> Result<crate::voice_telemetry::ConsentScope, &'static str> {
+        if !self.consent_ack {
+            return Err("Подтвердите одноразовое локальное измерение без записи звука.");
+        }
+        self.expected_scope.ok_or("Обновите статус и подтвердите одноразовое измерение для текущего голосового маршрута.")
+    }
 }
 
 pub async fn voice_calibration_arm(
@@ -146,10 +157,11 @@ pub async fn voice_calibration_arm(
     if !super::local_ip(peer.ip()) {
         return reply(StatusCode::FORBIDDEN, json!({"error":"Измерение доступно только из домашней панели."}));
     }
-    if !body.consent_ack {
-        return super::bad("Подтвердите одноразовое локальное измерение без записи звука.");
-    }
-    if let Err(error) = app.engine.mic.arm_voice_calibration() {
+    let expected = match body.confirmed_scope() {
+        Ok(scope) => scope,
+        Err(error) => return super::bad(error),
+    };
+    if let Err(error) = app.engine.mic.arm_voice_calibration(expected) {
         return reply(StatusCode::CONFLICT, json!({"ok":false,"error":error}));
     }
     let mic = std::sync::Arc::downgrade(&app.engine.mic);
@@ -1423,6 +1435,25 @@ pub async fn report(State(app): State<App>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_consent_requires_exact_versioned_scope_and_rejects_unknown_fields() {
+        let old: CalibrationConsent = serde_json::from_value(json!({"consent_ack":true})).unwrap();
+        assert!(old.confirmed_scope().is_err(), "legacy POST cannot arm");
+        let body = json!({"consent_ack":true,"expected_scope":{"route_generation":12345,"gain_db":12,"boost_db":10,"consent_epoch":1}});
+        let consent: CalibrationConsent = serde_json::from_value(body.clone()).unwrap();
+        let scope = consent.confirmed_scope().unwrap();
+        assert_eq!(serde_json::to_value(scope).unwrap(), body["expected_scope"]);
+        let mut denied = body.clone();
+        denied["consent_ack"] = json!(false);
+        assert!(serde_json::from_value::<CalibrationConsent>(denied).unwrap().confirmed_scope().is_err());
+        let mut extra = body.clone();
+        extra["expected_scope"]["profile"] = json!("synthetic");
+        assert!(serde_json::from_value::<CalibrationConsent>(extra).is_err());
+        let mut missing = body;
+        missing["expected_scope"].as_object_mut().unwrap().remove("consent_epoch");
+        assert!(serde_json::from_value::<CalibrationConsent>(missing).is_err());
+    }
 
     #[test]
     fn log_tail_filters_caps_bytes_and_preserves_utf8() {

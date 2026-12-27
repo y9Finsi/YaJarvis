@@ -1534,7 +1534,7 @@ impl Engine {
     /// The Mic calls this without owning the engine state. Use try_lock on
     /// dialogue/private state; contention loses only a metric, not PCM.
     fn voice_calibration_probe(&self) -> crate::voice_telemetry::Probe {
-        use crate::voice_telemetry::{Key, Probe, Setup};
+        use crate::voice_telemetry::{Key, Probe};
         if self.mic.is_muted() || self.journal.is_private() {
             return Probe::Inactive;
         }
@@ -1543,17 +1543,12 @@ impl Engine {
             return Probe::Inactive;
         }
         drop(private);
-        let Some((profile, allowed, route_generation)) = self.store.try_calibration_route() else {
+        let Some((profile, allowed, setup)) = self.store.try_calibration_route() else {
             return Probe::Busy;
         };
         if !allowed {
             return Probe::Inactive;
         }
-        let setup = Setup {
-            route_generation,
-            gain_db: self.store.mic_gain_db(),
-            boost_db: self.store.mic_boost_db(),
-        };
         let (key, quiet, turn_done) = {
             let Ok(st) = self.st.try_lock() else { return Probe::Busy };
             if st.aborted || st.dialog_profile_id.as_deref().is_some_and(|id| id != profile.as_str()) {
@@ -1575,7 +1570,8 @@ impl Engine {
             let key = Key {
                 epoch: self.speech_generation(),
                 session: Arc::as_ptr(live) as *const () as usize,
-                route_generation,
+                route_generation: setup.route_generation,
+                calibration_revision: setup.calibration_revision,
                 gain_db: setup.gain_db,
                 boost_db: setup.boost_db,
             };

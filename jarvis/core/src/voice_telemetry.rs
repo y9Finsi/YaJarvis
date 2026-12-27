@@ -5,11 +5,37 @@ use std::time::{Duration, Instant};
 
 pub(crate) const TTL: Duration = Duration::from_secs(90);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Setup {
+    pub route_generation: u64,
+    // Settings changed even if the gain values were restored before the next probe.
+    // Internal only; the offered consent epoch binds this revision.
+    pub calibration_revision: u64,
+    pub gain_db: i64,
+    pub boost_db: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConsentScope {
     pub route_generation: u64,
     pub gain_db: i64,
     pub boost_db: i64,
+    pub consent_epoch: u64,
+}
+
+impl ConsentScope {
+    fn new(setup: Setup, consent_epoch: u64) -> Self {
+        Self { route_generation: setup.route_generation, gain_db: setup.gain_db,
+            boost_db: setup.boost_db, consent_epoch }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Offer {
+    setup: Setup,
+    scope: ConsentScope,
+    expires: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,6 +43,7 @@ pub(crate) struct Key {
     pub epoch: u64,
     pub session: usize, // process-local identity; never serialized
     pub route_generation: u64,
+    pub calibration_revision: u64,
     pub gain_db: i64,
     pub boost_db: i64,
 }
@@ -25,6 +52,7 @@ impl Key {
     fn setup(self) -> Setup {
         Setup {
             route_generation: self.route_generation,
+            calibration_revision: self.calibration_revision,
             gain_db: self.gain_db,
             boost_db: self.boost_db,
         }
@@ -140,6 +168,8 @@ pub(crate) struct Snapshot {
 /// bounded aggregate is held; the time field is a single expiry, not a history.
 #[derive(Default)]
 pub(crate) struct Tracker {
+    last_consent_epoch: u64,
+    offered: Option<Offer>,
     setup: Option<Setup>,
     deadline: Option<Instant>,
     key: Option<Key>,
@@ -149,7 +179,10 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     pub(crate) fn clear(&mut self) {
+        // Never reuse a ticket after explicit revocation, completion or expiry.
+        let last_consent_epoch = self.last_consent_epoch;
         *self = Self::default();
+        self.last_consent_epoch = last_consent_epoch;
     }
 
     pub(crate) fn engaged(&mut self, now: Instant) -> bool {
@@ -159,15 +192,50 @@ impl Tracker {
         self.deadline.is_some()
     }
 
-    pub(crate) fn arm(&mut self, probe: Probe, now: Instant) -> Result<(), &'static str> {
+    /// Bounded one-use offer. Repeated eligible GETs share the same ticket
+    /// until consumed, revoked, expired or the exact setup changes.
+    pub(crate) fn offer(&mut self, probe: Probe, now: Instant) -> Option<ConsentScope> {
+        if self.engaged(now) { return None; }
+        let Probe::Idle(setup) = probe else {
+            // Contention is not an observed state change; don't rotate on a
+            // harmless busy-lock poll. Explicit ineligibility does revoke.
+            if !matches!(probe, Probe::Busy) { self.offered = None; }
+            return None;
+        };
+        if let Some(offer) = self.offered.filter(|o| o.setup == setup && now < o.expires) {
+            return Some(offer.scope);
+        }
+        self.offered = None;
+        let epoch = self.last_consent_epoch.checked_add(1).filter(|n| *n < (1u64 << 52))?;
+        self.last_consent_epoch = epoch;
+        let scope = ConsentScope::new(setup, epoch);
+        self.offered = Some(Offer { setup, scope, expires: now + TTL });
+        Some(scope)
+    }
+
+    /// The exact outstanding offer and live setup must both match: neither a
+    /// delayed POST nor a previously consumed/revoked ticket can arm a turn.
+    pub(crate) fn arm(&mut self, probe: Probe, expected: ConsentScope, now: Instant) -> Result<(), &'static str> {
         if self.engaged(now) {
             return Err("Сначала завершите предыдущее измерение.");
         }
         let Probe::Idle(setup) = probe else {
+            if !matches!(probe, Probe::Busy) { self.offered = None; }
             return Err(
                 "Измерение можно включить только до нового разговора Gemini Live + Bio, с включенным микрофоном и вне приватного режима.",
             );
         };
+        let stale = "Разрешение измерения устарело. Обновите статус и подтвердите измерение заново.";
+        let Some(offer) = self.offered else { return Err(stale); };
+        if offer.setup != setup || now >= offer.expires {
+            self.offered = None;
+            return Err(stale);
+        }
+        if offer.scope != expected {
+            // A stale request cannot consume a different valid tab's ticket.
+            return Err(stale);
+        }
+        self.offered = None; // consume before arming
         self.setup = Some(setup);
         self.deadline = Some(now + TTL);
         Ok(())
@@ -303,6 +371,7 @@ mod tests {
     fn setup(route_generation: u64, gain_db: i64, boost_db: i64) -> Setup {
         Setup {
             route_generation,
+            calibration_revision: route_generation,
             gain_db,
             boost_db,
         }
@@ -313,6 +382,7 @@ mod tests {
                 epoch,
                 session: 8,
                 route_generation: setup.route_generation,
+                calibration_revision: setup.calibration_revision,
                 gain_db: setup.gain_db,
                 boost_db: setup.boost_db,
             },
@@ -339,6 +409,12 @@ mod tests {
         assert!(Levels::default().rms().is_none());
     }
 
+    fn arm(tracker: &mut Tracker, setup: Setup, now: Instant) -> ConsentScope {
+        let consent = tracker.offer(Probe::Idle(setup), now).unwrap();
+        tracker.arm(Probe::Idle(setup), consent, now).unwrap();
+        consent
+    }
+
     #[test]
     fn no_opt_in_no_capture_and_no_mid_conversation_consent() {
         let now = Instant::now();
@@ -347,16 +423,76 @@ mod tests {
         let mut t = Tracker::default();
         assert!(t.ticket(p, now).is_none());
         assert!(t.snapshot(p, now).is_none());
-        assert!(t.arm(p, now).is_err());
-        assert!(t.arm(Probe::Waiting(s), now).is_err());
-        assert!(t.arm(Probe::Inactive, now).is_err());
-        t.arm(Probe::Idle(s), now).unwrap();
+        let unissued = ConsentScope::new(s, 1);
+        assert!(t.arm(p, unissued, now).is_err());
+        assert!(t.arm(Probe::Waiting(s), unissued, now).is_err());
+        assert!(t.arm(Probe::Inactive, unissued, now).is_err());
+        let consent = arm(&mut t, s, now);
         let snap = t.snapshot(Probe::Idle(s), now).unwrap();
         assert_eq!(snap.state, State::Armed);
         assert_eq!(snap.remaining_ms, 90000);
         assert_eq!(snap.stages.vqe_input.samples, 0);
-        assert!(t.arm(Probe::Idle(s), now).is_err());
+        assert!(t.arm(Probe::Idle(s), consent, now).is_err());
         assert!(t.ticket(Probe::Idle(s), now).is_none());
+    }
+
+    #[test]
+    fn delayed_consent_cannot_arm_new_or_restored_route_or_changed_gain() {
+        let now = Instant::now();
+        let original = setup(100, 12, 10);
+        let mut tracker = Tracker::default();
+        let stale = tracker.offer(Probe::Idle(original), now).unwrap();
+        for current in [
+            Probe::Idle(setup(101, 12, 10)), // A -> B
+            Probe::Idle(setup(102, 12, 10)), // A -> B -> A, same gains but new generation
+            Probe::Idle(setup(100, 9, 10)),
+            Probe::Idle(setup(100, 12, 7)),
+            Probe::Inactive,
+            Probe::Busy,
+            Probe::Waiting(original),
+            active(1, original, true, false),
+        ] {
+            assert!(tracker.arm(current, stale, now).is_err());
+            assert!(!tracker.engaged(now));
+            assert!(tracker.snapshot(current, now).is_none());
+        }
+        let restored = setup(102, 12, 10);
+        let current = arm(&mut tracker, restored, now);
+        assert_eq!(tracker.snapshot(Probe::Idle(restored), now).unwrap().remaining_ms, TTL.as_millis() as u64);
+        assert!(tracker.arm(Probe::Idle(restored), current, now + Duration::from_secs(1)).is_err());
+        assert_eq!(tracker.snapshot(Probe::Idle(restored), now + Duration::from_secs(1)).unwrap().remaining_ms, 89000);
+        assert!(!tracker.engaged(now + TTL));
+    }
+
+    #[test]
+    fn consent_ticket_is_stable_one_use_and_revoked_on_clear_expiry_or_setup_revision() {
+        let now = Instant::now();
+        let s = setup(10, 12, 10);
+        let mut tracker = Tracker::default();
+        let old = tracker.offer(Probe::Idle(s), now).unwrap();
+        assert_eq!(tracker.offer(Probe::Idle(s), now + Duration::from_secs(1)), Some(old));
+        assert_eq!(tracker.offer(Probe::Busy, now), None);
+        assert_eq!(tracker.offer(Probe::Idle(s), now), Some(old));
+        tracker.clear(); // DELETE or mute, even before POST arrives
+        assert!(tracker.arm(Probe::Idle(s), old, now).is_err());
+        let next = tracker.offer(Probe::Idle(s), now).unwrap();
+        assert!(next.consent_epoch > old.consent_epoch);
+        assert!(tracker.arm(Probe::Idle(s), old, now).is_err());
+        tracker.arm(Probe::Idle(s), next, now).unwrap();
+        assert!(tracker.arm(Probe::Idle(s), next, now).is_err());
+        assert!(!tracker.engaged(now + TTL));
+        assert!(tracker.arm(Probe::Idle(s), next, now + TTL).is_err());
+
+        let offered = tracker.offer(Probe::Idle(s), now + TTL).unwrap();
+        assert!(tracker.arm(Probe::Idle(s), offered, now + TTL + TTL).is_err());
+        let recent = tracker.offer(Probe::Idle(s), now + TTL + TTL).unwrap();
+        // Gain A -> B -> A yields the same displayed values but a new settings revision.
+        let restored = Setup { calibration_revision: s.calibration_revision + 2, ..s };
+        assert!(tracker.arm(Probe::Idle(restored), recent, now + TTL + TTL).is_err());
+        let fresh = tracker.offer(Probe::Idle(restored), now + TTL + TTL).unwrap();
+        assert!(fresh.consent_epoch > recent.consent_epoch);
+        tracker.arm(Probe::Idle(restored), fresh, now + TTL + TTL).unwrap();
+        assert_eq!(tracker.snapshot(Probe::Idle(restored), now + TTL + TTL).unwrap().remaining_ms, 90_000);
     }
 
     #[test]
@@ -365,7 +501,7 @@ mod tests {
         let s = setup(1, 12, 10);
         let p = active(1, s, true, false);
         let mut t = Tracker::default();
-        t.arm(Probe::Idle(s), now).unwrap();
+        arm(&mut t, s, now);
         let k = t.ticket(p, now).unwrap();
         t.record_gain(p, now, k, 12, levels(100, 160), levels(398, 160));
         assert_eq!(t.snapshot(p, now).unwrap().state, State::Sampling);
@@ -393,14 +529,14 @@ mod tests {
             active(2, s, true, false),
         ] {
             let mut t = Tracker::default();
-            t.arm(Probe::Idle(s), now).unwrap();
+            arm(&mut t, s, now);
             let k = t.ticket(p, now).unwrap();
             t.record_gain(p, now, k, 12, levels(100, 160), levels(398, 160));
             assert!(t.snapshot(invalid, now).is_none());
             assert!(t.snapshot(p, now).is_none());
         }
         let mut t = Tracker::default();
-        t.arm(Probe::Idle(s), now).unwrap();
+        arm(&mut t, s, now);
         assert!(t.engaged(now + TTL - Duration::from_millis(1)));
         assert_eq!(
             t.snapshot(Probe::Idle(s), now + TTL - Duration::from_millis(1))
@@ -419,7 +555,7 @@ mod tests {
         let p = active(1, s, true, false);
         let paused = active(1, s, false, false);
         let mut t = Tracker::default();
-        t.arm(Probe::Idle(s), now).unwrap();
+        arm(&mut t, s, now);
         let k = t.ticket(p, now).unwrap();
         t.record_gain(p, now, k, 12, levels(300, 160), levels(1000, 160));
         assert!(t.snapshot(Probe::Busy, now).is_none());
@@ -445,7 +581,7 @@ mod tests {
         let now = Instant::now();
         let s = setup(1, gain_db, boost_db);
         let mut t = Tracker::default();
-        t.arm(Probe::Idle(s), now).unwrap();
+        arm(&mut t, s, now);
         let p = active(1, s, true, false);
         let k = t.ticket(p, now).unwrap();
         t.record_gain(p, now, k, gain_db, levels(raw, 32000), levels(gain, 32000));

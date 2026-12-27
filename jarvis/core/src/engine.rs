@@ -5330,14 +5330,18 @@ impl Engine {
                 f32::from_bits(self.input_bg_bits.load(Ordering::Relaxed)),
                 None,
             )
-        } else if ["", "live", "openai", "gemini", "grok", "eleven_realtime"].contains(&p.engine.as_str()) {
+        } else if ["", "live", "openai", "gemini", "grok", "eleven_realtime", "gemini-live-bio"].contains(&p.engine.as_str()) {
+            let mut vp = p.clone();
+            if vp.engine == "gemini-live-bio" {
+                vp.engine = "gemini".into();
+            }
             crate::cloud_voice::Voice::open_with(
                 &self.rt,
                 self.host.clone(),
                 None,
                 Arc::new(Journal::default()),
                 s.clone(),
-                p.clone(),
+                vp,
                 instructions.into(),
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),

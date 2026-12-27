@@ -252,6 +252,7 @@ impl Request {
         }
         let engine = match self.engine.as_str() {
             "live" => "openai".into(),
+            "gemini-live-bio" => "gemini".into(),
             "openai" | "chatgpt" | "gemini" | "grok" | "eleven_realtime" => self.engine,
             _ => return Err("Выберите голосовой движок".into()),
         };
@@ -496,23 +497,29 @@ impl Engine {
                     proxy: Some(self.proxy.clone()),
                 },
             ),
-            _ => crate::cloud_voice::Voice::open_with(
-                &self.rt,
-                self.host.clone(),
-                None,
-                journal,
-                settings,
-                profile,
-                instructions.into(),
-                crate::cloud_voice::VoiceOptions {
-                    speaker: None,
-                    gemini_pool: Some(self.gemini_pool.clone()),
-                    store: if allow_failover { Some(self.store.clone()) } else { None },
-                    proxy: Some(self.proxy.clone()),
-                    allow_failover,
-                    eleven_fallbacks: Vec::new(),
-                },
-            ),
+            _ => {
+                let mut profile = profile;
+                if profile.engine == "gemini-live-bio" {
+                    profile.engine = "gemini".into();
+                }
+                crate::cloud_voice::Voice::open_with(
+                    &self.rt,
+                    self.host.clone(),
+                    None,
+                    journal,
+                    settings,
+                    profile,
+                    instructions.into(),
+                    crate::cloud_voice::VoiceOptions {
+                        speaker: None,
+                        gemini_pool: Some(self.gemini_pool.clone()),
+                        store: if allow_failover { Some(self.store.clone()) } else { None },
+                        proxy: Some(self.proxy.clone()),
+                        allow_failover,
+                        eleven_fallbacks: Vec::new(),
+                    },
+                )
+            }
         }
     }
 

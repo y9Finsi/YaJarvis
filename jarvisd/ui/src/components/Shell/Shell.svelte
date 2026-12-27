@@ -69,7 +69,17 @@
   let selected=$derived(index ? "" : current?.[2]);
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
-  let modal=$derived(active && desktop && !!current && !pinnedView);
+  let isQuasarSettingsOverlay = $derived(
+    useQuasar && active && desktop && !pinnedView && (
+      route.url.pathname === "/speaker" ||
+      route.url.pathname === "/security" ||
+      route.url.pathname === "/charts" ||
+      route.url.pathname === "/logs" ||
+      route.url.pathname === "/console" ||
+      route.url.pathname === "/training"
+    )
+  );
+  let modal=$derived((!useQuasar && active && desktop && !!current && !pinnedView) || isQuasarSettingsOverlay);
   let links=$derived(destinations.filter(([group,label,,,keys]) => matches(filter,group,label,keys)));
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
@@ -83,8 +93,24 @@
     refresh();mq.addEventListener("change",refresh);
     return ()=>mq.removeEventListener("change",refresh);
   });
+  function isNativeSettingsUrl(url) {
+    return url && (
+      url.pathname === "/speaker" ||
+      url.pathname === "/security" ||
+      url.pathname === "/charts" ||
+      url.pathname === "/logs" ||
+      url.pathname === "/console" ||
+      url.pathname === "/training"
+    );
+  }
   beforeNavigate(({from,to})=>{
-    if(!desktop||!to||!from||settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
+    if(!desktop||!to||!from)return;
+    if(useQuasar) {
+      if(isNativeSettingsUrl(from.url)||!isNativeSettingsUrl(to.url)||to.url.searchParams.has("pin"))return;
+      previous=from.url.pathname+from.url.search+from.url.hash;
+      return;
+    }
+    if(settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
     previous=from.url.pathname+from.url.search+from.url.hash;
     // Keep an inert visual copy of the page under the modal. Never clone form values.
     const view=document.getElementById("view");
@@ -117,7 +143,7 @@
   function keydown(event){
     if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
     if($wizardRequest){event.preventDefault();closeWizard();return;}
-    if (!useQuasar && modal) closeSettings();
+    if (modal) closeSettings();
   }
   let dockHidden = $state(false);
   let dragged = $state("");
@@ -219,9 +245,50 @@
 
 <svelte:window onkeydown={keydown} />
 
+{#snippet preferences()}
+    <nav class="preferences" aria-label="Разделы настроек">
+      <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
+      {#each links as [group,title,url,glyph,,hasUpdate],i}
+        {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
+        <div class="pref-row" class:chosen={selected===url}>
+          <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
+          {#if desktop}
+            <PinButton href={url} label={title} />
+          {:else}{@html icon("right")}{/if}
+        </div>
+      {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
+      {#if found.length}
+        <h3>Отдельные настройки</h3>
+        {#each found as item (item.url + item.label)}
+          <div class="pref-row"><a href={item.url} title={item.label+" — "+item.section} onclick={()=>reveal(item.url,item.label,item.tab)}>{@html icon("tune")}<span class="pref-t">{item.label}</span></a></div>
+        {/each}
+      {/if}
+      {#if useQuasar}
+        <div class="pref-quasar-foot">
+          <button type="button" class="btn sm" onclick={() => setUiView("stock")}>Штатный вид</button>
+          <button type="button" class="btn sm" onclick={() => { closeSettings(); logout?.(); }}>Выйти</button>
+        </div>
+      {/if}
+    </nav>
+{/snippet}
 <Gate {access} {login} />
 {#if useQuasar && QuasarShell}
-  <QuasarShell {logout} {sidebar} {orb} {navigation} {children} />
+  <div inert={isQuasarSettingsOverlay} class:q-bg-inert={isQuasarSettingsOverlay}>
+    <QuasarShell {logout} {sidebar} {orb} {navigation} {children} suppressContent={isQuasarSettingsOverlay} />
+  </div>
+  {#if isQuasarSettingsOverlay}
+    <button class="dim-settings q-dim-settings" tabindex="-1" aria-label="Закрыть настройки" onclick={closeSettings}></button>
+    <div class="settings-frame overlay q-settings-overlay" role="dialog" aria-modal="true" aria-label="Настройки">
+      {@render preferences()}
+      <header class="preferences-head"><span>Настройки</span>{@html icon("right")}<b>{current?.[0] || "Система"}</b>
+        <button type="button" class="ib" aria-label="Закрыть" onclick={closeSettings}>{@html icon("x")}</button>
+      </header>
+      <main class="view settings-list" data-route={page} id="view" tabindex="-1" use:observePills bind:this={panel}>
+        {#if active}<AmbientStatus variant="quasar" />{/if}
+        {@render children?.()}
+      </main>
+    </div>
+  {/if}
   {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
   {#if active}<HouseCall />{/if}
 {:else}
@@ -294,26 +361,6 @@
   {#if modal}
     <button class="dim-settings" tabindex="-1" aria-label="Закрыть настройки" onclick={closeSettings}></button>
   {/if}
-  {#snippet preferences()}
-      <nav class="preferences" aria-label="Разделы настроек">
-        <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
-        {#each links as [group,title,url,glyph,,hasUpdate],i}
-          {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
-          <div class="pref-row" class:chosen={selected===url}>
-            <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
-            {#if desktop}
-              <PinButton href={url} label={title} />
-            {:else}{@html icon("right")}{/if}
-          </div>
-        {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
-        {#if found.length}
-          <h3>Отдельные настройки</h3>
-          {#each found as item (item.url + item.label)}
-            <div class="pref-row"><a href={item.url} title={item.label+" — "+item.section} onclick={()=>reveal(item.url,item.label,item.tab)}>{@html icon("tune")}<span class="pref-t">{item.label}</span></a></div>
-          {/each}
-        {/if}
-      </nav>
-  {/snippet}
   <div class="settings-frame" class:overlay={modal} role={modal?"dialog":undefined} aria-modal={modal||undefined} aria-label={modal?"Настройки":undefined}>
     {#if modal}
       {@render preferences()}
@@ -346,6 +393,8 @@
 
 <style>
   .phone-dock {display:none}
+  .pref-quasar-foot {display:flex;gap:6px;padding:12px 6px 4px;margin-top:12px;border-top:1px solid var(--soft-line)}
+  .pref-quasar-foot .btn {flex:1;justify-content:center;font-size:12px;min-height:32px;border-radius:999px}
   .phone-foot {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:28px;color:var(--fg3);font-size:13px}
   .phone-foot .btn {min-height:44px;margin-left:-12px}
   :global(.preferences .pref-row .dot) {width:7px;height:7px;border-radius:50%;background:var(--acc);margin-left:auto;box-shadow:0 0 0 3px var(--acc-soft);flex:none}

@@ -396,17 +396,18 @@
     min-width: 36px;
     min-height: 36px;
     border-radius: 999px;
-    border: 0;
+    border: 1px solid var(--q-border-strong);
     background: transparent;
     color: var(--q-text-2);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease);
+    transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
   }
   .q-chat-tools :is(a, button):hover {
     color: var(--q-text);
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(238, 240, 245, 0.26);
   }
   .q-chat-tools :global(.ic) {
     width: 16px;

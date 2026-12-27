@@ -31,7 +31,7 @@
   import { setUiView } from "./viewMode.js";
   import "./quasar.css";
 
-  let { logout, sidebar, orb, navigation, children } = $props();
+  let { logout, sidebar, orb, navigation, children, suppressContent = false } = $props();
   let profiles = $derived(sidebar?.profiles || []);
   let navKey = $derived(navigation?.nav || "home");
   let activeProfileId = $derived(
@@ -40,8 +40,6 @@
   let pluginUpdatesCount = $derived($pluginUpdates.length);
   let hasPluginUpdates = $derived(pluginUpdatesCount > 0);
   let chooser = $state();
-  let settingsDialog = $state();
-  let settingsBtn = $state();
   let homeEditing = $state(false);
   let switching = $state(false);
   let navEl = $state();
@@ -59,16 +57,6 @@
     set editing(v) { homeEditing = Boolean(v); },
     toggle() { homeEditing = !homeEditing; },
   });
-
-  function openSettingsDialog() {
-    if (!settingsDialog) return;
-    if (!settingsDialog.open) settingsDialog.showModal();
-  }
-
-  function closeSettingsDialog() {
-    settingsDialog?.close();
-    settingsBtn?.focus();
-  }
 
   let routeInfo = $derived(resolveQuasarRoute(route.url, activeProfileId));
   let activeTab = $derived(routeInfo.tab);
@@ -198,19 +186,16 @@
       </a>
       <div class="q-header-status">
         <div class={["q-status", statusMeta.cls]} role="status" title={statusMeta.detail}>{statusMeta.text}</div>
-        <button
-          type="button"
+        <a
           class="q-icon-btn-sm q-header-gear"
           class:active={activeTab === "settings"}
-          bind:this={settingsBtn}
-          onclick={openSettingsDialog}
-          aria-haspopup="dialog"
+          href="/speaker#audio"
           aria-label="Настройки"
           title="Настройки"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           {#if sidebar?.updateAvailable}<span class="q-gear-dot" aria-label="Есть обновления"></span>{/if}
-        </button>
+        </a>
       </div>
     </header>
 
@@ -275,7 +260,10 @@
       {/if}
     {/snippet}
 
-    <main bind:this={viewEl} class="q-main" class:settings-list={!isTabHome && activeTab !== "home" && !(route.url.pathname === "/speaker" && route.url.hash === "#alice")} id="view" data-route={navKey} tabindex="-1">
+    <main bind:this={viewEl} class="q-main" class:settings-list={!isTabHome && activeTab !== "home" && !(route.url.pathname === "/speaker" && route.url.hash === "#alice")} id={suppressContent ? undefined : "view"} data-route={navKey} tabindex="-1">
+      {#if suppressContent}
+        <QuasarHome training={sidebar?.training} />
+      {:else}
       <svelte:boundary>
         {#if isTabHome}
           <QuasarHome training={sidebar?.training} />
@@ -330,26 +318,9 @@
           </div>
         {/snippet}
       </svelte:boundary>
+      {/if}
     </main>
   </div>
-
-  <dialog
-    class="q-settings-dialog q-settings-dialog-full"
-    bind:this={settingsDialog}
-    aria-labelledby="q-settings-dlg-title"
-    onclick={(e) => { if (e.target === settingsDialog) closeSettingsDialog(); }}
-    onclose={() => settingsBtn?.focus()}
-  >
-    <div class="q-sd-inner">
-      <div class="q-sd-head">
-        <h2 id="q-settings-dlg-title">Настройки</h2>
-        <button type="button" class="q-icon-btn-sm" aria-label="Закрыть" onclick={closeSettingsDialog}>{@html icon("x")}</button>
-      </div>
-      <div class="q-sd-body q-sd-body-full">
-        <QuasarSettings {sidebar} {logout} inDialog onNavigate={closeSettingsDialog} />
-      </div>
-    </div>
-  </dialog>
 
   <dialog class="assistant-sheet" bind:this={chooser} aria-labelledby="q-who-title">
     <div class="sheet-head">

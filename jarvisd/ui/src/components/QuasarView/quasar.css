@@ -243,15 +243,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .q-model-fallback { pointer-events: none; }
 
-/* Compact model container on inner pages without stretching proportions */
-.qview.is-inner .q-hero {
-  height: 148px;
-  margin-bottom: 10px;
-}
-.qview.is-inner .q-model-view {
-  width: 155px;
-  height: 148px;
-}
+/* Keep 3D model size constant across tabs — no jump or shrink */
 
 /* ---------- Sticky 4 navigation tabs + persistent ambient bar ---------- */
 .qview .q-nav-bar {
@@ -790,14 +782,12 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 
 /* ---------- Reused native screens & controls ---------- */
-.q-inner-content { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
-@media (min-width: 1101px) {
-  .q-pane-inner.q-inner-columns {
-    display: grid;
-    grid-template-columns: clamp(192px, 19vw, 220px) minmax(0, 1fr);
-    gap: 24px;
-    align-items: start;
-  }
+.q-inner-content { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.q-pane-inner.q-inner-columns {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
 }
 .q-reused {
   min-width: 0;
@@ -1091,6 +1081,76 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+/* Recolor the native YaJarvis Settings overlay dialog in Quasar palette */
+.q-dim-settings {
+  z-index: 60 !important;
+  background: rgba(3, 4, 6, 0.72) !important;
+  backdrop-filter: blur(6px);
+}
+.q-settings-overlay {
+  --bg0: #0C0C0C;
+  --bg: #0C0C0C;
+  --card: #141414;
+  --raise: #1B1B1B;
+  --raise2: #242424;
+  --line: rgba(238, 240, 245, 0.08);
+  --line2: rgba(238, 240, 245, 0.14);
+  --line3: rgba(238, 240, 245, 0.22);
+  --soft-line: rgba(238, 240, 245, 0.08);
+  --fg: #EEF0F5;
+  --fg2: #B0B6C4;
+  --fg3: #8C93A6;
+  --ink2: #D4D8E2;
+  --acc: #2F6FDA;
+  --acc-ink: #6AA9FF;
+  --acc-soft: rgba(106, 169, 255, 0.12);
+  --on-acc: #fff;
+  --ok: #4CC38A;
+  --warn: #D3A64F;
+  --bad: #E5484D;
+  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  z-index: 61 !important;
+  background: #0C0C0C !important;
+  border-color: rgba(238, 240, 245, 0.12) !important;
+  color: #EEF0F5;
+  font-family: var(--sans);
+}
+.q-settings-overlay .preferences {
+  background: #111111 !important;
+  border-right-color: rgba(238, 240, 245, 0.08) !important;
+}
+.q-settings-overlay .pref-search {
+  background: #1B1B1B !important;
+  border-color: rgba(238, 240, 245, 0.12) !important;
+  box-shadow: 0 0 0 11px #111111, 0 -6px 0 10px #111111 !important;
+}
+.q-settings-overlay .pref-row.chosen {
+  background: rgba(106, 169, 255, 0.12) !important;
+}
+.q-settings-overlay .pref-row a.on {
+  color: #6AA9FF !important;
+}
+.q-settings-overlay .preferences-head {
+  background: #0C0C0C;
+  border-bottom-color: rgba(238, 240, 245, 0.08) !important;
+}
+.q-settings-overlay .btn.primary {
+  background: #2F6FDA !important;
+  color: #fff !important;
+}
+.q-settings-overlay .view .sec > .sec-b:not(:has(.sec)):not(dialog *) {
+  background: #141414;
+  border-color: rgba(238, 240, 245, 0.08);
+}
+.q-settings-overlay .view :is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea) {
+  background-color: #111111;
+  border-color: rgba(238, 240, 245, 0.14);
+}
+.q-bg-inert {
+  filter: none;
+}
+
 .qview .q-settings-dialog {
   width: min(980px, calc(100% - 24px));
   max-width: none;
@@ -1109,7 +1169,77 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   overflow-y: auto;
 }
 @media (max-width: 760px) {
-  .qview .q-settings-dialog {
+  /* Recolor the native YaJarvis Settings overlay dialog in Quasar palette */
+.q-dim-settings {
+  z-index: 60 !important;
+  background: rgba(3, 4, 6, 0.72) !important;
+  backdrop-filter: blur(6px);
+}
+.q-settings-overlay {
+  --bg0: #0C0C0C;
+  --bg: #0C0C0C;
+  --card: #141414;
+  --raise: #1B1B1B;
+  --raise2: #242424;
+  --line: rgba(238, 240, 245, 0.08);
+  --line2: rgba(238, 240, 245, 0.14);
+  --line3: rgba(238, 240, 245, 0.22);
+  --soft-line: rgba(238, 240, 245, 0.08);
+  --fg: #EEF0F5;
+  --fg2: #B0B6C4;
+  --fg3: #8C93A6;
+  --ink2: #D4D8E2;
+  --acc: #2F6FDA;
+  --acc-ink: #6AA9FF;
+  --acc-soft: rgba(106, 169, 255, 0.12);
+  --on-acc: #fff;
+  --ok: #4CC38A;
+  --warn: #D3A64F;
+  --bad: #E5484D;
+  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  z-index: 61 !important;
+  background: #0C0C0C !important;
+  border-color: rgba(238, 240, 245, 0.12) !important;
+  color: #EEF0F5;
+  font-family: var(--sans);
+}
+.q-settings-overlay .preferences {
+  background: #111111 !important;
+  border-right-color: rgba(238, 240, 245, 0.08) !important;
+}
+.q-settings-overlay .pref-search {
+  background: #1B1B1B !important;
+  border-color: rgba(238, 240, 245, 0.12) !important;
+  box-shadow: 0 0 0 11px #111111, 0 -6px 0 10px #111111 !important;
+}
+.q-settings-overlay .pref-row.chosen {
+  background: rgba(106, 169, 255, 0.12) !important;
+}
+.q-settings-overlay .pref-row a.on {
+  color: #6AA9FF !important;
+}
+.q-settings-overlay .preferences-head {
+  background: #0C0C0C;
+  border-bottom-color: rgba(238, 240, 245, 0.08) !important;
+}
+.q-settings-overlay .btn.primary {
+  background: #2F6FDA !important;
+  color: #fff !important;
+}
+.q-settings-overlay .view .sec > .sec-b:not(:has(.sec)):not(dialog *) {
+  background: #141414;
+  border-color: rgba(238, 240, 245, 0.08);
+}
+.q-settings-overlay .view :is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea) {
+  background-color: #111111;
+  border-color: rgba(238, 240, 245, 0.14);
+}
+.q-bg-inert {
+  filter: none;
+}
+
+.qview .q-settings-dialog {
     width: calc(100% - 12px);
     max-height: 92dvh;
     border-radius: 18px;
@@ -1241,10 +1371,10 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .qview .q-native-widget .tg-f input[type=text] {
   height: 44px;
   min-height: 44px;
-  padding: 0 14px;
+  padding: 0 18px;
   border: 1px solid var(--q-border-strong);
-  border-radius: 12px;
-  background: var(--q-input);
+  border-radius: 999px;
+  background: transparent;
   color: var(--q-text);
   font-size: 14px;
   line-height: 20px;
@@ -1312,48 +1442,63 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   height: 44px;
   min-width: 44px;
   min-height: 44px;
-  border-radius: 12px;
-  background: var(--q-accent-strong);
-  border: 0;
-  color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: var(--q-accent-soft);
+  border: 1px solid rgba(106, 169, 255, 0.5);
+  color: var(--q-accent);
+  box-shadow: none;
   animation: none;
 }
 .qview .q-native-widget .rb.primary:hover:not(:disabled),
 .qview .q-native-widget .cbtn.big:hover:not(:disabled) {
-  background: var(--q-accent-hover);
+  background: rgba(106, 169, 255, 0.2);
+  border-color: rgba(106, 169, 255, 0.72);
+  color: #fff;
 }
-.qview .q-native-widget .tg-h .ib.lg,
-.qview .q-native-widget .tg-f .ib.lg {
+.qview .q-native-widget .tg-h .ib.lg {
   width: 36px;
   height: 36px;
   min-width: 36px;
   min-height: 36px;
   border-radius: 999px;
-  border: 0;
+  border: 1px solid var(--q-border-strong);
   background: transparent;
   color: var(--q-text-2);
-  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease);
+  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
+}
+.qview .q-native-widget .tg-f .ib.lg {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--q-border-strong);
+  background: transparent;
+  color: var(--q-text-2);
+  transition: color 160ms var(--q-ease), background-color 160ms var(--q-ease), border-color 160ms var(--q-ease);
 }
 .qview .q-native-widget .tg-h .ib.lg:hover,
 .qview .q-native-widget .tg-f .ib.lg:hover {
   color: var(--q-text);
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(238, 240, 245, 0.26);
 }
 .qview .q-native-widget .tg-f .ib.lg.on {
   color: var(--q-accent);
+  border-color: rgba(106, 169, 255, 0.45);
   background: var(--q-accent-soft);
 }
-.qview .q-native-widget .tg-msg.out .b,
-.qview .q-native-widget .b.out {
-  background: rgba(106, 169, 255, 0.14);
+.qview .q-native-widget .b.me {
+  background: rgba(106, 169, 255, 0.07);
   color: var(--q-text);
-  border: 1px solid rgba(106, 169, 255, 0.18);
+  border: 1px solid rgba(106, 169, 255, 0.35);
+  box-shadow: none;
 }
-.qview .q-native-widget .b.in {
-  background: var(--q-elevated);
+.qview .q-native-widget .b.him {
+  background: transparent;
   color: var(--q-text);
-  border: 1px solid var(--q-border);
+  border: 1px solid var(--q-border-strong);
+  box-shadow: none;
 }
 .qview .q-native-widget .agenda {
   justify-content: flex-start;
@@ -1428,8 +1573,6 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .q-brand { font-size: 15px; line-height: 20px; }
   .q-hero { height: 220px; margin-bottom: 12px; }
   .q-model-view { width: 232px; height: 220px; }
-  .qview.is-inner .q-hero { height: 132px; margin-bottom: 8px; }
-  .qview.is-inner .q-model-view { width: 138px; height: 132px; }
   .q-nav-bar { margin-bottom: 12px; }
   .q-nav-pill { padding: 0 12px; font-size: 13px; }
   .q-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }

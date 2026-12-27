@@ -11,7 +11,7 @@
   }
 
   function updateFades() {
-    if (!navEl || vertical) { fadeLeft = false; fadeRight = false; return; }
+    if (!navEl) { fadeLeft = false; fadeRight = false; return; }
     fadeLeft = navEl.scrollLeft > 4;
     fadeRight = navEl.scrollLeft + navEl.clientWidth < navEl.scrollWidth - 4;
   }
@@ -22,7 +22,7 @@
     if (!nav) return;
     function reveal() {
       const item = nav.querySelector('[aria-current="page"]');
-      if (item && item.dataset.section === current && !vertical && nav.scrollWidth > nav.clientWidth + 1) {
+      if (item && item.dataset.section === current && nav.scrollWidth > nav.clientWidth + 1) {
         const targetLeft = item.offsetLeft - (nav.clientWidth - item.offsetWidth) / 2;
         nav.scrollLeft = Math.max(0, Math.min(targetLeft, nav.scrollWidth - nav.clientWidth));
       }
@@ -35,12 +35,12 @@
   });
 </script>
 
-<div class="q-subnav-wrap" class:q-side-wrap={vertical} class:fade-left={fadeLeft} class:fade-right={fadeRight}>
-<nav class="q-subnav" class:q-side={vertical} aria-label={label} bind:this={navEl} onscroll={updateFades}>
+<div class="q-subnav-wrap" class:fade-left={fadeLeft} class:fade-right={fadeRight}>
+<nav class="q-subnav" aria-label={label} bind:this={navEl} onscroll={updateFades}>
   {#each tabs as tab (tab.id)}
     <a class="q-nav-pill q-subnav-item" class:active={active === tab.id} href={tab.href} data-section={tab.id} data-q-focus
       aria-current={active === tab.id ? "page" : undefined}>
-      {#if vertical && tab.glyph}<span class="side-icon">{@html icon(tab.glyph)}</span>{/if}
+      {#if tab.glyph}<span class="side-icon">{@html icon(tab.glyph)}</span>{/if}
       <span class="subnav-label">{tab.label}</span>
       {#if hasBadge(tab.badge)}
         <span class="subnav-badge" aria-label={`Обновлений: ${tab.badge}`}>{tab.badge}</span>
@@ -140,36 +140,6 @@
     .q-subnav { gap: 2px; }
     .q-subnav :global(.q-subnav-item) { min-height: 44px; padding: 10px 10px; }
   }
-  .side-icon { display: none; }
-  @media (min-width: 1101px) {
-    .q-side-wrap::before, .q-side-wrap::after { display: none; }
-    .q-side {
-      flex-direction: column;
-      justify-content: flex-start;
-      align-items: stretch;
-      gap: 4px;
-      overflow: visible;
-      border-bottom: 0;
-    }
-    .q-side :global(.q-subnav-item) {
-      display: flex;
-      justify-content: flex-start;
-      gap: 12px;
-      min-height: 44px;
-      padding: 0 14px;
-      border: 0;
-      border-radius: 12px;
-      background: none;
-      color: var(--q-text-2);
-      font-size: 14px;
-      font-weight: 500;
-      white-space: normal;
-      text-align: left;
-    }
-    .q-side :global(.q-subnav-item:hover) { background: var(--q-card); color: var(--q-text); }
-    .q-side :global(.q-subnav-item.active) { background: var(--q-accent-soft); color: var(--q-accent); font-weight: 600; }
-    .q-side .subnav-badge { margin-left: auto; }
-    .side-icon { display: flex; flex: none; }
-    .side-icon :global(.ic) { width: 20px; height: 20px; }
-  }
+  .side-icon { display: inline-flex; flex: none; opacity: 0.85; }
+  .side-icon :global(.ic) { width: 15px; height: 15px; }
 </style>

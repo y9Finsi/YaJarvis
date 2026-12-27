@@ -223,3 +223,37 @@ test("Vosk setup can be configured or cleared while recognition is unavailable; 
     { endpoint: "192.168.10.2:2700" }, { endpoint: null }
   ]);
 });
+
+test("revoking a known grant does not depend on recognition or Brain Ext availability", async () => {
+  for (const ambient of [
+    { enabled: true, state: "active", grant_active: true },
+    { enabled: true, state: "paused", grant_active: true },
+    { enabled: false, state: "disabled", grant_active: true },
+  ]) {
+    const state = {
+      capabilities: { ambient: { version: "1.0", available: false, mode: "silent_pilot" } },
+      ambient,
+    };
+    const recorder = makeRecorder();
+    assert.equal(isAmbientActive(state), true);
+    assert.equal(hasAmbientCapability(state), false);
+    assert.equal(ambientStateLabel(ambient, false), "фон недоступен · отзовите разрешение");
+    await assert.rejects(() => enableAmbient(state, { ttl_minutes: 30, consent_ack: true, stt_provider: "local_rnnt" }, recorder.fn));
+    await stopAmbient(state, recorder.fn);
+    assert.deepEqual(recorder.calls, [{ method: "POST", url: "/api/ambient/stop", body: { revoke_grant: true } }]);
+    // Never use an unknown contract, even if its snapshot reports a grant.
+    await assert.rejects(() => stopAmbient({ ...state, capabilities: { ambient: { version: "2.0", available: false } } }, recorder.fn));
+  }
+});
+
+test("waiting for eligible context is a neutral paused state with a revocable grant", async () => {
+  const state = {
+    capabilities: { ambient: { version: "1.0", available: true } },
+    ambient: { enabled: true, grant_active: true, state: "paused", pause_reason: "waiting_for_context" },
+  };
+  const recorder = makeRecorder();
+  assert.equal(ambientStateLabel(state.ambient), "пауза: Ожидается допустимый контекст");
+  assert.equal(isAmbientActive(state), true);
+  await stopAmbient(state, recorder.fn);
+  assert.deepEqual(recorder.calls, [{ method: "POST", url: "/api/ambient/stop", body: { revoke_grant: true } }]);
+});

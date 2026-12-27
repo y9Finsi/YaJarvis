@@ -8,7 +8,7 @@ use crate::{
     ambient_audio::{AudioSegment, MicFrameSource, SegmentReason},
     ambient_policy::{
         self, AllowedContext, AmbientPolicy, AmbientStatusSnapshot, Audience, Decision,
-        DecisionRequest, EnableGrantRequest, GateStage, SpeakerConfidence,
+        DecisionRequest, EnableGrantRequest, GateStage, PILOT_AUDIENCE, SpeakerConfidence,
     },
     engine::Engine,
 };
@@ -51,9 +51,6 @@ impl SttRoute {
 const DECISION_PLUGIN: &str = "jarvis-brain-ext";
 const PILOT_MINUTES_CAP: f64 = 10.0;
 const FRAME_TICK: Duration = Duration::from_millis(20);
-// Voice identity is not proof of room occupancy. The runtime cannot widen this
-// allowlist, even when the ordinary voice path recognizes the owner.
-const PILOT_AUDIENCE: Audience = Audience::Unknown;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ConsentScope {
@@ -122,25 +119,35 @@ impl Pilot {
         self.detach(e);
     }
 
+    fn invalidate_changed_consent(&mut self, policy: &mut AmbientPolicy, now_ms: u64) {
+        if policy.grant.is_active(now_ms)
+            && self
+                .scope
+                .is_none_or(|scope| scope.observed_audience != policy.audience)
+        {
+            // A valid policy grant must also belong to this pilot/audience.
+            // Leave any capture/task attached here; its next prepare() sees
+            // the revoked grant and securely detaches. Status never starts I/O.
+            policy.stop_and_revoke();
+            self.speech.clear();
+        }
+    }
+
+    fn status(&mut self, policy: &mut AmbientPolicy, now_ms: u64) -> AmbientStatusSnapshot {
+        self.invalidate_changed_consent(policy, now_ms);
+        let snapshot = policy.status_snapshot(now_ms);
+        if snapshot.state != ambient_policy::AmbientState::Active {
+            self.speech.clear();
+        }
+        snapshot
+    }
+
     fn synchronize(&mut self, policy: &mut AmbientPolicy, scope: ConsentScope, now: Now) -> bool {
         if self.scope != Some(scope) {
             return false; // An old task cannot touch a new grant's speech window.
         }
-        if policy.audience != scope.observed_audience {
-            // Consent speaks for the people who were notified at enable time,
-            // not a different set of listeners inferred by the voice runtime.
-            policy.stop_and_revoke();
-        }
-        let allowed = policy.evaluate_gate(GateStage::Capture, now.wall).allowed
-            && policy
-                .evaluate_gate(GateStage::BuildContext, now.wall)
-                .allowed
-            && policy.facts.has_visible_candidates(
-                &policy.active_profile,
-                PILOT_AUDIENCE,
-                now.wall,
-                policy.limits.topic_cooldown_seconds,
-            );
+        self.invalidate_changed_consent(policy, now.wall);
+        let allowed = policy.evaluate_pilot_gate(now.wall).allowed;
         if allowed {
             self.speech
                 .reconcile(policy.generation(), now.monotonic, window_duration(policy));
@@ -391,7 +398,9 @@ pub(crate) fn refresh(e: &Engine, now: u64) {
 pub(crate) fn snapshot(e: &Engine) -> AmbientStatusSnapshot {
     let now = Engine::now_ms();
     refresh(e, now);
-    e.ambient_policy.lock().unwrap().status_snapshot(now)
+    let mut pilot = e.ambient_pilot.lock().unwrap();
+    let mut policy = e.ambient_policy.lock().unwrap();
+    pilot.status(&mut policy, Engine::now_ms())
 }
 
 pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Result<(), String> {

@@ -17,6 +17,8 @@ pub const MAX_FACT_LINE_CHARS: usize = 240;
 pub const MAX_CANDIDATES: usize = 3;
 /// Максимальная длина текстового окна в запросе к плагину решения (в символах UTF-8).
 pub const MAX_RECENT_TEXT_CHARS: usize = 2000;
+/// Silent pilot has no proof of room occupancy, even with owner voice recognition.
+pub(crate) const PILOT_AUDIENCE: Audience = Audience::Unknown;
 /// Минимальный и максимальный срок явного разрешения фона (в минутах).
 pub const MIN_GRANT_TTL_MINUTES: u32 = 1;
 pub const MAX_GRANT_TTL_MINUTES: u32 = 480;
@@ -149,6 +151,8 @@ pub enum PauseReason {
     BudgetExhausted,
     SttUnavailable,
     DecisionUnavailable,
+    /// No eligible context for the silent pilot; do not reveal fact metadata.
+    WaitingForContext,
     NetworkRouteUnselected,
 }
 
@@ -1356,8 +1360,15 @@ impl AmbientPolicy {
     pub fn set_audience(&mut self, audience: Audience) {
         if self.audience != audience {
             self.audience = audience;
-            self.invalidate_continuation();
-            self.bump_generation();
+            // Explicit consent covers the people notified at enable time. Revoke
+            // on the transition itself, even if the audience changes back before
+            // the next pilot tick or status refresh.
+            if self.grant.enabled {
+                self.stop_and_revoke();
+            } else {
+                self.invalidate_continuation();
+                self.bump_generation();
+            }
         }
     }
 
@@ -1491,6 +1502,33 @@ impl AmbientPolicy {
             return GateOutcome::block(PauseReason::RateLimited, false, false);
         }
 
+        GateOutcome::allow()
+    }
+
+    /// One metadata-only admission check for the silent runtime and its status.
+    /// Never widen visibility on a voice match, and never describe why specific
+    /// facts are unavailable (scope, expiry, revocation, cooldown, etc.).
+    pub(crate) fn evaluate_pilot_gate(&self, now_ms: u64) -> GateOutcome {
+        // Invalid consent and expired grants are off, even during another pause.
+        if self.grant.enabled && !self.grant.consent_ack {
+            return GateOutcome::block(PauseReason::Disabled, true, true);
+        }
+        if self.grant.enabled && !self.grant.is_active(now_ms) {
+            return GateOutcome::block(PauseReason::GrantExpired, true, true);
+        }
+        let capture = self.evaluate_gate(GateStage::Capture, now_ms);
+        if !capture.allowed {
+            return capture;
+        }
+        let decision = self.evaluate_gate(GateStage::BuildContext, now_ms);
+        if !decision.allowed {
+            return decision;
+        }
+        if !self.facts.has_visible_candidates(
+            &self.active_profile, PILOT_AUDIENCE, now_ms, self.limits.topic_cooldown_seconds,
+        ) {
+            return GateOutcome::block(PauseReason::WaitingForContext, true, false);
+        }
         GateOutcome::allow()
     }
 
@@ -1672,7 +1710,7 @@ impl AmbientPolicy {
 
     /// Безопасная сводка для `GET /api/state` (без текстов разговоров и секретов).
     pub fn status_snapshot(&self, now_ms: u64) -> AmbientStatusSnapshot {
-        let gate = self.evaluate_gate(GateStage::Capture, now_ms);
+        let gate = self.evaluate_pilot_gate(now_ms);
         let state = if !self.grant.enabled {
             AmbientState::Disabled
         } else if gate.allowed {

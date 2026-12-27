@@ -224,8 +224,8 @@
   <div class="q-section-head">
     <h2 class="q-section-title">Участие в разговоре</h2>
     {#if supported || ambient}
-      <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={ambient?.state === "paused"}>
-        {ambientStateLabel(ambient)}
+      <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={!supported || ambient?.state === "paused"}>
+        {ambientStateLabel(ambient, supported)}
       </span>
     {/if}
   </div>
@@ -261,6 +261,12 @@
   {#if !supported}
     <div class="q-panel">
       <p class="q-muted">{capabilityReason(state, "ambient", "Фоновый режим недоступен в этой версии ядра.")}</p>
+      {#if running}
+        <p class="q-small">Разрешение можно отозвать даже при недоступном фоновом режиме.</p>
+        <div class="q-section-actions">
+          <button type="button" class="q-btn danger" disabled={$ambientStopPending} onclick={handleStop}>Остановить</button>
+        </div>
+      {/if}
     </div>
   {:else}
     <div class="q-panel">

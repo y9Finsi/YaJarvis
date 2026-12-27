@@ -75,3 +75,18 @@ test("confirmed Vosk setup atomically publishes the new consent destination and 
   assert.equal(get(speaker).capabilities.ambient.vosk_lan_endpoint, "192.168.10.4:2700");
   assert.equal(get(speaker).ambient.enabled, false);
 });
+
+test("journal RAM telemetry alone triggers speaker subscribers, and unchanged snapshots do not", async (t) => {
+  const snapshot = { version: "fixture", speaker: {}, settings: {}, sys: { mem_total_mb: 512, mem_avail_mb: 100 } };
+  let journalReply = { version: "fixture", sys: { mem_total_mb: 512, mem_avail_mb: 200 } };
+  t.mock.method(globalThis, "fetch", async (url) => Response.json(url === "/api/state" ? snapshot : journalReply));
+  await reload();
+  const values = [];
+  const unsubscribe = speaker.subscribe((state) => values.push(state.sys.mem_avail_mb));
+  t.after(unsubscribe);
+  await readJournal();
+  await readJournal();
+  journalReply = { ...journalReply, sys: { mem_total_mb: 512, mem_avail_mb: 250 } };
+  await readJournal();
+  assert.deepEqual(values, [100, 200, 250]);
+});

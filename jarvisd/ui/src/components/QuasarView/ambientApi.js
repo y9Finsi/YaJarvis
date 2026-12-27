@@ -26,6 +26,7 @@ const PAUSE_LABELS = {
   budget_exhausted: "исчерпан лимит",
   stt_unavailable: "STT недоступен",
   decision_unavailable: "плагин решения недоступен",
+  waiting_for_context: "Ожидается допустимый контекст",
   network_route_unselected: "не выбран сетевой маршрут",
 };
 
@@ -38,8 +39,12 @@ export function capabilityReason(state, name, fallback) {
   return typeof reason === "string" && reason.trim() ? reason : fallback;
 }
 
+function hasAmbientContract(state) {
+  return state?.capabilities?.ambient?.version === AMBIENT_VERSION;
+}
+
 export function hasAmbientCapability(state) {
-  return hasCapability(state, "ambient") && state.capabilities.ambient.version === AMBIENT_VERSION;
+  return hasAmbientContract(state) && hasCapability(state, "ambient");
 }
 
 // Setup capability is independent of working recognition. In particular a
@@ -88,17 +93,24 @@ export function ambientSttOptions(state) {
     .map((p) => [p.id, { id: p.id, name: p.name || p.id, destination: p.destination || "" }])).values());
 }
 
+function hasRevocableGrant(ambient) {
+  // A grant can remain live even when capture is paused or presently disabled.
+  // Older compatible snapshots lack grant_active; retain their enabled status.
+  return ambient?.grant_active === true ||
+    (ambient?.enabled === true && ["active", "paused"].includes(ambient.state));
+}
+
 export function isAmbientActive(state) {
-  if (!hasAmbientCapability(state)) return false;
-  const ambient = state?.ambient;
-  return ambient?.enabled === true && ["active", "paused"].includes(ambient.state);
+  return hasAmbientContract(state) && hasRevocableGrant(state.ambient);
 }
 
 export function pauseReasonLabel(reason) {
   return Object.hasOwn(PAUSE_LABELS, reason) ? PAUSE_LABELS[reason] : "причина не указана";
 }
 
-export function ambientStateLabel(ambient) {
+export function ambientStateLabel(ambient, available = true) {
+  if (!available) return hasRevocableGrant(ambient)
+    ? "фон недоступен · отзовите разрешение" : "фон недоступен";
   if (!ambient) return "статус недоступен";
   if (ambient.state === "disabled") {
     const reason = ambient.pause_reason;
@@ -149,7 +161,11 @@ export async function enableAmbient(state, input = {}, req = api) {
 }
 
 export async function stopAmbient(state, req = api) {
-  assertAmbientCapability(state);
+  // Availability is a prerequisite for enabling capture, not for revoking
+  // an existing grant. The recognized v1 stop endpoint remains usable.
+  if (!hasAmbientCapability(state) && !isAmbientActive(state)) {
+    assertAmbientCapability(state);
+  }
   return req("POST", "/api/ambient/stop", { revoke_grant: true });
 }
 

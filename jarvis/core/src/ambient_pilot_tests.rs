@@ -508,3 +508,198 @@ fn decision_is_dry_run_only_and_expired_or_invalid_replies_are_skipped() {
             .contains("Велосипед")
     );
 }
+
+#[test]
+fn status_uses_the_same_eligibility_as_the_silent_runtime() {
+    use ambient_policy::{AmbientState, PauseReason};
+
+    let (mut pilot, mut policy, turn, at) = setup();
+    let when = now(at, 100);
+    let status_is = |pilot: &mut Pilot,
+                     policy: &mut AmbientPolicy,
+                     state: AmbientState,
+                     reason: PauseReason| {
+        let snapshot = pilot.status(policy, when.wall);
+        assert_eq!(snapshot.state, state);
+        assert_eq!(snapshot.pause_reason, reason);
+        assert_eq!(snapshot.enabled, state != AmbientState::Disabled);
+        assert_eq!(snapshot.grant_active, state != AmbientState::Disabled);
+        assert_eq!(
+            pilot.synchronize(policy, turn.scope, when),
+            state == AmbientState::Active
+        );
+        snapshot
+    };
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::WaitingForContext,
+    );
+
+    // Private, revoked, expired, cooldown and foreign records cannot make
+    // the status (or the mic admission) active. The neutral reason reveals
+    // neither their existence nor why they are ineligible.
+    let mut private = fact("secret", "secret-topic", "Secret text");
+    private.audience_scope = FactScope::OwnerOnly;
+    policy.facts.approve(private).unwrap();
+    let mut expired = fact("expired", "expired-topic", "Expired text");
+    expired.expires_at_ms = when.wall;
+    policy.facts.approve(expired).unwrap();
+    let mut foreign = fact("foreign", "foreign-topic", "Foreign text");
+    foreign.profile = "somebody-else".into();
+    policy.facts.approve(foreign).unwrap();
+    policy
+        .facts
+        .approve(fact("revoked", "revoked-topic", "Revoked text"))
+        .unwrap();
+    policy.revoke_fact("revoked");
+    policy
+        .facts
+        .approve(fact("cooldown", "cooldown-topic", "Cooldown text"))
+        .unwrap();
+    policy.facts.mark_topic_used("cooldown-topic", when.wall);
+    let snapshot = status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::WaitingForContext,
+    );
+    let wire = serde_json::to_string(&snapshot).unwrap();
+    assert!(wire.contains("waiting_for_context"));
+    for private in [
+        "secret",
+        "expired-topic",
+        "foreign-topic",
+        "revoked-topic",
+        "cooldown-topic",
+        "Secret text",
+    ] {
+        assert!(!wire.contains(private));
+    }
+
+    policy
+        .facts
+        .approve(fact("useful", "велосипед", "Велосипед готов"))
+        .unwrap();
+    policy.availability.stt_available = false;
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::SttUnavailable,
+    );
+    policy.availability.stt_available = true;
+    policy.availability.decision_plugin_available = false;
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::DecisionUnavailable,
+    );
+    policy.silencers.dnd = true;
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::Dnd,
+    );
+    policy.silencers.dnd = false;
+    policy.availability.decision_plugin_available = true;
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Active,
+        PauseReason::None,
+    );
+    policy.facts.mark_topic_used("велосипед", when.wall);
+    status_is(
+        &mut pilot,
+        &mut policy,
+        AmbientState::Paused,
+        PauseReason::WaitingForContext,
+    );
+}
+
+#[test]
+fn status_never_claims_an_active_grant_after_consent_changes_or_expires() {
+    use ambient_policy::{AmbientState, PauseReason};
+
+    for event in [
+        "audience-changed",
+        "audience-changed-back",
+        "removed-consent",
+        "no-pilot-scope",
+        "expiry-while-muted",
+        "stopped",
+    ] {
+        let (mut pilot, mut policy, turn, at) = setup();
+        policy
+            .facts
+            .approve(fact("public", "велосипед", "Велосипед готов"))
+            .unwrap();
+        assert_eq!(
+            pilot.status(&mut policy, START_MS).state,
+            AmbientState::Active
+        );
+        assert!(
+            recognized(
+                &mut pilot,
+                &mut policy,
+                turn,
+                now(at, 10),
+                "Велосипед",
+                true
+            )
+            .is_none()
+        );
+        let when = match event {
+            "audience-changed" => {
+                policy.set_audience(Audience::Guest);
+                now(at, 100)
+            }
+            "audience-changed-back" => {
+                policy.set_audience(Audience::Guest);
+                policy.set_audience(Audience::Unknown);
+                now(at, 100)
+            }
+            "removed-consent" => {
+                policy.grant.consent_ack = false;
+                now(at, 100)
+            }
+            "no-pilot-scope" => {
+                pilot.scope = None;
+                now(at, 100)
+            }
+            "expiry-while-muted" => {
+                policy.set_muted(true);
+                now(at, 60_000)
+            }
+            "stopped" => {
+                policy.stop_and_revoke();
+                now(at, 100)
+            }
+            _ => unreachable!(),
+        };
+        let snapshot = pilot.status(&mut policy, when.wall);
+        assert_eq!(snapshot.state, AmbientState::Disabled, "{event}");
+        assert_eq!(
+            snapshot.pause_reason,
+            if event == "expiry-while-muted" {
+                PauseReason::GrantExpired
+            } else {
+                PauseReason::Disabled
+            },
+            "{event}"
+        );
+        assert!(!snapshot.enabled && !snapshot.grant_active, "{event}");
+        assert!(!pilot.synchronize(&mut policy, turn.scope, when), "{event}");
+        assert!(
+            pilot
+                .speech
+                .render(when.monotonic, Duration::from_secs(40))
+                .is_none(),
+            "{event}"
+        );
+    }
+}

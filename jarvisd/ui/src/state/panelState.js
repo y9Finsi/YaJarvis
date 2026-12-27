@@ -84,7 +84,13 @@ export async function readJournal(signal) {
     S.last_profile = data.last_profile || null;
     changed = true;
   }
-  S.sys = data.sys || {};
+  // System cards subscribe to speaker rather than the journal itself. Publish
+  // updated telemetry even when profiles and ambient status stay unchanged.
+  const sys = data.sys || {};
+  if (JSON.stringify(sys) !== JSON.stringify(S.sys)) {
+    S.sys = sys;
+    changed = true;
+  }
   if (data.active && S.active !== data.active) {
     S.active = data.active;
     changed = true;

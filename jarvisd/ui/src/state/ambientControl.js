@@ -1,5 +1,5 @@
 import { derived, get, writable } from "svelte/store";
-import { ambientStateLabel, isAmbientActive, stopAmbient } from "#components/QuasarView/ambientApi.js";
+import { ambientStateLabel, hasAmbientCapability, isAmbientActive, stopAmbient } from "#components/QuasarView/ambientApi.js";
 import { toast } from "#helpers/core.js";
 import { reload, speaker } from "./panelState.js";
 
@@ -7,7 +7,8 @@ export const ambientStopPending = writable(false);
 export const ambientControl = derived([speaker, ambientStopPending], ([state, pending]) => {
   if (!pending && !isAmbientActive(state)) return null;
   const ambient = state?.ambient;
-  return { label: ambientStateLabel(ambient), paused: ambient?.state === "paused", pending };
+  const available = hasAmbientCapability(state);
+  return { label: ambientStateLabel(ambient, available), paused: !available || ambient?.state === "paused", pending };
 });
 
 // The panel can change theme while the request is in flight. All stop buttons

@@ -135,12 +135,12 @@ export function wakeWordPhrase(wakeWord, state = S) {
   return wakeWord;
 }
 
-// Что сейчас делает колонка: вид кольца, заголовок и пояснение.
+// Что сейчас делает колонка: вид кольца, заголовок, пояснение и точная причина состояния.
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
-  if (sp.muted) return { ring: "mute", title: "Микрофон выключен", text: "Чтобы снова говорить, включите микрофон на колонке" };
-  if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
-  if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
+  if (sp.muted) return { ring: "mute", reason: "muted", title: "Микрофон выключен", text: "Чтобы снова говорить, включите микрофон на колонке" };
+  if (sp.talking) return { ring: "talk", reason: "talking", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
+  if (!sp.mic) return { ring: "off", reason: "no_mic", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
   const phrases = [];
   const addPhrase = (p) => {
     const trimmed = (p || "").trim();
@@ -148,6 +148,7 @@ export function speakerState() {
     if (!phrases.some((x) => x.toLowerCase() === trimmed.toLowerCase())) phrases.push(trimmed);
   };
   let hasSlot = false;
+  let hasCustomProfileWord = false;
   const hasJarvisProfile = (S.profiles || []).some((p) => profileWakeWords(p).includes("jarvis"));
   const wantsJarvis = hasJarvisProfile || (S.settings.wake_training && S.settings.wake_profile);
   if (sp.wake_model && wantsJarvis) {
@@ -166,7 +167,10 @@ export function speakerState() {
       if ((ww === "alice" || ww === "yandex") && !S.standalone?.vqe_socket) continue;
       if (ww === "alice" && !S.standalone?.alice_wake_available) continue;
       if (ww === "yandex" && !S.standalone?.yandex_wake_available) continue;
-      if (ww.startsWith("profile:") && (!sp.wake_model || !S.settings.wake_training)) continue;
+      if (ww.startsWith("profile:")) {
+        hasCustomProfileWord = true;
+        if (!sp.wake_model || !S.settings.wake_training) continue;
+      }
       hasSlot = true;
       addPhrase(wakeWordPhrase(ww, S));
     }
@@ -176,24 +180,57 @@ export function speakerState() {
   if (hasSlot && S.settings.wake_enabled) {
     return {
       ring: "idle",
+      reason: "ready",
       title: phrases.length > 1 ? `Жду: ${labels}` : `Жду фразу ${labels}`,
       text: phrases.length > 1 ? `Скажите любое слово активации (${labels}) или нажмите «Поговорить»` : `Скажите «${phrases[0]}, …» или нажмите «Поговорить»`,
     };
   }
+  const missingWakeModel = S.settings.wake_enabled && !sp.wake_model && (wantsJarvis || hasCustomProfileWord);
+  const reason = !S.settings.wake_enabled
+    ? "wake_disabled"
+    : (missingWakeModel ? "no_wake_model" : "no_wake_word");
   return {
     ring: "mute",
+    reason,
     title: "Жду кнопку «Поговорить»",
-    text: !S.settings.wake_enabled
-      ? (labels ? `Отклик на ${labels} выключен` : "Голосовая активация выключена")
-      : (hasJarvisProfile ? `Модель для «${word}» ещё не установлена` : "Слова активации не выбраны в настройках ассистентов"),
+    text: reason === "wake_disabled"
+      ? (labels ? `Микрофон включён, отклик на ${labels} выключен` : "Микрофон включён, голосовая активация выключена")
+      : (reason === "no_wake_model"
+        ? `Микрофон включён, модель для «${word}» ещё не установлена`
+        : "Микрофон включён, слова активации не выбраны в настройках ассистентов"),
   };
 }
 
-export const ORB_TEXT = { idle: "Колонка ждёт фразу активации", listening: "Слушает", thinking: "Думает", speaking: "Говорит", off: "Нет звука с колонки", mute: "На связи, голосовая активация недоступна" };
+export const ORB_TEXT = {
+  idle: "Колонка ждёт фразу активации",
+  listening: "Слушает",
+  thinking: "Думает",
+  speaking: "Говорит",
+  off: "Нет звука с колонки",
+  mute: "На связи, голосовая активация недоступна",
+};
+const ORB_REASON_TEXT = {
+  muted: "Микрофон выключен",
+  no_mic: "Нет звука с колонки",
+  wake_disabled: "Микрофон включён, активация по слову выключена",
+  no_wake_model: "Микрофон включён, модель слова активации не установлена",
+  no_wake_word: "Микрофон включён, слово активации не выбрано",
+};
+const ORB_REASON_LABEL = {
+  muted: "Микрофон выкл.",
+  no_mic: "Нет микрофона",
+  wake_disabled: "Активация выкл.",
+  no_wake_model: "Нет модели слова",
+  no_wake_word: "Только по кнопке",
+  ready: "На связи",
+};
 export function readOrb() {
   const st = speakerState(), ph = S.speaker.phase;
   const o = st.ring === "off" ? "off" : S.speaker.talking ? (ph || "listening") : st.ring === "mute" ? "mute" : "idle";
-  return { state: o, text: ORB_TEXT[o] };
+  const micState = st.reason || (o === "off" ? "no_mic" : S.speaker.talking ? "talking" : "ready");
+  const text = ORB_REASON_TEXT[micState] || ORB_TEXT[o];
+  const statusLabel = micState === "talking" ? (ORB_TEXT[o] || "Слушает") : (ORB_REASON_LABEL[micState] || ORB_TEXT[o]);
+  return { state: o, text, micState, statusLabel, detail: st.text };
 }
 
 // ---------------------------------------------------------------- сайдбар

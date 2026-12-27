@@ -8,6 +8,10 @@ export const EXTENSION_SECTIONS = [
   ["installed", "Установленные"], ["catalog", "Каталог"], ["updates", "Обновления"],
   ["scenarios", "Сценарии"], ["tasks", "Задачи"],
 ];
+export const AI_SECTIONS = [
+  ["profiles", "Ассистенты"], ["providers", "Провайдеры"],
+  ["characters", "Характеры"], ["memory", "Память"],
+];
 export const SETTINGS_SECTIONS = [
   ["general", "Общие"], ["device", "Устройство и звук"], ["network", "Сеть"],
   ["system", "Система"], ["ambient", "Фон"],
@@ -22,7 +26,11 @@ export function sectionHref(path, section, sections) {
   return section === sections[0][0] ? path : path + "?section=" + encodeURIComponent(section);
 }
 
-const sectionIcons = {general:"tune", device:"speaker", network:"wifi", system:"shield", ambient:"moon", installed:"puzzle", catalog:"grid", updates:"bolt", scenarios:"home", tasks:"list"};
+const sectionIcons = {
+  general: "tune", device: "speaker", network: "wifi", system: "shield", ambient: "moon",
+  installed: "puzzle", catalog: "grid", updates: "bolt", scenarios: "home", tasks: "list",
+  profiles: "mic", providers: "radio", characters: "heart", memory: "read",
+};
 export function sectionTabs(path, sections) {
   return sections.map(([id, label]) => ({ id, label, href: sectionHref(path, id, sections), glyph: sectionIcons[id] }));
 }

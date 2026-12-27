@@ -5,6 +5,7 @@ import {
   backLabelForOrigin,
   extensionSectionTabs,
   hrefFor,
+  hrefForPanelView,
   isTabRoot,
   isQuasarSettingsOverlayUrl,
   orbStatusMeta,
@@ -50,6 +51,35 @@ test("route table maps every core Quasar route to the expected tab, section and 
     assert.equal(info.showBackBar, showBackBar, `${href} showBackBar`);
     assert.equal(info.fallbackBack.href, fallbackHref, `${href} fallbackBack.href`);
   }
+});
+
+test("speaker landing routes resolve to their Stock settings, without changing direct links or pins", () => {
+  for (const [section, hash] of [
+    ["general", "system"], ["device", "audio"], ["network", "bluetooth"],
+    ["system", "system"], ["ambient", "modes"],
+  ]) {
+    const href = "/speaker?section=" + section;
+    assert.equal(hrefForPanelView(url(href), "stock"), "/speaker#" + hash, href);
+    assert.equal(hrefForPanelView(url(href), "quasar"), href, href);
+  }
+  assert.equal(hrefForPanelView(url("/speaker"), "stock"), "/speaker");
+  assert.equal(hrefForPanelView(url("/speaker?section=foo"), "stock"), "/speaker?section=foo");
+  assert.equal(hrefForPanelView(url("/speaker?section=ambient&ref=fixture"), "stock"), "/speaker?ref=fixture#modes");
+  assert.equal(hrefForPanelView(url("/speaker?section=device#sounds"), "stock"), "/speaker?section=device#sounds");
+  assert.equal(hrefForPanelView(url("/speaker?section=ambient&pin=1"), "stock"), "/speaker?section=ambient&pin=1");
+  assert.equal(hrefForPanelView(url("/plugins?section=catalog"), "stock"), "/plugins?section=catalog");
+});
+
+test("explicit panel switches land on the appropriate appearance page and discard stale view overrides", () => {
+  assert.equal(hrefForPanelView(url("/speaker?view=quasar"), "stock", true), "/speaker#system");
+  assert.equal(hrefForPanelView(url("/speaker?section=ambient&view=quasar"), "stock", true), "/speaker#modes");
+  assert.equal(hrefForPanelView(url("/speaker?view=stock#system"), "quasar", true), "/speaker");
+  assert.equal(hrefForPanelView(url("/speaker?view=quasar#system"), "quasar"), "/speaker?view=quasar#system");
+  assert.equal(hrefForPanelView(url("/speaker?view=stock#light"), "quasar", true), "/speaker#light");
+  assert.equal(hrefForPanelView(url("/speaker?pin=1&view=stock#system"), "quasar", true), "/speaker?pin=1#system");
+  assert.equal(hrefForPanelView(url("/speaker?pin&view=stock#system"), "quasar", true), "/speaker?pin#system");
+  assert.equal(hrefForPanelView(url("/speaker?section=device&ref=a%20b&flag"), "stock"), "/speaker?ref=a%20b&flag#audio");
+  assert.equal(hrefForPanelView(url("/profiles/p1?view=quasar#voice"), "stock", true), "/profiles/p1#voice");
 });
 
 test("desktop overlay preserves Quasar settings and inline pinned destinations", () => {

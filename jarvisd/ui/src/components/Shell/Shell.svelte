@@ -14,7 +14,7 @@
   import { closeWizard, wizardRequest } from "#state/wizard.js";
   import { openProfileBeforeActivation, profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
-  import { isQuasarSettingsOverlayUrl } from "#components/QuasarView/navigation.js";
+  import { hrefFor, hrefForPanelView, isQuasarSettingsOverlayUrl } from "#components/QuasarView/navigation.js";
   import { applyInitialViewFromUrl, setUiView, uiView } from "#components/QuasarView/viewMode.js";
 
   let { access, login, logout, sidebar, orb, navigation, children } = $props();
@@ -102,6 +102,21 @@
     const refresh=()=>desktop=mq.matches;
     refresh();viewportReady=true;mq.addEventListener("change",refresh);
     return ()=>mq.removeEventListener("change",refresh);
+  });
+  let previousUiMode;
+  $effect(() => {
+    // On initial load applyInitialViewFromUrl runs before viewportReady.
+    if (!viewportReady) return;
+    const mode = $uiView;
+    const switching = previousUiMode !== undefined && previousUiMode !== mode;
+    previousUiMode = mode;
+    const currentHref = hrefFor(route.url);
+    const canonical = hrefForPanelView(route.url, mode, switching);
+    if (canonical === currentHref) return;
+    void tick().then(() => {
+      if ($uiView !== mode || hrefFor(route.url) !== currentHref) return;
+      return goto(canonical, { replaceState: true });
+    }).catch(() => { /* preserve a draft if the navigation guard cancels */ });
   });
   beforeNavigate(({from,to})=>{
     if(!to||!from)return;
@@ -464,7 +479,17 @@
     .q-settings-overlay .preferences-head > :global(.ic) {display:none}
     .q-settings-overlay .preferences-head b {flex:1;min-width:0;overflow-wrap:anywhere}
     .q-settings-overlay .preferences-head .ib {margin:0;flex:none;min-width:44px;min-height:44px}
-    .q-settings-overlay .q-overlay-sections-toggle {display:inline-flex;flex:none}
+    .q-settings-overlay .q-overlay-sections-toggle {
+      display:inline-flex;align-items:center;justify-content:center;flex:none;
+      min-height:44px;padding:6px var(--q-ctl-pad,12px);
+      border:1px solid var(--q-border-strong);border-radius:var(--q-radius-ctl);
+      background:var(--q-btn-bg);color:var(--q-text);
+      font:500 var(--q-control-font,14px)/20px var(--q-sans);cursor:pointer;
+    }
+    .q-settings-overlay .q-overlay-sections-toggle:hover {background:var(--q-btn-hover)}
+    .q-settings-overlay .q-overlay-sections-toggle[aria-expanded=true] {
+      background:var(--q-selected-bg);color:var(--q-selected-fg);
+    }
     .q-settings-overlay :global(.preferences) {
       display:none;grid-column:1;grid-row:2;max-height:min(38dvh,320px);
       border-right:0;border-bottom:1px solid var(--q-border);

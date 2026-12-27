@@ -19,6 +19,7 @@
   import { filterNeutralEvents, hasCapability } from "./ambientApi.js";
   import HomeChat from "../../routes/components/HomeChat/HomeChat.svelte";
   import HomeMetrics from "../../routes/components/HomeMetrics/HomeMetrics.svelte";
+  import SpeechQuality from "#components/SpeechQuality/SpeechQuality.svelte";
   import HomePlayer from "../../routes/components/HomePlayer/HomePlayer.svelte";
   import HomeSchedule from "../../routes/components/HomeSchedule.svelte";
   import HomeLogs from "../../routes/components/HomeLogs/HomeLogs.svelte";
@@ -276,6 +277,8 @@
     <p class="q-muted q-desktop-hint">В режиме двух колонок одиночная карточка перед широкой автоматически занимает весь ряд.</p>
   </div>
 {/if}
+
+{#if category === "diagnostics"}<SpeechQuality />{/if}
 
 {#if category === "overview" && ordered.length === 0}
   <div class="q-panel q-home-empty">

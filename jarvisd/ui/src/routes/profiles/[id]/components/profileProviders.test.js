@@ -39,3 +39,48 @@ test("preserves UI engine model settings without shipping foreign model override
   assert.equal(modelValue(stages, "grok"), "");
   assert.equal(modelValue(stages, "constructor"), "");
 });
+
+test("loaded provider catalogue preserves unavailable profiles and isolates model draft maps", async (t) => {
+  const panelState = await import("#state/panelState.js");
+  const { availableEngines, brainOptions } = await import("./ProfileBrain/options.js");
+  const { profilePayload } = await import("./profileDraft.js");
+  const state = {
+    ...panel, settings: { volume: 40, led: {} }, speaker: {},
+    backend_models: ["gpt-fixture"], gemini_models: ["gemini-4-live", "gemini-fixture-alt"],
+    plugins: { builtin: ["openai", "gemini"], enabled: [] },
+    realtime_plugins: [{ id: GEMINI_BIO, name: "Fixture Bio", running: true }, { id: "off-voice", name: "Off", running: false }],
+    stt_plugins: [{ id: "a-stt", name: "First STT" }, { id: "b-stt", name: "Second STT" }],
+    tts_plugins: [{ id: "a-tts", name: "First TTS" }, { id: "b-tts", name: "Second TTS" }],
+    text_plugins: [{ id: "a-llm", name: "First LLM" }, { id: "b-llm", name: "Second LLM" }],
+  };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    assert.equal(path, "/api/state");
+    assert.equal(request.method, "GET");
+    return { ok: true, status: 200, json: async () => structuredClone(state) };
+  });
+  await panelState.reload();
+  const S = panelState.S;
+  const catalogue = availableEngines(S, "removed-voice");
+  assert.equal(catalogue.find(x => x.id === "removed-voice")?.unavailable, true);
+  assert.equal(catalogue.find(x => x.id === "off-voice")?.unavailable, true);
+  assert.equal(catalogue.find(x => x.id === GEMINI_BIO)?.unavailable, false);
+  const base = { ...classic, prompt: "", stt_engine: "a-stt", stt_model: "stt-a-model",
+    llm_engine: "a-llm", llm_model: "llm-a-model", tts_engine: "a-tts", tts_model: "tts-a-model" };
+  const draft = brainOptions(S, base).initial;
+  for (const [map, stage, value] of [[draft.stt,"stt","stt-a-model"], [draft.tts,"tts","tts-a-model"], [draft.customLlm,"llm","llm-a-model"]]) {
+    assert.equal(modelValue(map, "a-" + stage), value);
+    assert.equal(modelValue(map, "b-" + stage), "", `no foreign ${stage} model before edit`);
+    map["b-" + stage] = `${stage}-b-model`;
+    assert.equal(modelValue(map, "a-" + stage), value);
+  }
+  const profile = { ...base, stt_engine: "b-stt", llm_engine: "b-llm", tts_engine: "b-tts" };
+  const payload = profilePayload(profile, { stt: modelValue(draft.stt, profile.stt_engine),
+    tts: modelValue(draft.tts, profile.tts_engine), customLlm: modelValue(draft.customLlm, profile.llm_engine), idle: 8, effort: "low" });
+  assert.deepEqual([payload.stt_model, payload.llm_model, payload.tts_model], ["stt-b-model", "llm-b-model", "tts-b-model"]);
+  assert.equal(payload.llm_plugin, "b-llm");
+  assert.equal(payload.prompt, "");
+  const bio = { ...base, engine: GEMINI_BIO, mode: "live", live_model: "gemini-4-live", voice: "Puck" };
+  const bioDraft = brainOptions(S, bio).initial;
+  assert.equal(liveModelFor(GEMINI_BIO, bio, bioDraft, bioDraft.geminiModels), "gemini-4-live");
+  assert.equal(liveModelFor("openai", bio, bioDraft, bioDraft.geminiModels), "gpt-live-1.2");
+});

@@ -92,6 +92,13 @@ impl Now {
     }
 }
 
+/// Only transient request identity and monotonic deadline; never speech text.
+struct PendingDecision {
+    id: String,
+    generation: u64,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct Pilot {
     task: Option<tokio::task::JoinHandle<()>>,
@@ -99,11 +106,13 @@ pub(crate) struct Pilot {
     scope: Option<ConsentScope>,
     capture: Option<Capture>,
     speech: SpeechWindow,
+    pending_decision: Option<PendingDecision>,
 }
 
 impl Pilot {
     pub(crate) fn detach(&mut self, e: &Engine) {
         self.speech.clear();
+        self.pending_decision = None;
         let audio = e.ambient_audio.lock().unwrap();
         if let Some(capture) = self.capture.take() {
             audio.detach_mic(&e.mic, capture.source);
@@ -130,6 +139,7 @@ impl Pilot {
             // the revoked grant and securely detaches. Status never starts I/O.
             policy.stop_and_revoke();
             self.speech.clear();
+            self.pending_decision = None;
         }
     }
 
@@ -138,6 +148,7 @@ impl Pilot {
         let snapshot = policy.status_snapshot(now_ms);
         if snapshot.state != ambient_policy::AmbientState::Active {
             self.speech.clear();
+            self.pending_decision = None;
         }
         snapshot
     }
@@ -148,11 +159,17 @@ impl Pilot {
         }
         self.invalidate_changed_consent(policy, now.wall);
         let allowed = policy.evaluate_pilot_gate(now.wall).allowed;
+        if self.pending_decision.as_ref().is_some_and(|pending|
+            pending.generation != policy.generation() || now.monotonic >= pending.deadline)
+        {
+            self.pending_decision = None;
+        }
         if allowed {
             self.speech
                 .reconcile(policy.generation(), now.monotonic, window_duration(policy));
         } else {
             self.speech.clear();
+            self.pending_decision = None;
             if !policy.grant.is_active(now.wall) {
                 self.scope = None;
             }
@@ -228,6 +245,12 @@ impl Pilot {
         if !self.synchronize(policy, turn.scope, now) || policy.generation() != turn.generation {
             return None;
         }
+        // Every newly recognized fragment supersedes the older decision slot.
+        // A broken timestamp must not contaminate the retained text window.
+        self.pending_decision = None;
+        if timing.started_at > timing.utterance_end || timing.utterance_end > now.monotonic {
+            return None;
+        }
         let window_seconds = policy.limits.window_seconds.clamp(1, 60);
         let window = window_duration(policy);
         if !self
@@ -250,9 +273,15 @@ impl Pilot {
         {
             return None;
         }
+        let id = format!("amb-{}", crate::settings::rand_hex(8));
+        self.pending_decision = Some(PendingDecision {
+            id: id.clone(),
+            generation: turn.generation,
+            deadline: now.monotonic + Duration::from_millis(remaining_ms),
+        });
         Some(PilotRequest(DecisionRequest {
             schema_version: ambient_policy::SCHEMA_VERSION.into(),
-            request_id: format!("amb-{}", crate::settings::rand_hex(8)),
+            request_id: id,
             generation: turn.generation,
             remaining_ms,
             audience: PILOT_AUDIENCE,
@@ -265,6 +294,45 @@ impl Pilot {
             candidates,
         }))
     }
+
+    /// A response may resolve its exact request once, and only while the same
+    /// silent grant/generation and monotonic deadline remain current.
+    fn finish_decision(
+        &mut self,
+        policy: &mut AmbientPolicy,
+        turn: Turn,
+        request: &DecisionRequest,
+        decision: ambient_policy::ValidatedDecision,
+        now: Now,
+    ) {
+        if self.scope != Some(turn.scope) || !self.pending_decision.as_ref().is_some_and(|pending|
+            pending.id == request.request_id && pending.generation == request.generation)
+        {
+            return;
+        }
+        let pending = self.pending_decision.take().unwrap();
+        if pending.generation != turn.generation || request.generation != policy.generation()
+            || now.monotonic >= pending.deadline || !policy.evaluate_pilot_gate(now.wall).allowed
+        {
+            return;
+        }
+        if decision.accepted
+            && decision.decision == Decision::Comment
+            && let Some(candidate) = request.candidates.iter()
+                .find(|c| Some(&c.id) == decision.candidate_id.as_ref())
+            && decision.resolved_line.as_deref() == Some(candidate.line.as_str())
+            && policy.facts.is_candidate_current(
+                candidate, &policy.active_profile, PILOT_AUDIENCE, now.wall,
+                policy.limits.topic_cooldown_seconds,
+            )
+        {
+            policy.budget.would_comment_today = policy.budget.would_comment_today.saturating_add(1);
+            policy.facts.mark_topic_used(&candidate.topic, now.wall);
+        } else {
+            policy.budget.skipped_today = policy.budget.skipped_today.saturating_add(1);
+        }
+    }
+
 }
 
 fn window_duration(policy: &AmbientPolicy) -> Duration {
@@ -333,6 +401,11 @@ pub fn capability(e: &Engine) -> Value {
         "available": reason.is_none(),
         "mode": "silent_pilot",
         "audible": false,
+        "audible_blockers": [
+            "verified_isolated_tts_missing",
+            "participant_consent_and_real_acoustic_acceptance_missing",
+            "real_latency_and_budget_measurements_missing"
+        ],
         "reason": reason,
         "stt_providers": routes,
         "vosk_lan_setup": true,
@@ -649,40 +722,19 @@ async fn process_segment(e: &Engine, audio: EphemeralSegment, turn: Turn, route:
     .flatten()
     .flatten();
     if let Some(decision) = result {
-        let _ = current(e, turn, |_, policy, now| {
-            if now.monotonic < deadline {
-                record_silent_decision(policy, &request.0, decision, now.wall);
-            }
+        let _ = current(e, turn, |pilot, policy, now| {
+            pilot.finish_decision(policy, turn, &request.0, decision, now);
         });
+    } else {
+        let mut pilot = e.ambient_pilot.lock().unwrap();
+        if pilot.scope == Some(turn.scope) && pilot.pending_decision.as_ref().is_some_and(|pending|
+            pending.id == request.0.request_id && pending.generation == request.0.generation)
+        {
+            pilot.pending_decision = None;
+        }
     }
 }
 
-fn record_silent_decision(
-    policy: &mut AmbientPolicy,
-    request: &DecisionRequest,
-    decision: ambient_policy::ValidatedDecision,
-    now_ms: u64,
-) {
-    if decision.accepted
-        && decision.decision == Decision::Comment
-        && let Some(candidate) = request
-            .candidates
-            .iter()
-            .find(|c| Some(&c.id) == decision.candidate_id.as_ref())
-        && policy.facts.is_candidate_current(
-            candidate,
-            &policy.active_profile,
-            PILOT_AUDIENCE,
-            now_ms,
-            policy.limits.topic_cooldown_seconds,
-        )
-    {
-        policy.budget.would_comment_today = policy.budget.would_comment_today.saturating_add(1);
-        policy.facts.mark_topic_used(&candidate.topic, now_ms);
-    } else {
-        policy.budget.skipped_today = policy.budget.skipped_today.saturating_add(1);
-    }
-}
 
 #[cfg(test)]
 #[path = "ambient_pilot_tests.rs"]

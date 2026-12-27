@@ -144,6 +144,7 @@
       const samePathHash = url.pathname === current.pathname && url.search === current.search &&
         url.hash && url.hash !== current.hash;
       if (!focus && !samePathHash) return;
+      const keyboard = event.detail === 0;
       event.preventDefault();
       void goto(hrefFor(url), focus ? { noScroll: true } : {}).then(async () => {
         if (!focus) return;
@@ -152,6 +153,15 @@
         // The destination is the work area, not the sidebar on desktop.
         const workingArea = viewEl?.querySelector(".q-inner-content") || viewEl;
         workingArea?.scrollIntoView({ block: "start", behavior: "instant" });
+        if (keyboard) {
+          const destination = workingArea?.querySelector("h1") || viewEl;
+          if (!destination) return;
+          if (!destination.hasAttribute("tabindex")) {
+            destination.setAttribute("tabindex", "-1");
+            destination.addEventListener("blur", () => destination.removeAttribute("tabindex"), { once: true });
+          }
+          destination.focus({ preventScroll: true });
+        }
       }).catch(() => { /* draft guard cancelled navigation */ });
     }
     container?.addEventListener("click", navigateHash);

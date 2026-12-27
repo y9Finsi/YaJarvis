@@ -1,7 +1,10 @@
 //! Звук колонки: микрофон — обработанный канал vqe_0 (эхо- и шумоподавление Яндекса) через наш
 //! vqe_tap.so в maind; динамик — aplay в тот же ALSA-микшер, что и у Алисы.
 
-use jarvis_dsp::audio::{Limiter, OUT_RATE, Upsampler, gain_pcm};
+use jarvis_dsp::{
+    audio::{Limiter, OUT_RATE, Upsampler, gain_pcm},
+    render::RenderResampler,
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -1004,7 +1007,7 @@ struct PlaybackReference {
     generation: u64,
     last_write: Option<Instant>,
     stream: VecDeque<i16>,
-    phase: usize,
+    resampler: RenderResampler,
 }
 
 impl PlaybackReference {
@@ -1012,24 +1015,29 @@ impl PlaybackReference {
 
     fn append(&mut self, generation: u64, data: &[u8], rate: usize) {
         if generation != self.generation || rate == 0 { return; }
+        self.expire();
         self.last_write = Some(Instant::now());
-        for sample in data.chunks_exact(2) {
-            self.phase += MIC_RATE as usize;
-            if self.phase >= rate {
-                self.phase %= rate;
-                let s = i16::from_le_bytes([sample[0], sample[1]]);
-                if self.stream.len() == Self::KEEP {
-                    self.stream.pop_front();
-                }
-                self.stream.push_back(s);
+        let stream = &mut self.stream;
+        self.resampler.append(data, rate, |sample| {
+            if stream.len() == Self::KEEP {
+                stream.pop_front();
             }
+            stream.push_back(sample);
+        });
+    }
+
+    fn expire(&mut self) {
+        if self.last_write.is_some_and(|t| t.elapsed() > Duration::from_millis(640)) {
+            self.stream.clear();
+            self.resampler.reset();
+            self.last_write = None;
         }
     }
 
     fn take_stream(&mut self, out: &mut Vec<i16>) {
-        if self.last_write.take().is_some_and(|t| t.elapsed() > Duration::from_millis(640)) {
-            self.stream.clear();
-        }
+        // Preserve the timestamp even after draining bytes, so an idle gap
+        // resets the FIR and sample phase before the next response.
+        self.expire();
         out.extend(self.stream.drain(..));
     }
 }
@@ -1314,13 +1322,22 @@ mod tests {
         let mut drained = Vec::new();
         history.take_stream(&mut drained);
         assert_eq!(drained.len(), super::PlaybackReference::KEEP);
-        assert!(drained.into_iter().eq(5760..16000));
+        // Verify the exact filtered stream is independent of PCM write sizes,
+        // without which the reference delay would vary with pump packetization.
+        let mut same_history = super::PlaybackReference::default();
+        let same_pcm: Vec<u8> = (0..16000i16)
+            .flat_map(|x| [x; 3].into_iter().flat_map(i16::to_le_bytes))
+            .collect();
+        same_history.append(0, &same_pcm, 48000);
+        let mut same = Vec::new();
+        same_history.take_stream(&mut same);
+        assert_eq!(drained, same);
         let mut second = Vec::new();
         history.take_stream(&mut second);
         assert!(second.is_empty());
         history.append(0, &[42i16.to_le_bytes(), 42i16.to_le_bytes(), 42i16.to_le_bytes()].concat(), 48000);
         history.take_stream(&mut second);
-        assert_eq!(second, vec![42]);
+        assert_eq!(second.len(), 1);
     }
 
     #[test]
@@ -1344,6 +1361,21 @@ mod tests {
         drop(r);
         player.take_render(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reference_gap_resets_resampler_history_even_after_stream_was_drained() {
+        let mut reference = super::PlaybackReference::default();
+        let warm = [12000i16.to_le_bytes();481].concat();
+        reference.append(0, &warm, 48000);
+        let mut out = vec![];
+        reference.take_stream(&mut out);
+        assert_eq!(out.len(), 160);
+        reference.last_write = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        reference.append(0, &[0;960], 48000);
+        out.clear();
+        reference.take_stream(&mut out);
+        assert_eq!(out, vec![0;160]);
     }
 
     #[test]

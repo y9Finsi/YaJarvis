@@ -446,67 +446,114 @@ fn old_future_and_foreign_generation_fragments_are_excluded_and_unicode_is_bound
     assert!(window.render(boundary + ttl, ttl).is_none());
 }
 
+fn accepted_reply(request: &PilotRequest, now_ms: u64) -> ambient_policy::ValidatedDecision {
+    let candidate = request.0.candidates.first().unwrap();
+    let wire = json!({
+        "schema_version": ambient_policy::SCHEMA_VERSION,
+        "generation": request.0.generation,
+        "request_id": request.0.request_id,
+        "decision": "comment",
+        "candidate_id": candidate.id,
+        "reason_code": "candidate_selected"
+    });
+    let accepted = ambient_policy::validate_decision_response(
+        &request.0, Some(&wire.to_string()), request.0.generation,
+        now_ms, now_ms + request.0.remaining_ms,
+    );
+    assert!(accepted.accepted);
+    accepted
+}
+
 #[test]
-fn decision_is_dry_run_only_and_expired_or_invalid_replies_are_skipped() {
+fn decision_is_dry_run_only_and_one_request_can_resolve_once() {
     let (mut pilot, mut policy, turn, at) = setup();
-    let mut public = fact("public", "велосипед", "Велосипед готов.");
-    public.expires_at_ms = START_MS + 500;
-    policy.facts.approve(public).unwrap();
-    let request = recognized(
-        &mut pilot,
-        &mut policy,
-        turn,
-        now(at, 100),
-        "Велосипед готов?",
-        false,
-    )
-    .unwrap();
+    policy.facts.approve(fact("public", "велосипед", "Велосипед готов.")).unwrap();
+    let request = recognized(&mut pilot, &mut policy, turn, now(at, 100), "Велосипед готов?", false).unwrap();
+    let accepted = accepted_reply(&request, START_MS + 110);
     let response = json!({
         "schema_version": ambient_policy::SCHEMA_VERSION,
         "generation": turn.generation,
         "request_id": request.0.request_id,
         "decision": "comment",
         "candidate_id": "public",
-        "reason_code": "candidate_selected"
+        "reason_code": "candidate_selected",
+        "tool_calls":[{"name":"example"}]
     });
-    let good = ambient_policy::validate_decision_response(
-        &request.0,
-        Some(&response.to_string()),
-        turn.generation,
-        START_MS + 110,
-        START_MS + 1000,
-    );
-    assert!(good.accepted);
-    record_silent_decision(&mut policy, &request.0, good.clone(), START_MS + 500);
-    assert_eq!(policy.budget.would_comment_today, 0);
-    let mut bad = response;
-    bad["tool_calls"] = json!([{"name":"example"}]);
     let bad = ambient_policy::validate_decision_response(
-        &request.0,
-        Some(&bad.to_string()),
-        turn.generation,
-        START_MS + 120,
-        START_MS + 1000,
+        &request.0, Some(&response.to_string()), turn.generation, START_MS + 120, START_MS + 1000,
     );
     assert_eq!(bad.reason_code, ReasonCode::MalformedReply);
-    record_silent_decision(&mut policy, &request.0, bad, START_MS + 120);
-    record_silent_decision(&mut policy, &request.0, good, START_MS + 130);
-    assert_eq!(policy.budget.decision_calls_today, 1);
+    pilot.finish_decision(&mut policy, turn, &request.0, bad, now(at, 120));
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 130));
+    assert_eq!(policy.budget.would_comment_today, 0, "a malformed first resolution cannot be replaced");
+    assert_eq!(policy.budget.skipped_today, 1);
+
+    let request = recognized(&mut pilot, &mut policy, turn, now(at, 200), "Велосипед ещё готов?", false).unwrap();
+    let accepted = accepted_reply(&request, START_MS + 210);
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted.clone(), now(at, 210));
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 220));
+    assert_eq!(policy.budget.decision_calls_today, 2);
     assert_eq!(policy.budget.would_comment_today, 1);
-    assert_eq!(policy.budget.skipped_today, 2);
+    assert_eq!(policy.budget.skipped_today, 1);
     assert_eq!(policy.budget.comments_completed_today, 0);
     assert!(policy.budget.recent_comment_timestamps_ms.is_empty());
     assert!(policy.continuation().is_none());
-    assert!(
-        !policy
-            .evaluate_gate(GateStage::RunTool, START_MS + 130)
-            .allowed
-    );
-    assert!(
-        !serde_json::to_string(&policy.status_snapshot(START_MS + 130))
-            .unwrap()
-            .contains("Велосипед")
-    );
+    assert!(!policy.evaluate_gate(GateStage::RunTool, START_MS + 220).allowed);
+    assert!(!serde_json::to_string(&policy.status_snapshot(START_MS + 220)).unwrap().contains("Велосипед"));
+}
+
+#[test]
+fn accepted_reply_cannot_mutate_stats_after_new_speech_fact_expiry_or_grant_revocation() {
+    for case in ["new_speech", "expired_fact", "revoked", "hard_deadline", "stale_generation"] {
+        let (mut pilot, mut policy, turn, at) = setup();
+        let mut public = fact("public", "велосипед", "Велосипед готов.");
+        if case == "expired_fact" { public.expires_at_ms = START_MS + 500; }
+        policy.facts.approve(public).unwrap();
+        let first = recognized(&mut pilot, &mut policy, turn, now(at, 100), "Велосипед готов?", false).unwrap();
+        let old_reply = accepted_reply(&first, START_MS + 110);
+        let mut finish_at = now(at, 300);
+        let mut second = None;
+        match case {
+            "new_speech" => {
+                second = recognized(&mut pilot, &mut policy, turn, now(at, 200), "Новая фраза о велосипеде", false);
+                assert!(second.is_some());
+            },
+            "expired_fact" => finish_at = now(at, 500),
+            "revoked" => policy.stop_and_revoke(),
+            "hard_deadline" => {
+                // Even if wall-clock time has not advanced, the monotonic
+                // deadline cannot be extended by a clock correction.
+                finish_at.monotonic = at + Duration::from_millis(100 + first.0.remaining_ms);
+                finish_at.wall = START_MS + 100;
+            },
+            "stale_generation" => policy.on_voice_stop(),
+            _ => unreachable!(),
+        }
+        pilot.finish_decision(&mut policy, turn, &first.0, old_reply, finish_at);
+        assert_eq!(policy.budget.would_comment_today, 0, "{case}");
+        assert_eq!(policy.budget.comments_completed_today, 0, "{case}");
+        if let Some(second) = second {
+            let accepted = accepted_reply(&second, START_MS + 310);
+            pilot.finish_decision(&mut policy, turn, &second.0, accepted, now(at, 310));
+            assert_eq!(policy.budget.would_comment_today, 1, "stale reply did not consume the new slot");
+        }
+    }
+}
+
+#[test]
+fn future_or_reversed_segment_timing_never_enters_later_decision_context() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    policy.facts.approve(fact("public", "велосипед", "Велосипед готов.")).unwrap();
+    for timing in [
+        SegmentTiming { started_at: at + Duration::from_millis(20), utterance_end: at + Duration::from_millis(10) },
+        SegmentTiming { started_at: at + Duration::from_millis(10), utterance_end: at + Duration::from_millis(101) },
+    ] {
+        assert!(pilot.decide_request(&mut policy, turn, now(at, 100), timing,
+            EphemeralText("Synthetic invalid timing велосипед".into()), false).is_none());
+    }
+    assert_eq!(policy.budget.decision_calls_today, 0);
+    let valid = recognized(&mut pilot, &mut policy, turn, now(at, 200), "Велосипед?", false).unwrap();
+    assert_eq!(valid.0.allowed_context.recent_text, "Велосипед?");
 }
 
 #[test]

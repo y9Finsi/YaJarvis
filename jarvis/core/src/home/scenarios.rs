@@ -127,13 +127,34 @@ impl BriefingReport {
     }
 }
 
-/// Дополнительные хуки W7 без изменения `home::Hooks` и `main.rs` до объединённой интеграции.
+/// Only an originating foreground voice turn may wait briefly to run a local briefing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BriefingOrigin {
+    pub speech_epoch: u64,
+    pub active_route: (String, String, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BriefingGate { Ready, WaitingForVoice, Blocked }
+
+const BRIEFING_WAIT_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug)]
+pub(crate) struct BriefingTicket {
+    origin: BriefingOrigin,
+    expires: std::time::Instant,
+    scenario: Scenario,
+}
+
+/// Дополнительные хуки W7 без изменения речевого тракта.
 #[derive(Clone)]
 pub struct ScenarioExtHooks {
     pub night_pause: Arc<dyn Fn(bool, bool, Option<String>) -> Result<(), String> + Send + Sync>,
     pub briefing: Arc<dyn Fn(Vec<String>, bool) -> Result<BriefingReport, String> + Send + Sync>,
     pub say_with_outcome: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
     pub may_play_after_briefing: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub briefing_origin: Arc<dyn Fn() -> Option<BriefingOrigin> + Send + Sync>,
+    pub briefing_gate: Arc<dyn Fn(Option<&BriefingOrigin>) -> BriefingGate + Send + Sync>,
 }
 
 static EXT_HOOKS: std::sync::OnceLock<ScenarioExtHooks> = std::sync::OnceLock::new();
@@ -379,6 +400,46 @@ pub fn phrase_match<'a>(list: &'a [Scenario], text: &str) -> Option<&'a Scenario
     })
 }
 
+fn has_briefing(s: &Scenario) -> bool {
+    s.actions.iter().any(|a| matches!(a, Action::Briefing { .. }))
+}
+
+/// Only the trusted local wake recognizer can queue a single neutral briefing.
+/// No device/home action, night-pause write, music or volume is delayed.
+fn can_defer(s: &Scenario, reason: &str) -> bool {
+    reason == "локальная фраза"
+        && s.actions.len() == 1 && matches!(&s.actions[0], Action::Briefing { .. })
+}
+
+pub(crate) fn prepare_briefing_run(s: &Scenario, reason: &str) -> Result<Option<BriefingTicket>, &'static str> {
+    if !has_briefing(s) { return Ok(None); }
+    let hooks = ext_hooks().ok_or("Брифинг ещё не подключён")?;
+    prepare_briefing_with(s, reason, hooks, std::time::Instant::now())
+}
+
+fn prepare_briefing_with(s: &Scenario, reason: &str, hooks: &ScenarioExtHooks, now: std::time::Instant)
+    -> Result<Option<BriefingTicket>, &'static str>
+{
+    match (hooks.briefing_gate)(None) {
+        BriefingGate::Ready => Ok(None),
+        BriefingGate::WaitingForVoice if can_defer(s, reason) => {
+            let origin = (hooks.briefing_origin)().ok_or("Разговор уже изменился; повторите запрос")?;
+            if (hooks.briefing_gate)(Some(&origin)) == BriefingGate::Blocked {
+                return Err("Брифинг сейчас недоступен");
+            }
+            Ok(Some(BriefingTicket { origin, expires: now + BRIEFING_WAIT_TTL, scenario: s.clone() }))
+        }
+        _ => Err("Брифинг сейчас недоступен: дождитесь свободной колонки"),
+    }
+}
+
+fn deferred_gate(ticket: &BriefingTicket, scenario: Option<&Scenario>, now: std::time::Instant, hooks: &ScenarioExtHooks) -> BriefingGate {
+    if now >= ticket.expires || scenario != Some(&ticket.scenario) {
+        return BriefingGate::Blocked;
+    }
+    (hooks.briefing_gate)(Some(&ticket.origin))
+}
+
 pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
     let _ = std::thread::Builder::new().name("home-scenarios".into()).stack_size(256 * 1024).spawn(move || {
         let mut last_minute: Option<(i16, i8, i8, i8, i8)> = None;
@@ -386,12 +447,14 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
         let mut recent: HashMap<String, std::time::Instant> = HashMap::new();
         // Триггеры «держаться N секунд»: (сценарий, номер триггера) → когда сработать.
         let mut pending: Vec<(String, usize, std::time::Instant)> = vec![];
+        let mut deferred: HashMap<String, (BriefingTicket, String)> = HashMap::new();
         loop {
             let wait = pending
                 .iter()
                 .map(|(_, _, at)| at.saturating_duration_since(std::time::Instant::now()))
                 .min()
                 .map_or(Duration::from_secs(5), |d| d.min(Duration::from_secs(5)).max(Duration::from_millis(50)));
+            let wait = if deferred.is_empty() { wait } else { wait.min(Duration::from_millis(50)) };
             let sig = rx.recv_timeout(wait);
             let Some(h) = home.upgrade() else { return };
             let Some(hooks) = h.hooks.get() else { continue };
@@ -446,10 +509,13 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                         }
                     }
                 }
-                Ok(Signal::Run { id, reason }) => {
-                    if let Some(s) = list.iter().find(|s| s.id == id) {
+                Ok(Signal::Run { id, reason, briefing }) => {
+                    if let Some(ticket) = briefing {
+                        // One request per scenario; repeats must not extend consent TTL.
+                        if deferred.len() < 8 { deferred.entry(id).or_insert((ticket, reason)); }
+                    } else if let Some(s) = list.iter().find(|s| s.id == id) {
                         // ручной запуск и голос — без условий
-                        run(&h, s.clone(), reason, false);
+                        run(&h, s.clone(), reason, false, None);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -473,23 +539,44 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                     continue;
                 }
                 recent.insert(s.id.clone(), std::time::Instant::now());
-                run(&h, s, reason, true);
+                run(&h, s, reason, true, None);
             }
             recent.retain(|_, t| t.elapsed() < Duration::from_secs(10));
+            if let Some(ext) = ext_hooks() {
+                let mut ready = Vec::new();
+                // Fresh state: a scheduled/direct run, edit, disable or delete invalidates the ticket.
+                let current = h.scenarios();
+                deferred.retain(|id, (ticket, reason)| {
+                    match deferred_gate(ticket, current.iter().find(|s| s.id == *id), std::time::Instant::now(), ext) {
+                        BriefingGate::Ready => { ready.push((ticket.clone(), reason.clone())); false }
+                        BriefingGate::WaitingForVoice => true,
+                        BriefingGate::Blocked => { h.push_log("Отложенный голосовой брифинг отменён"); false }
+                    }
+                });
+                for (ticket, reason) in ready {
+                    run(&h, ticket.scenario.clone(), reason, false, Some(&ticket.origin));
+                }
+            } else { deferred.clear(); }
         }
     });
 }
 
-fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
+fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool, origin: Option<&BriefingOrigin>) {
     let Some(hooks) = h.hooks.get() else { return };
     let now = (hooks.now)();
     if check && !conditions_hold(h, &s, &now) {
         log::info!("сценарий «{}»: условия не выполнены", s.name);
         return;
     }
+    // A skipped briefing must not consume the daily claim or perform any actions.
+    if has_briefing(&s) && !ext_hooks().is_some_and(|ext| (ext.briefing_gate)(origin) == BriefingGate::Ready) {
+        h.push_log("Брифинг пропущен: колонка занята или включён тихий режим");
+        return;
+    }
     {
         let mut l = h.scenarios.lock().unwrap();
         let Some(x) = l.iter_mut().find(|x| x.id == s.id && x.enabled) else { return };
+        if *x != s { return; }
         if (x.once_per_day && ran_on_local_date(x, &now))
             || (check && reason == "по времени" && !time_trigger_due(x, &now))
         {
@@ -500,11 +587,12 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
     h.save_scenarios();
     h.push_log(&format!("Сценарий «{}» запущен {reason}", s.name));
     log::info!("сценарий «{}» запущен {reason}", s.name);
+    let origin = origin.cloned();
     let w = Arc::downgrade(h);
     let _ = std::thread::Builder::new().name("home-scenario".into()).stack_size(256 * 1024).spawn(move || {
         for a in &s.actions {
             let Some(h) = w.upgrade() else { return };
-            if let Err(e) = act_with_opts(&h, a, 0, s.wait_for_speech_end, ext_hooks()) {
+            if let Err(e) = act_with_opts(&h, a, 0, s.wait_for_speech_end, ext_hooks(), origin.as_ref()) {
                 log::warn!("сценарий «{}»: {e}", s.name);
                 h.push_log(&format!("«{}»: {e}", s.name));
                 // A failed briefing or awaited speech must not be followed by music.
@@ -559,7 +647,7 @@ pub fn try_action(h: &Arc<Home>, a: &Action) -> Result<(), String> {
 }
 
 fn act(h: &Arc<Home>, a: &Action, depth: u8) -> Result<(), String> {
-    act_with_opts(h, a, depth, false, ext_hooks())
+    act_with_opts(h, a, depth, false, ext_hooks(), None)
 }
 
 fn act_with_opts(
@@ -568,6 +656,7 @@ fn act_with_opts(
     depth: u8,
     wait_for_speech_end: bool,
     ext: Option<&ScenarioExtHooks>,
+    origin: Option<&BriefingOrigin>,
 ) -> Result<(), String> {
     let hooks = h.hooks.get().ok_or("дом ещё не готов")?;
     match a {
@@ -633,7 +722,7 @@ fn act_with_opts(
             }
             let s = h.scenarios().into_iter().find(|s| s.id == *id).ok_or("вложенный сценарий не найден")?;
             for a in &s.actions {
-                act_with_opts(h, a, depth + 1, wait_for_speech_end || s.wait_for_speech_end, ext)?;
+                act_with_opts(h, a, depth + 1, wait_for_speech_end || s.wait_for_speech_end, ext, origin)?;
             }
             Ok(())
         }
@@ -652,7 +741,13 @@ fn act_with_opts(
         }
         Action::Briefing { async_mode, sources } => {
             let ext = ext.ok_or("брифинг ещё не подключён")?;
+            if origin.is_some() && (ext.briefing_gate)(origin) != BriefingGate::Ready {
+                return Err("Исходный голосовой запрос отменён".into());
+            }
             let report = (ext.briefing)(sources.clone(), *async_mode)?;
+            if origin.is_some() && (ext.briefing_gate)(origin) != BriefingGate::Ready {
+                return Err("Исходный голосовой запрос отменён".into());
+            }
             let text = report.format_ordered();
             if text.is_empty() {
                 return Err("брифинг пуст".into());
@@ -679,6 +774,48 @@ pub(crate) fn queued_voice_reply(scenario: &Scenario, accepted: bool) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_briefing_deferral_is_voice_only_bounded_and_cancelled_on_edits() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let g = Arc::new(AtomicU8::new(1));
+        let read = g.clone();
+        let ext = ScenarioExtHooks {
+            night_pause: Arc::new(|_,_,_| panic!("no real actions")),
+            briefing: Arc::new(|_,_| panic!("no real sources")),
+            say_with_outcome: Arc::new(|_| panic!("no speech")),
+            may_play_after_briefing: Arc::new(|| false),
+            briefing_origin: Arc::new(|| Some(BriefingOrigin { speech_epoch: 7, active_route: ("p1".into(), "fixture-voice".into(), 5) })),
+            briefing_gate: Arc::new(move |origin| {
+                if let Some(o) = origin { assert_eq!(o.speech_epoch, 7); assert_eq!(o.active_route.2, 5); }
+                match read.load(Ordering::SeqCst) { 0 => BriefingGate::Ready, 1 => BriefingGate::WaitingForVoice, _ => BriefingGate::Blocked }
+            }),
+        };
+        let now = std::time::Instant::now();
+        let morning: Scenario = serde_json::from_value(templates()[0].clone()).unwrap();
+        assert!(prepare_briefing_with(&morning, "локальная фраза", &ext, now).is_err());
+        let mut s = morning;
+        s.actions.retain(|a| matches!(a, Action::Briefing { .. }));
+        assert!(prepare_briefing_with(&s, "по просьбе", &ext, now).is_err());
+        assert!(prepare_briefing_with(&s, "голосом", &ext, now).is_err());
+        assert!(prepare_briefing_with(&s, "из панели", &ext, now).is_err());
+        assert!(prepare_briefing_with(&s, "по времени", &ext, now).is_err());
+        let ticket = prepare_briefing_with(&s, "локальная фраза", &ext, now).unwrap().unwrap();
+        assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::WaitingForVoice);
+        g.store(0, Ordering::SeqCst);
+        assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::Ready);
+        assert_eq!(deferred_gate(&ticket, Some(&s), now + BRIEFING_WAIT_TTL, &ext), BriefingGate::Blocked);
+        let mut edited = s.clone(); edited.name.push('!');
+        assert_eq!(deferred_gate(&ticket, Some(&edited), now, &ext), BriefingGate::Blocked);
+        assert_eq!(deferred_gate(&ticket, None, now, &ext), BriefingGate::Blocked);
+        assert!(prepare_briefing_with(&s, "из панели", &ext, now).unwrap().is_none());
+        g.store(2, Ordering::SeqCst);
+        assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::Blocked);
+        g.store(1, Ordering::SeqCst);
+        let mut lights = s;
+        lights.actions.push(Action::Device { devices: vec!["fixture-light".into()], command: json!({"on":true}) });
+        assert!(prepare_briefing_with(&lights, "локальная фраза", &ext, now).is_err());
+    }
 
     #[test]
     fn direct_run_rejects_disabled_or_already_run_in_station_day() {
@@ -927,6 +1064,8 @@ mod tests {
                 Ok(())
             }),
             may_play_after_briefing: Arc::new(|| true),
+            briefing_origin: Arc::new(|| None),
+            briefing_gate: Arc::new(|_| BriefingGate::Ready),
         };
         let actions = vec![
             Action::Ha { entities: vec!["light.missing".into()], command: json!({"on": false}) },
@@ -937,7 +1076,7 @@ mod tests {
         ];
         let mut errs = 0;
         for a in &actions {
-            if act_with_opts(&home, a, 0, true, Some(&ext)).is_err() {
+            if act_with_opts(&home, a, 0, true, Some(&ext), None).is_err() {
                 errs += 1;
             }
         }

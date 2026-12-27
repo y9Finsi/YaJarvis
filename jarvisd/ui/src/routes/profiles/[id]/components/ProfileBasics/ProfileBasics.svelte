@@ -143,11 +143,11 @@
     </div>
 {/snippet}
 
-<header class="ph who" class:selectable={!isNew}>
-  {#if !isNew}<button class="profile-picker" type="button" aria-label="Выбрать ассистента" aria-haspopup="dialog" onclick={choose}></button>{/if}
+<header class="ph who" class:selectable={!isNew} class:quasar-profile={$uiView === "quasar" && !isNew}>
+  {#if !isNew}<button class="profile-picker" type="button" aria-label="Выбрать ассистента" title={savedName} aria-haspopup="dialog" onclick={choose}></button>{/if}
   <span id="pav" class="ringbox">{@html avatar(draft, true)}</span>
-  <div>
-    <h1>{isNew ? "Новый ассистент" : savedName}</h1>
+  <div class="profile-title">
+    <h1><span>{isNew ? "Новый ассистент" : savedName}</span></h1>
     <p class="sub">{isNew ? "Свой голос, модель и характер" : "Отзывается на свои слова активации"}</p>
   </div>
   {#if $uiView === "quasar" && !isNew}
@@ -224,4 +224,15 @@
 
 <style>
   .quasar-create {position:relative;z-index:3;flex:none;margin-left:8px}
+  @media (max-width:480px) {
+    header.quasar-profile {width:100%;gap:10px}
+    .quasar-profile .profile-title {flex:1;min-width:0}
+    .quasar-profile .profile-title h1 {display:flex;align-items:center;gap:6px;min-width:0}
+    .quasar-profile .profile-title h1 span {
+      min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+      overflow:hidden;overflow-wrap:anywhere;
+    }
+    .quasar-profile .profile-title h1::after {flex:none;margin:0 2px 4px 0}
+    .quasar-profile .quasar-create {margin-left:0;padding-inline:8px}
+  }
 </style>

@@ -849,6 +849,8 @@ async fn run(f: Flags, store: settings::Store) {
         let e_br = Arc::downgrade(&engine);
         let e_say_out = Arc::downgrade(&engine);
         let e_after = Arc::downgrade(&engine);
+        let e_origin = Arc::downgrade(&engine);
+        let e_gate = Arc::downgrade(&engine);
         let _ = home::scenarios::set_ext_hooks(home::scenarios::ScenarioExtHooks {
             night_pause: Arc::new(move |enabled, respect_dnd, until| {
                 let e = e_np.upgrade().ok_or("движок недоступен")?;
@@ -929,6 +931,30 @@ async fn run(f: Flags, store: settings::Store) {
                 e.say_scenario_checked(&text)
             }),
             may_play_after_briefing: Arc::new(move || e_after.upgrade().is_some_and(|e| e.scenario_output_allowed())),
+            briefing_origin: Arc::new(move || {
+                let e = e_origin.upgrade()?;
+                let active_route = e.store.active_route_scope();
+                // The existing announcement path speaks with the active profile.
+                // Never defer a request addressed to a different wake profile.
+                if !e.talking() || e.store.dialog_profile_id().as_deref() != Some(active_route.0.as_str()) {
+                    return None;
+                }
+                Some(home::scenarios::BriefingOrigin { speech_epoch: e.speech_generation(), active_route })
+            }),
+            briefing_gate: Arc::new(move |origin| {
+                use home::scenarios::BriefingGate::*;
+                let Some(e) = e_gate.upgrade() else { return Blocked };
+                if origin.is_some_and(|o| o.speech_epoch != e.speech_generation()
+                    || o.active_route != e.store.active_route_scope())
+                    || e.mic.is_muted() || e.is_private_mode() || e.timers.is_ringing()
+                    || e.store.with(|s| s.dnd()) || crate::multiroom::house::on_call()
+                {
+                    return Blocked;
+                }
+                if e.scenario_output_allowed() { Ready }
+                else if e.talking() { WaitingForVoice }
+                else { Blocked }
+            }),
         });
     }
     {

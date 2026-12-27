@@ -26,6 +26,7 @@
   import { getPanel } from "#state/panelContext.js";
   import { S } from "#state/panelState.js";
   import Chart from "./Chart/Chart.svelte";
+  import SpeechQuality from "#components/SpeechQuality/SpeechQuality.svelte";
   import styles from "./Charts.module.css";
 
   let range = $state(selectedRange);
@@ -90,6 +91,8 @@
   </div>
   <SettingSelect label="Период графиков" value={range} options={ranges} onchange={selectRange} />
 </header>
+
+<SpeechQuality />
 
 {#if loadError}
   <p class="err" role="alert">{loadError}</p>

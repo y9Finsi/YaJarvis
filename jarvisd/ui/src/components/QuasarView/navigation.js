@@ -21,6 +21,43 @@ export function hrefFor(url) {
   return url.pathname + url.search + url.hash;
 }
 
+const STOCK_SPEAKER_SECTIONS = new Map([
+  ["general", "#system"], // Appearance controls live in native System settings.
+  ["device", "#audio"],
+  ["network", "#bluetooth"],
+  ["system", "#system"],
+  ["ambient", "#modes"], // Native Modes is where local background events are configured.
+]);
+
+function omitRawSearchParam(url, name) {
+  if (!url.searchParams.has(name)) return;
+  // URLSearchParams.delete reserializes unrelated query values and turns bare
+  // flags such as ?pin into ?pin=. Preserve the original remaining components.
+  url.search = url.search.slice(1).split("&")
+    .filter((pair) => !new URLSearchParams(pair).has(name)).join("&");
+}
+
+// Quasar's landing pages use ?section=. Stock renders native setting hashes.
+// Keep direct native deep links, pin identity and unrelated query parameters.
+export function hrefForPanelView(url, mode, switching = false) {
+  const next = new URL(url.href);
+  if (switching) omitRawSearchParam(next, "view"); // don't reapply a stale override on reload
+  if (next.pathname !== "/speaker" || next.searchParams.has("pin")) return hrefFor(next);
+
+  const section = next.searchParams.get("section");
+  if (mode === "stock" && !next.hash) {
+    const hash = STOCK_SPEAKER_SECTIONS.get(section ?? (switching ? "general" : ""));
+    if (hash) {
+      omitRawSearchParam(next, "section");
+      next.hash = hash;
+    }
+  } else if (mode === "quasar" && switching && next.hash === "#system" && !section) {
+    // The Stock view picker lives at #system; its Quasar equivalent is General.
+    next.hash = "";
+  }
+  return hrefFor(next);
+}
+
 export function sectionLabel(id, fallback = "") {
   return SECTION_LABELS.get(id) || fallback;
 }

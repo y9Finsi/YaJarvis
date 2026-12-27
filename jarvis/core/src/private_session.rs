@@ -28,12 +28,15 @@ pub struct PrivateRouteConfig {
 
 impl PrivateRouteConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.stt_provider.trim().is_empty()
-            || self.llm_provider.trim().is_empty()
-            || self.llm_model.trim().is_empty()
-            || self.tts_provider.trim().is_empty()
+        let provider_id = |id: &str| !id.is_empty() && id.len() <= 64 &&
+            id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+        let parameter_id = |id: &str| !id.is_empty() && id.len() <= 128 && !id.contains("://") &&
+            id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b':'));
+        if !provider_id(&self.stt_provider) || !provider_id(&self.llm_provider)
+            || !provider_id(&self.tts_provider) || !parameter_id(&self.llm_model)
+            || !parameter_id(&self.tts_voice)
         {
-            return Err("private route requires explicit single stt/llm/tts providers and model");
+            return Err("private route requires explicit bounded provider, model and voice identifiers");
         }
         Ok(())
     }
@@ -100,11 +103,33 @@ pub struct PanelConfirmRequest {
     pub requested_at_ms: u64,
 }
 
+/// Exact route and time bounds displayed and approved together by a trusted
+/// panel. Never derive them from a token holder's later request.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrivateApproval {
+    route: PrivateRouteConfig,
+    session_ttl_ms: u64,
+    idle_timeout_ms: u64,
+}
+
+impl PrivateApproval {
+    fn validate(&self) -> Result<(), PrivateSessionError> {
+        self.route.validate().map_err(PrivateSessionError::InvalidRoute)?;
+        if self.session_ttl_ms == 0 || self.session_ttl_ms > MAX_SESSION_TTL_MS
+            || self.idle_timeout_ms > MAX_SESSION_TTL_MS
+        {
+            return Err(PrivateSessionError::InvalidTtl);
+        }
+        Ok(())
+    }
+}
+
 struct PendingToken {
-    token: String,
+    token: VolatileText,
     owner_id: String,
+    issued_at_ms: u64,
     expires_at_ms: u64,
+    approval: PrivateApproval,
     used: bool,
 }
 
@@ -118,7 +143,8 @@ pub struct PrivateSessionState {
     pub last_activity_ms: u64,
     pub expires_at_ms: u64,
     pub idle_timeout_ms: u64,
-    pub ephemeral_turns: Vec<String>,
+    // A counter suffices for test diagnostics. No conversation text is retained.
+    pub ephemeral_turn_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +155,7 @@ pub enum ExitReason {
     IdleTimeout,
     SpeakerChanged,
     CrashRecovery,
+    ClockRollback,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +166,24 @@ pub struct TeardownReport {
     pub ambient_stays_disabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateProductionBlocker {
+    TrustedOwnerConfirmationNotWired,
+    DedicatedSingleRouteAdaptersNotVerified,
+    DedicatedInputOutputNotVerified,
+    ProviderRetentionAndTransportNotAudited,
+    RealLeakAndCancellationTestsMissing,
+}
+
+const PRODUCTION_BLOCKERS: [PrivateProductionBlocker; 5] = [
+    PrivateProductionBlocker::TrustedOwnerConfirmationNotWired,
+    PrivateProductionBlocker::DedicatedSingleRouteAdaptersNotVerified,
+    PrivateProductionBlocker::DedicatedInputOutputNotVerified,
+    PrivateProductionBlocker::ProviderRetentionAndTransportNotAudited,
+    PrivateProductionBlocker::RealLeakAndCancellationTestsMissing,
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivatePanelStatus {
     pub active: bool,
@@ -146,6 +191,8 @@ pub struct PrivatePanelStatus {
     pub expires_at_ms: Option<u64>,
     pub route_label: Option<String>,
     pub policy_strict: bool,
+    pub production_ready: bool,
+    pub blockers: Vec<PrivateProductionBlocker>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +205,9 @@ pub enum PrivateSessionError {
     InvalidRoute(&'static str),
     InvalidTtl,
     EmptyTokenOrOwner,
+    ApprovalMismatch,
+    SessionAlreadyActive,
+    ClockRollback,
 }
 
 #[derive(Default)]
@@ -167,6 +217,7 @@ pub struct PrivateSessionManager {
     pending_token: Option<PendingToken>,
     active: Option<PrivateSessionState>,
     in_flight: Option<u64>,
+    last_clock_ms: Option<u64>,
 }
 
 impl PrivateSessionManager {
@@ -181,7 +232,10 @@ impl PrivateSessionManager {
             prompt_text: "Подтвердите вход в приватный режим в панели настроек.",
             requested_at_ms: now_ms,
         };
-        self.pending_request = Some(req.clone());
+        let _ = self.check_timeout(now_ms);
+        if self.last_clock_ms == Some(now_ms) && !self.is_active() {
+            self.pending_request = Some(req.clone());
+        }
         req
     }
 
@@ -190,21 +244,36 @@ impl PrivateSessionManager {
         &mut self,
         owner_id: impl Into<String>,
         token: impl Into<String>,
+        approval: PrivateApproval,
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<(), PrivateSessionError> {
+        if self.check_timeout(now_ms).is_some_and(|r| r.reason == ExitReason::ClockRollback)
+            || self.last_clock_ms.is_some_and(|last| now_ms < last)
+        {
+            return Err(PrivateSessionError::ClockRollback);
+        }
+        if self.is_active() {
+            return Err(PrivateSessionError::SessionAlreadyActive);
+        }
+        approval.validate()?;
         if ttl_ms == 0 || ttl_ms > MAX_CONFIRM_TOKEN_TTL_MS {
             return Err(PrivateSessionError::InvalidTtl);
         }
         let owner_id = owner_id.into();
-        let token = token.into();
-        if owner_id.trim().is_empty() || token.trim().is_empty() {
+        let token = VolatileText(token.into());
+        if owner_id.is_empty() || owner_id.len() > 64 ||
+            !owner_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            || token.0.is_empty() || token.0.len() > 256 || token.0.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(PrivateSessionError::EmptyTokenOrOwner);
         }
         self.pending_token = Some(PendingToken {
             token,
             owner_id,
+            issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            approval,
             used: false,
         });
         Ok(())
@@ -220,10 +289,14 @@ impl PrivateSessionManager {
         idle_timeout_ms: u64,
         now_ms: u64,
     ) -> Result<&PrivateSessionState, PrivateSessionError> {
-        route.validate().map_err(PrivateSessionError::InvalidRoute)?;
-        if session_ttl_ms == 0 || session_ttl_ms > MAX_SESSION_TTL_MS {
-            return Err(PrivateSessionError::InvalidTtl);
+        let approval = PrivateApproval { route, session_ttl_ms, idle_timeout_ms };
+        approval.validate()?;
+        // Never allow an older clock reading to revive a previously expired grant.
+        if self.last_clock_ms.is_some_and(|last| now_ms < last) {
+            self.exit(ExitReason::ClockRollback);
+            return Err(PrivateSessionError::ClockRollback);
         }
+        self.last_clock_ms = Some(now_ms);
         let pending = self
             .pending_token
             .as_mut()
@@ -231,34 +304,41 @@ impl PrivateSessionManager {
         if pending.used {
             return Err(PrivateSessionError::TokenAlreadyUsed);
         }
-        if now_ms >= pending.expires_at_ms {
+        if now_ms < pending.issued_at_ms || now_ms >= pending.expires_at_ms {
             return Err(PrivateSessionError::TokenExpired);
         }
         if pending.owner_id != owner_id {
             return Err(PrivateSessionError::OwnerMismatch);
         }
-        if pending.token != token {
+        if pending.token.0 != token {
             return Err(PrivateSessionError::InvalidToken);
         }
+        if pending.approval != approval {
+            return Err(PrivateSessionError::ApprovalMismatch);
+        }
+        if self.active.is_some() {
+            return Err(PrivateSessionError::SessionAlreadyActive);
+        }
         pending.used = true;
+        wipe_string(&mut pending.token.0);
         self.pending_request = None;
 
         self.next_id += 1;
         let idle = if idle_timeout_ms == 0 {
-            DEFAULT_IDLE_TIMEOUT_MS
+            DEFAULT_IDLE_TIMEOUT_MS.min(session_ttl_ms)
         } else {
             idle_timeout_ms.min(session_ttl_ms)
         };
         self.active = Some(PrivateSessionState {
             session_id: self.next_id,
             owner_id: owner_id.to_string(),
-            route,
+            route: approval.route,
             policy: IsolationPolicy::strict(),
             started_at_ms: now_ms,
             last_activity_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(session_ttl_ms),
             idle_timeout_ms: idle,
-            ephemeral_turns: Vec::new(),
+            ephemeral_turn_count: 0,
         });
         Ok(self.active.as_ref().unwrap())
     }
@@ -276,21 +356,36 @@ impl PrivateSessionManager {
     }
 
     pub fn record_ephemeral_turn(&mut self, note: String, now_ms: u64) -> bool {
+        let _owned_text = VolatileText(note); // discard content even on a failed authorization.
+        self.check_timeout(now_ms);
         let Some(s) = self.active.as_mut() else {
             return false;
         };
         s.last_activity_ms = now_ms;
-        s.ephemeral_turns.push(note);
+        s.ephemeral_turn_count = s.ephemeral_turn_count.saturating_add(1);
         true
     }
 
     pub fn on_activity(&mut self, now_ms: u64) {
+        self.check_timeout(now_ms);
         if let Some(s) = self.active.as_mut() {
             s.last_activity_ms = now_ms;
         }
     }
 
     pub fn check_timeout(&mut self, now_ms: u64) -> Option<TeardownReport> {
+        if self.last_clock_ms.is_some_and(|last| now_ms < last) {
+            return self.exit(ExitReason::ClockRollback);
+        }
+        self.last_clock_ms = Some(now_ms);
+        if self.pending_request.as_ref().is_some_and(|r|
+            now_ms.saturating_sub(r.requested_at_ms) >= MAX_CONFIRM_TOKEN_TTL_MS)
+        {
+            self.pending_request = None;
+        }
+        if self.pending_token.as_ref().is_some_and(|t| now_ms >= t.expires_at_ms) {
+            self.pending_token = None;
+        }
         let reason = match self.active.as_ref() {
             Some(s) if now_ms >= s.expires_at_ms => ExitReason::SessionTtlExpired,
             Some(s) if now_ms.saturating_sub(s.last_activity_ms) >= s.idle_timeout_ms => {
@@ -302,8 +397,9 @@ impl PrivateSessionManager {
     }
 
     pub fn on_speaker_change(&mut self, speaker_id: Option<&str>) -> Option<TeardownReport> {
-        let owner = self.active.as_ref()?.owner_id.as_str();
-        if speaker_id == Some(owner) {
+        // An audience change invalidates pending grants too; do not activate
+        // later on an old owner's confirmation in the changed room.
+        if self.active.as_ref().is_some_and(|s| speaker_id == Some(s.owner_id.as_str())) {
             return None;
         }
         self.exit(ExitReason::SpeakerChanged)
@@ -312,13 +408,10 @@ impl PrivateSessionManager {
     pub fn exit(&mut self, reason: ExitReason) -> Option<TeardownReport> {
         self.pending_request = None;
         self.pending_token = None;
-        self.in_flight = None;
-        let mut s = self.active.take()?;
-        let wiped = s.ephemeral_turns.len();
-        for t in &mut s.ephemeral_turns {
-            t.clear();
-        }
-        s.ephemeral_turns.clear();
+        // The revoked lease must actually drop before another route starts.
+        // A late old result cannot unblock or overwrite a later active turn.
+        let s = self.active.take()?;
+        let wiped = s.ephemeral_turn_count;
         Some(TeardownReport {
             session_id: s.session_id,
             reason,
@@ -343,6 +436,8 @@ impl PrivateSessionManager {
                 expires_at_ms: Some(s.expires_at_ms),
                 route_label: Some(s.route.label()),
                 policy_strict: s.policy.is_fully_isolated(),
+                production_ready: false,
+                blockers: PRODUCTION_BLOCKERS.to_vec(),
             },
             None => PrivatePanelStatus {
                 active: false,
@@ -350,6 +445,8 @@ impl PrivateSessionManager {
                 expires_at_ms: None,
                 route_label: None,
                 policy_strict: true,
+                production_ready: false,
+                blockers: PRODUCTION_BLOCKERS.to_vec(),
             },
         }
     }
@@ -379,7 +476,10 @@ pub(crate) struct PrivateAudio {
 }
 impl Drop for PrivateAudio {
     fn drop(&mut self) {
-        self.pcm.fill(0);
+        for sample in &mut self.pcm {
+            // SAFETY: sample references initialized, unique i16 storage.
+            unsafe { std::ptr::write_volatile(sample, 0) };
+        }
     }
 }
 
@@ -393,13 +493,18 @@ pub(crate) enum PrivateTurnError {
     TtsFailed,
 }
 
+fn wipe_string(text: &mut String) {
+    // SAFETY: replacing initialized UTF-8 bytes with NUL leaves valid UTF-8.
+    // The guarantee covers only this allocation, not copies owned by adapters.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
 struct VolatileText(String);
 impl Drop for VolatileText {
-    fn drop(&mut self) {
-        // Keep the initialized string valid before dropping it; no hidden
-        // assumption about allocations made inside an external provider.
-        unsafe { self.0.as_mut_vec() }.fill(0);
-    }
+    fn drop(&mut self) { wipe_string(&mut self.0); }
 }
 
 struct PrivateTurnLease<'a> {
@@ -413,7 +518,8 @@ impl PrivateTurnLease<'_> {
         let now = (self.now_ms)();
         let mut manager = self.manager.lock().unwrap();
         manager.check_timeout(now);
-        manager.active().is_some_and(|s| s.session_id == self.id && s.policy.is_fully_isolated())
+        manager.in_flight == Some(self.id) &&
+            manager.active().is_some_and(|s| s.session_id == self.id && s.policy.is_fully_isolated())
     }
 
     async fn stage<T>(
@@ -451,17 +557,51 @@ impl Drop for PrivateTurnLease<'_> {
     }
 }
 
+/// Result owns the same private lease through delivery. The raw samples
+/// remain private to this module; dropping a result wipes the owned PCM and
+/// releases the turn. No production output adapter is registered.
+pub(crate) struct PendingPrivateAudio<'a> {
+    audio: PrivateAudio,
+    lease: PrivateTurnLease<'a>,
+}
+
+impl PendingPrivateAudio<'_> {
+    /// Synthetic-only consumer. The callback sees at most 20ms of samples
+    /// while the lease is current, and must not cache or invoke the manager.
+    /// This is not a production player: proper interruption/draining and
+    /// physical first-frame authorization still require a dedicated adapter.
+    #[cfg(test)]
+    fn consume_fixture(self, mut consume: impl FnMut(u32, &[i16])) -> Result<(), PrivateTurnError> {
+        let rate = self.audio.rate;
+        for chunk in self.audio.pcm.chunks((rate / 50) as usize) {
+            let now = (self.lease.now_ms)();
+            let mut manager = self.lease.manager.lock().unwrap();
+            manager.check_timeout(now);
+            if manager.in_flight != Some(self.lease.id)
+                || !manager.active().is_some_and(|s| s.session_id == self.lease.id && s.policy.is_fully_isolated())
+            {
+                return Err(PrivateTurnError::NotAuthorized);
+            }
+            consume(rate, chunk);
+        }
+        if !self.lease.is_current() {
+            return Err(PrivateTurnError::NotAuthorized);
+        }
+        Ok(())
+    }
+}
+
 /// Isolated one-turn path, locally verified against synthetic providers. Do
 /// not fall through to normal dialogue on any failure or lost authorization.
-/// The caller owns a RAM-only PCM buffer and must consume the returned audio
-/// in the same still-authorized session without caches or archives.
-pub(crate) async fn run_isolated_turn(
-    manager: &std::sync::Mutex<PrivateSessionManager>,
+/// Caller input must already be RAM-only. A pending result never grants an
+/// unguarded read of its output PCM.
+pub(crate) async fn run_isolated_turn<'a>(
+    manager: &'a std::sync::Mutex<PrivateSessionManager>,
     owner: &str,
     pcm: &[i16],
     provider: &impl IsolatedProvider,
-    now_ms: &(dyn Fn() -> u64 + Sync),
-) -> Result<PrivateAudio, PrivateTurnError> {
+    now_ms: &'a (dyn Fn() -> u64 + Sync),
+) -> Result<PendingPrivateAudio<'a>, PrivateTurnError> {
     use PrivateTurnError::*;
     if pcm.is_empty() || pcm.len() > MAX_PRIVATE_SAMPLES {
         return Err(InvalidInput);
@@ -483,15 +623,14 @@ pub(crate) async fn run_isolated_turn(
     let lease = PrivateTurnLease { manager, id, now_ms };
     // Setup of each provider call is inert; the route owns exactly one broker
     // per role. Audio and text stages are never handed an instruction to retry.
-    let text = VolatileText(lease.stage(Box::pin(async { provider.stt(pcm).await }), SttFailed).await?);
-    if text.0.is_empty() || text.0.chars().count() > MAX_PRIVATE_CHARS
-        || text.0.chars().any(|c| c.is_control() && !c.is_whitespace())
+    let text = lease.stage(Box::pin(async { provider.stt(pcm).await.map(VolatileText) }), SttFailed).await?;
+    if !valid_private_text(&text.0)
     {
         return Err(SttFailed);
     }
-    let answer = VolatileText(lease.stage(Box::pin(async { provider.llm(PRIVATE_PROMPT, &text.0).await }), LlmFailed).await?);
+    let answer = lease.stage(Box::pin(async { provider.llm(PRIVATE_PROMPT, &text.0).await.map(VolatileText) }), LlmFailed).await?;
     drop(text);
-    if answer.0.is_empty() || answer.0.chars().count() > MAX_PRIVATE_CHARS {
+    if !valid_private_text(&answer.0) {
         return Err(LlmFailed);
     }
     let audio = lease.stage(Box::pin(async { provider.tts(&answer.0).await }), TtsFailed).await?;
@@ -500,10 +639,18 @@ pub(crate) async fn run_isolated_turn(
     {
         return Err(TtsFailed);
     }
-    Ok(audio)
+    Ok(PendingPrivateAudio { audio, lease })
 }
 
-/// Буферы для теста на утечку синтетической фразы-канарейки (clean exit + crash/SIGKILL).
+fn valid_private_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_PRIVATE_CHARS * 4
+        && text.chars().count() <= MAX_PRIVATE_CHARS
+        && !text.chars().any(|c| c.is_control() && !c.is_whitespace())
+}
+
+/// Synthetic-only persistence surface model. This does not perform an
+/// actual process restart, filesystem audit, or SIGKILL test.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct MockPersistenceBuffers {
     pub journal: Vec<String>,
@@ -516,6 +663,7 @@ pub struct MockPersistenceBuffers {
     pub next_turn_prompt: String,
 }
 
+#[cfg(test)]
 impl MockPersistenceBuffers {
     /// Записывает событие только если соответствующий флаг `IsolationPolicy` его разрешает.
     pub fn record_turn_if_allowed(
@@ -565,17 +713,20 @@ impl MockPersistenceBuffers {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanaryReport {
     pub leaked_surfaces: Vec<&'static str>,
 }
 
+#[cfg(test)]
 impl CanaryReport {
     pub fn is_clean(&self) -> bool {
         self.leaked_surfaces.is_empty()
     }
 }
 
+#[cfg(test)]
 pub fn scan_for_canary(canary: &str, buffers: &MockPersistenceBuffers) -> CanaryReport {
     let mut leaked = Vec::new();
     let check_vec = |items: &[String]| items.iter().any(|s| s.contains(canary));
@@ -615,18 +766,31 @@ mod tests {
 
     fn route() -> PrivateRouteConfig {
         PrivateRouteConfig {
-            stt_provider: "vosk".into(),
-            llm_provider: "openai".into(),
-            llm_model: "gpt-4o-mini".into(),
-            tts_provider: "elevenlabs".into(),
+            stt_provider: "fixture-stt".into(),
+            llm_provider: "fixture-llm".into(),
+            llm_model: "fixture-model".into(),
+            tts_provider: "fixture-tts".into(),
             tts_voice: "test-voice".into(),
         }
     }
 
+    fn issue(mgr: &mut PrivateSessionManager, owner: &str, token: &str, token_ttl: u64,
+        now: u64, session_ttl_ms: u64, idle_timeout_ms: u64) -> Result<(), PrivateSessionError> {
+        mgr.issue_panel_token(owner, token, PrivateApproval { route: route(), session_ttl_ms, idle_timeout_ms }, token_ttl, now)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fault { None, Stt, Llm, Tts, BadStt, BadLlm, BadTts, WaitStt, WaitLlm, WaitTts }
+
     struct TestRoute {
         config: PrivateRouteConfig,
         calls: std::sync::Mutex<Vec<&'static str>>,
-        wait_stt: bool,
+        fault: Fault,
+        long_audio: bool,
+    }
+
+    fn fixture(fault: Fault) -> TestRoute {
+        TestRoute { config: route(), calls: Default::default(), fault, long_audio: false }
     }
 
     impl IsolatedProvider for TestRoute {
@@ -635,8 +799,12 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(pcm, [1, -2, 1, -2]);
                 self.calls.lock().unwrap().push("stt");
-                if self.wait_stt { std::future::pending::<()>().await; }
-                Ok(CANARY_IN.into())
+                if self.fault == Fault::WaitStt { std::future::pending::<()>().await; }
+                match self.fault {
+                    Fault::Stt => Err(()),
+                    Fault::BadStt => Ok("   ".into()),
+                    _ => Ok(CANARY_IN.into()),
+                }
             })
         }
         fn llm<'a>(&'a self, prompt: &'static str, text: &'a str) -> PrivateStage<'a, String> {
@@ -645,21 +813,31 @@ mod tests {
                 assert!(!prompt.contains(CANARY_IN));
                 assert_eq!(text, CANARY_IN);
                 self.calls.lock().unwrap().push("llm");
-                Ok(CANARY_OUT.into())
+                if self.fault == Fault::WaitLlm { std::future::pending::<()>().await; }
+                match self.fault {
+                    Fault::Llm => Err(()),
+                    Fault::BadLlm => Ok("synthetic\0invalid".into()),
+                    _ => Ok(CANARY_OUT.into()),
+                }
             })
         }
         fn tts<'a>(&'a self, answer: &'a str) -> PrivateStage<'a, PrivateAudio> {
             Box::pin(async move {
                 assert_eq!(answer, CANARY_OUT);
                 self.calls.lock().unwrap().push("tts");
-                Ok(PrivateAudio { rate: 16_000, pcm: vec![1; 16] })
+                if self.fault == Fault::WaitTts { std::future::pending::<()>().await; }
+                match self.fault {
+                    Fault::Tts => Err(()),
+                    Fault::BadTts => Ok(PrivateAudio { rate: 0, pcm: vec![1; 16] }),
+                    _ => Ok(PrivateAudio { rate: 16_000, pcm: vec![1; if self.long_audio { 640 } else { 16 }] }),
+                }
             })
         }
     }
 
     fn entered() -> std::sync::Mutex<PrivateSessionManager> {
         let mut mgr = PrivateSessionManager::new();
-        mgr.issue_panel_token("owner", "synthetic-token", 10_000, 1_000).unwrap();
+        issue(&mut mgr, "owner", "synthetic-token", 10_000, 1_000, 60_000, 10_000).unwrap();
         mgr.confirm_from_panel("synthetic-token", "owner", route(), 60_000, 10_000, 2_000).unwrap();
         std::sync::Mutex::new(mgr)
     }
@@ -667,15 +845,17 @@ mod tests {
     #[tokio::test]
     async fn isolated_canary_goes_once_through_each_selected_provider_without_history() {
         let mgr = entered();
-        let adapter = TestRoute { config: route(), calls: Default::default(), wait_stt: false };
+        let adapter = fixture(Fault::None);
         let pcm = [1, -2, 1, -2];
         assert!(matches!(run_isolated_turn(&mgr, "guest", &pcm, &adapter, &|| 3_000).await,
             Err(PrivateTurnError::NotAuthorized)));
         let reply = run_isolated_turn(&mgr, "owner", &pcm, &adapter, &|| 3_000).await.unwrap();
-        assert_eq!(reply.rate, 16_000);
+        let mut frames = 0;
+        reply.consume_fixture(|rate, pcm| { assert_eq!(rate, 16_000); frames += pcm.len(); }).unwrap();
+        assert_eq!(frames, 16);
         assert_eq!(*adapter.calls.lock().unwrap(), ["stt", "llm", "tts"]);
         let mut mgr = mgr.lock().unwrap();
-        assert!(mgr.active().unwrap().ephemeral_turns.is_empty());
+        assert_eq!(mgr.active().unwrap().ephemeral_turn_count, 0);
         assert_eq!(mgr.exit(ExitReason::UserExit).unwrap().wiped_ephemeral_turns, 0);
         let status = serde_json::to_string(&mgr.panel_status()).unwrap();
         assert!(!status.contains(CANARY_IN) && !status.contains(CANARY_OUT));
@@ -684,7 +864,7 @@ mod tests {
     #[tokio::test]
     async fn exit_during_stt_never_calls_llm_or_tts() {
         let mgr = entered();
-        let adapter = TestRoute { config: route(), calls: Default::default(), wait_stt: true };
+        let adapter = fixture(Fault::WaitStt);
         let pcm = [1, -2, 1, -2];
         let (result, _) = tokio::join!(
             run_isolated_turn(&mgr, "owner", &pcm, &adapter, &|| 3_000),
@@ -696,6 +876,137 @@ mod tests {
         assert!(matches!(result, Err(PrivateTurnError::NotAuthorized)));
         assert_eq!(*adapter.calls.lock().unwrap(), ["stt"]);
         assert!(!mgr.lock().unwrap().is_active());
+    }
+
+    #[tokio::test]
+    async fn malformed_stage_output_and_failures_never_advance_or_fallback() {
+        let cases: &[(Fault, PrivateTurnError, &[&str])] = &[
+            (Fault::Stt, PrivateTurnError::SttFailed, &["stt"]),
+            (Fault::BadStt, PrivateTurnError::SttFailed, &["stt"]),
+            (Fault::Llm, PrivateTurnError::LlmFailed, &["stt", "llm"]),
+            (Fault::BadLlm, PrivateTurnError::LlmFailed, &["stt", "llm"]),
+            (Fault::Tts, PrivateTurnError::TtsFailed, &["stt", "llm", "tts"]),
+            (Fault::BadTts, PrivateTurnError::TtsFailed, &["stt", "llm", "tts"]),
+        ];
+        for (fault, error, calls) in cases {
+            let mgr = entered();
+            let bad = fixture(*fault);
+            let result = run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &bad, &|| 3_000).await;
+            assert!(matches!(result, Err(actual) if actual == *error));
+            assert_eq!(bad.calls.lock().unwrap().as_slice(), *calls);
+            assert!(mgr.lock().unwrap().in_flight.is_none());
+            assert_eq!(mgr.lock().unwrap().active().unwrap().ephemeral_turn_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_between_provider_stages_and_output_is_fail_closed() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        for (fault, expected) in [(Fault::WaitLlm, &["stt", "llm"][..]), (Fault::WaitTts, &["stt", "llm", "tts"][..])] {
+            let mgr = entered();
+            let adapter = fixture(fault);
+            let (result, _) = tokio::join!(
+                run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_000),
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    mgr.lock().unwrap().exit(ExitReason::UserExit);
+                }
+            );
+            assert!(matches!(result, Err(PrivateTurnError::NotAuthorized)));
+            assert_eq!(adapter.calls.lock().unwrap().as_slice(), expected);
+        }
+
+        let mgr = entered();
+        let adapter = fixture(Fault::None);
+        let pending = run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_000).await.unwrap();
+        assert!(matches!(run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_000).await,
+            Err(PrivateTurnError::Busy)));
+        mgr.lock().unwrap().exit(ExitReason::UserExit);
+        let mut frames = 0;
+        assert_eq!(pending.consume_fixture(|_, pcm| frames += pcm.len()), Err(PrivateTurnError::NotAuthorized));
+        assert_eq!(frames, 0);
+
+        let mgr = entered();
+        let adapter = TestRoute { long_audio: true, ..fixture(Fault::None) };
+        let clock = AtomicU64::new(3_000);
+        let now = || clock.load(Ordering::SeqCst);
+        let pending = run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &now).await.unwrap();
+        let mut frames = 0;
+        assert_eq!(pending.consume_fixture(|_, pcm| {
+            frames += pcm.len();
+            clock.store(62_000, Ordering::SeqCst);
+        }), Err(PrivateTurnError::NotAuthorized));
+        assert_eq!(frames, 320, "expiry after first fixture chunk prevents next chunk");
+        assert!(!mgr.lock().unwrap().is_active());
+    }
+
+    #[tokio::test]
+    async fn new_session_waits_for_revoked_old_turn_to_release_its_lease() {
+        let mgr = entered();
+        let adapter = fixture(Fault::None);
+        let pending = run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_000).await.unwrap();
+        {
+            let mut guard = mgr.lock().unwrap();
+            guard.exit(ExitReason::UserExit);
+            issue(&mut guard, "owner", "new", 10_000, 3_100, 60_000, 10_000).unwrap();
+            guard.confirm_from_panel("new", "owner", route(), 60_000, 10_000, 3_200).unwrap();
+        }
+        assert!(matches!(run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_300).await,
+            Err(PrivateTurnError::Busy)));
+        // Drop the old pending result; it cannot output to or unlock the new session.
+        drop(pending);
+        let fresh = run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &adapter, &|| 3_400).await.unwrap();
+        fresh.consume_fixture(|_, _| {}).unwrap();
+        assert_eq!(*adapter.calls.lock().unwrap(), ["stt", "llm", "tts", "stt", "llm", "tts"]);
+    }
+
+    #[tokio::test]
+    async fn another_route_and_invalid_input_do_not_call_any_adapter() {
+        let mgr = entered();
+        let different = TestRoute { config: PrivateRouteConfig { tts_voice: "another".into(), ..route() }, ..fixture(Fault::None) };
+        assert!(matches!(run_isolated_turn(&mgr, "owner", &[1,-2,1,-2], &different, &|| 3_000).await,
+            Err(PrivateTurnError::NotAuthorized)));
+        assert!(matches!(run_isolated_turn(&mgr, "owner", &[], &different, &|| 3_000).await,
+            Err(PrivateTurnError::InvalidInput)));
+        assert!(different.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_route_session_ttl_idle_and_audience_bind_the_panel_token() {
+        let mut mgr = PrivateSessionManager::new();
+        issue(&mut mgr, "p1", "t1", 10_000, 1_000, 60_000, 10_000).unwrap();
+        for (config, ttl, idle) in [
+            (PrivateRouteConfig { tts_voice: "another".into(), ..route() }, 60_000, 10_000),
+            (PrivateRouteConfig { llm_model: "another".into(), ..route() }, 60_000, 10_000),
+            (route(), 60_001, 10_000),
+            (route(), 60_000, 10_001),
+        ] {
+            assert_eq!(mgr.confirm_from_panel("t1", "p1", config, ttl, idle, 2_000),
+                Err(PrivateSessionError::ApprovalMismatch));
+            assert!(!mgr.is_active());
+        }
+        mgr.on_speaker_change(Some("guest"));
+        assert_eq!(mgr.confirm_from_panel("t1", "p1", route(), 60_000, 10_000, 2_000),
+            Err(PrivateSessionError::NoPendingToken));
+
+        issue(&mut mgr, "p1", "t2", 10_000, 2_000, 60_000, 10_000).unwrap();
+        mgr.confirm_from_panel("t2", "p1", route(), 60_000, 10_000, 3_000).unwrap();
+        assert_eq!(issue(&mut mgr, "p1", "replacement", 10_000, 3_000, 60_000, 10_000),
+            Err(PrivateSessionError::SessionAlreadyActive));
+        assert_eq!(mgr.check_timeout(2_999).unwrap().reason, ExitReason::ClockRollback);
+        assert!(!mgr.is_active());
+        assert_eq!(mgr.confirm_from_panel("t2", "p1", route(), 60_000, 10_000, 3_000),
+            Err(PrivateSessionError::NoPendingToken));
+    }
+
+    #[test]
+    fn pending_prompt_expires_without_ever_activating_a_session() {
+        let mut mgr = PrivateSessionManager::new();
+        mgr.request_entry_from_voice(1_000);
+        assert!(mgr.panel_status().pending_panel_confirm);
+        assert!(mgr.check_timeout(1_000 + MAX_CONFIRM_TOKEN_TTL_MS).is_none());
+        assert!(!mgr.panel_status().pending_panel_confirm);
+        assert!(!mgr.is_active());
     }
 
     #[test]
@@ -715,10 +1026,10 @@ mod tests {
     fn panel_token_is_single_use_owner_bound_and_ttl_limited() {
         let mut mgr = PrivateSessionManager::new();
         assert_eq!(
-            mgr.issue_panel_token("p1", "tok1", MAX_CONFIRM_TOKEN_TTL_MS + 1, 1000),
+            issue(&mut mgr, "p1", "tok1", MAX_CONFIRM_TOKEN_TTL_MS + 1, 1000, 60_000, 0),
             Err(PrivateSessionError::InvalidTtl)
         );
-        mgr.issue_panel_token("p1", "tok1", 60_000, 1000).unwrap();
+        issue(&mut mgr, "p1", "tok1", 60_000, 1000, 60_000, 0).unwrap();
         assert_eq!(
             mgr.confirm_from_panel("wrong", "p1", route(), 60_000, 0, 2000),
             Err(PrivateSessionError::InvalidToken)
@@ -732,7 +1043,7 @@ mod tests {
             Err(PrivateSessionError::TokenExpired)
         );
 
-        mgr.issue_panel_token("p1", "tok2", 60_000, 70_000).unwrap();
+        issue(&mut mgr, "p1", "tok2", 60_000, 70_000, 600_000, 120_000).unwrap();
         let st = mgr
             .confirm_from_panel("tok2", "p1", route(), 600_000, 120_000, 71_000)
             .unwrap();
@@ -748,7 +1059,7 @@ mod tests {
     #[test]
     fn teardown_on_idle_ttl_speaker_change_and_crash_keeps_ambient_off() {
         let mut mgr = PrivateSessionManager::new();
-        mgr.issue_panel_token("p1", "t1", 60_000, 0).unwrap();
+        issue(&mut mgr, "p1", "t1", 60_000, 0, 600_000, 60_000).unwrap();
         mgr.confirm_from_panel("t1", "p1", route(), 600_000, 60_000, 1000).unwrap();
         mgr.record_ephemeral_turn(CANARY_IN.into(), 2000);
         assert!(mgr.check_timeout(61_999).is_none());
@@ -759,7 +1070,7 @@ mod tests {
         assert!(!mgr.is_active());
 
         // Speaker change to guest/unknown tears down immediately.
-        mgr.issue_panel_token("p1", "t2", 60_000, 70_000).unwrap();
+        issue(&mut mgr, "p1", "t2", 60_000, 70_000, 600_000, 60_000).unwrap();
         mgr.confirm_from_panel("t2", "p1", route(), 600_000, 60_000, 71_000).unwrap();
         assert!(mgr.on_speaker_change(Some("p1")).is_none());
         let rep = mgr.on_speaker_change(Some("guest")).unwrap();
@@ -767,13 +1078,13 @@ mod tests {
         assert!(rep.ambient_stays_disabled);
 
         // Hard TTL expiry.
-        mgr.issue_panel_token("p1", "t3", 60_000, 80_000).unwrap();
+        issue(&mut mgr, "p1", "t3", 60_000, 80_000, 100_000, 200_000).unwrap();
         mgr.confirm_from_panel("t3", "p1", route(), 100_000, 200_000, 81_000).unwrap();
         let rep = mgr.check_timeout(181_000).unwrap();
         assert_eq!(rep.reason, ExitReason::SessionTtlExpired);
 
         // Crash recovery wipes ephemeral turns and never leaves private mode active.
-        mgr.issue_panel_token("p1", "t4", 60_000, 200_000).unwrap();
+        issue(&mut mgr, "p1", "t4", 60_000, 200_000, 100_000, 50_000).unwrap();
         mgr.confirm_from_panel("t4", "p1", route(), 100_000, 50_000, 201_000).unwrap();
         mgr.record_ephemeral_turn(CANARY_IN.into(), 202_000);
         let rep = mgr.recover_after_crash().unwrap();
@@ -784,12 +1095,12 @@ mod tests {
     }
 
     #[test]
-    fn canary_phrase_never_leaks_on_clean_or_crash_exit() {
+    fn synthetic_surface_model_filters_canary_when_all_flags_are_set() {
         let mut mgr = PrivateSessionManager::new();
         let mut bufs = MockPersistenceBuffers::default();
 
         // Private session active -> zero writes to any of the audited surfaces.
-        mgr.issue_panel_token("p1", "t1", 60_000, 0).unwrap();
+        issue(&mut mgr, "p1", "t1", 60_000, 0, 600_000, 60_000).unwrap();
         mgr.confirm_from_panel("t1", "p1", route(), 600_000, 60_000, 1000).unwrap();
         bufs.record_turn_if_allowed(mgr.policy(), CANARY_IN, CANARY_OUT);
         let _ = mgr.exit(ExitReason::UserExit).unwrap();
@@ -797,7 +1108,7 @@ mod tests {
         assert!(scan_for_canary(CANARY_OUT, &bufs).is_clean());
 
         // Crash path -> still zero leaks.
-        mgr.issue_panel_token("p1", "t2", 60_000, 2000).unwrap();
+        issue(&mut mgr, "p1", "t2", 60_000, 2000, 600_000, 60_000).unwrap();
         mgr.confirm_from_panel("t2", "p1", route(), 600_000, 60_000, 2100).unwrap();
         bufs.record_turn_if_allowed(mgr.policy(), CANARY_IN, CANARY_OUT);
         let _ = mgr.recover_after_crash().unwrap();
@@ -819,13 +1130,15 @@ mod tests {
         assert!(bad.validate().is_err());
 
         let mut mgr = PrivateSessionManager::new();
-        mgr.issue_panel_token("p1", "secret-tok", 60_000, 0).unwrap();
+        issue(&mut mgr, "p1", "secret-tok", 60_000, 0, 600_000, 60_000).unwrap();
         mgr.confirm_from_panel("secret-tok", "p1", route(), 600_000, 60_000, 1000).unwrap();
         mgr.record_ephemeral_turn(CANARY_IN.into(), 2000);
         let json = serde_json::to_string(&mgr.panel_status()).unwrap();
         assert!(!json.contains(CANARY_IN));
         assert!(!json.contains("secret-tok"));
         assert!(json.contains("\"policy_strict\":true"));
-        assert!(json.contains("vosk/openai/elevenlabs"));
+        assert!(json.contains("fixture-stt/fixture-llm/fixture-tts"));
+        assert!(json.contains("\"production_ready\":false"));
+        assert!(json.contains("dedicated_input_output_not_verified"));
     }
 }

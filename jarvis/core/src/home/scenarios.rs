@@ -658,6 +658,14 @@ pub fn templates() -> Value {
     serde_json::from_str(include_str!("jarvis_next_scenarios.json")).expect("embedded scenario templates")
 }
 
+/// A queued scenario may have one short voice acknowledgement; scenarios with
+/// their own speech/briefing own that response instead. A failed enqueue never speaks success.
+pub(crate) fn queued_voice_reply(scenario: &Scenario, accepted: bool) -> Option<&str> {
+    (accepted && !scenario.reply.trim().is_empty()
+        && !scenario.actions.iter().any(|a| matches!(a, Action::Say { .. } | Action::Briefing { .. })))
+        .then_some(scenario.reply.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,6 +777,8 @@ mod tests {
             let has_say = s.actions.iter().any(|a| matches!(a, Action::Say { .. }));
             let has_reply = !s.reply.trim().is_empty();
             assert!(!(has_say && has_reply), "{} has both Say and reply", s.id);
+            assert!(queued_voice_reply(s, false).is_none());
+            assert_eq!(queued_voice_reply(s, true).is_some(), s.id == "jarvis-next-rest");
             match s.id.as_str() {
                 "jarvis-next-night" => {
                     assert!(has_say && !has_reply);

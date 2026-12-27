@@ -2481,7 +2481,11 @@ impl Engine {
         {
             if self.speech_epoch.load(Ordering::SeqCst) != epoch { return false; }
             let result = home.run_scenario(&scenario.id, "локальная фраза");
-            self.iot_earcon(&cmd, result.is_ok());
+            if let Some(reply) = crate::home::scenarios::queued_voice_reply(&scenario, result.is_ok()) {
+                self.speak_local(reply);
+            } else {
+                self.iot_earcon(&cmd, result.is_ok());
+            }
             return true;
         }
         if !alarm && let Some(phrase) = self.match_ha_phrase(&cmd) {

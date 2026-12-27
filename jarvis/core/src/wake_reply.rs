@@ -54,6 +54,8 @@ pub(super) struct WakeReplyManager {
 fn identity(profile: &Profile) -> (&str, &str, &str, &str) {
     let engine = if profile.is_classic() {
         profile.effective_tts_engine()
+    } else if profile.engine == "gemini-live-bio" {
+        "gemini"
     } else {
         profile.engine.as_str()
     };

@@ -1,6 +1,7 @@
 <script module>
   const defaultVoices = { openai: "cedar", gemini: "Charon", chatgpt: "cove", grok: "rex" };
   const groupKeys = { gemini: "gemini_voice_groups", chatgpt: "chatgpt_voice_groups", grok: "grok_voice_groups" };
+  const voiceEngine = (eng) => (eng === "gemini-live-bio" ? "gemini" : eng);
   const manualPreview = Symbol();
   const fallbackPreview = Symbol();
   // Голоса каталога Gemini 4 (с дефисом в ID) старые модели не знают.
@@ -119,14 +120,14 @@
   let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai" && !geminiTts);
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
   let selected = $derived(classic || eleven ? draft.ttsVoice : draft.voice);
-  let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
+  let groups = $derived(voiceGroups(S, classic ? ttsProvider : voiceEngine(engine)).map((group) => ({
     name: group.name,
     items: group.voices.map((item) => ({ id: item.ID, name: item.name || item.ID, note: item.Note })),
   })));
   let subscriptionVoices = $derived(engine === "chatgpt" ? groups.flatMap(group => group.items).map(item => ({
     ...item, name: item.id === "rindo" ? "Rindō" : item.name.charAt(0).toUpperCase() + item.name.slice(1),
   })) : []);
-  let gemini = $derived(engine === "gemini");
+  let gemini = $derived(voiceEngine(engine) === "gemini");
   let fallbackVoices = $derived(gemini
     ? voiceGroups(S, "gemini").flatMap((group) => group.voices).filter((item) => !isCatalogVoice(item.ID))
     : []);
@@ -206,12 +207,13 @@
   }
 
   function selectDefaultVoice(dirty) {
-    if (engine === "openai" && customVoices.some((item) => item.id === draft.voice)) return;
-    if (engine === "gemini" && isCatalogVoice(draft.voice)) return;
+    const vEngine = voiceEngine(engine);
+    if (vEngine === "openai" && customVoices.some((item) => item.id === draft.voice)) return;
+    if (vEngine === "gemini" && isCatalogVoice(draft.voice)) return;
     const current = String(selected || "").toLowerCase();
-    const match = voiceGroups(S, classic ? ttsProvider : engine).flatMap((group) => group.voices)
+    const match = voiceGroups(S, classic ? ttsProvider : vEngine).flatMap((group) => group.voices)
       .find((item) => item.ID.toLowerCase() === current);
-    choose(match?.ID || (classic ? "alloy" : defaultVoices[engine] || "cedar"), dirty);
+    choose(match?.ID || (classic ? "alloy" : defaultVoices[vEngine] || "cedar"), dirty);
   }
 
   export async function refreshEleven() {

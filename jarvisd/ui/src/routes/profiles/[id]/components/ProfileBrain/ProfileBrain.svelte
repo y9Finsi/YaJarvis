@@ -78,7 +78,7 @@
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
     return {
       backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
-      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
+      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "gemini-live-bio" ? (profile.live_model || geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
       geminiModels,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };

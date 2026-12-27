@@ -74,6 +74,8 @@
   --q-bad: #E5484D;
   --q-radius-card: 16px;
   --q-radius-ctl: 12px;
+  --q-radius-inner: 8px;
+  --q-radius-pill: 999px;
   --q-sticky-h: 58px;
   --q-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --q-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -605,7 +607,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   padding: 4px;
   background: transparent;
   border: 1px solid var(--q-border);
-  border-radius: 12px;
+  border-radius: var(--q-radius-ctl);
 }
 .q-segmented button {
   flex: 1;
@@ -617,7 +619,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   color: var(--q-text-2);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--q-radius-inner);
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
@@ -696,7 +698,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   color: var(--q-accent);
   background: transparent;
   border: 1px solid var(--q-border);
-  border-radius: 8px;
+  border-radius: var(--q-radius-inner);
 }
 .q-card-link-ic .ic { width: 16px; height: 16px; }
 .q-card-link-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
@@ -838,17 +840,20 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 }
 .qview #view .q-reused .btn:not(.sm) {
   min-height: 36px;
-  border-radius: 10px;
+  border-radius: var(--q-radius-ctl);
   border-color: var(--q-border-strong);
+}
+.qview #view .q-reused .btn.sm {
+  border-radius: var(--q-radius-inner);
 }
 .qview #view .q-reused .seg {
   background: transparent;
   border: 1px solid var(--q-border);
-  border-radius: 12px;
+  border-radius: var(--q-radius-ctl);
   padding: 3px;
 }
 .qview #view .q-reused .seg button {
-  border-radius: 9px;
+  border-radius: var(--q-radius-inner);
   color: var(--q-text-2);
   border: 1px solid transparent;
 }
@@ -1125,6 +1130,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   z-index: 61 !important;
   background: #0C0C0C !important;
   border-color: rgba(238, 240, 245, 0.12) !important;
+  border-radius: 16px !important;
   color: #EEF0F5;
   font-family: var(--sans);
 }
@@ -1133,9 +1139,13 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   border-right-color: rgba(238, 240, 245, 0.08) !important;
 }
 .q-settings-overlay .pref-search {
-  background: #1B1B1B !important;
-  border-color: rgba(238, 240, 245, 0.12) !important;
+  background: transparent !important;
+  border-color: rgba(238, 240, 245, 0.14) !important;
+  border-radius: 12px !important;
   box-shadow: 0 0 0 11px #111111, 0 -6px 0 10px #111111 !important;
+}
+.q-settings-overlay .pref-row {
+  border-radius: 12px;
 }
 .q-settings-overlay .pref-row.chosen {
   background: rgba(106, 169, 255, 0.12) !important;
@@ -1150,7 +1160,11 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .q-settings-overlay .btn {
   background: transparent !important;
   border-color: rgba(238, 240, 245, 0.14) !important;
+  border-radius: 12px !important;
   box-shadow: none !important;
+}
+.q-settings-overlay .btn.sm {
+  border-radius: 8px !important;
 }
 .q-settings-overlay .btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.04) !important;
@@ -1163,10 +1177,26 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
 .q-settings-overlay .view .sec > .sec-b:not(:has(.sec)):not(dialog *) {
   background: transparent;
   border-color: rgba(238, 240, 245, 0.08);
+  border-radius: 16px;
 }
 .q-settings-overlay .view :is(input[type=text], input[type=password], input[type=number], input[type=url], select, textarea) {
   background-color: transparent;
   border-color: rgba(238, 240, 245, 0.14);
+  border-radius: 12px;
+}
+.q-settings-overlay .view .seg {
+  background: transparent;
+  border: 1px solid rgba(238, 240, 245, 0.08);
+  border-radius: 12px;
+  padding: 3px;
+}
+.q-settings-overlay .view .seg button {
+  border-radius: 8px;
+}
+.q-settings-overlay .view .ib {
+  background: transparent;
+  border-color: rgba(238, 240, 245, 0.14);
+  border-radius: 999px;
 }
 .q-bg-inert {
   filter: none;
@@ -1179,7 +1209,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   margin: auto;
   padding: 0;
   border: 1px solid var(--q-border-strong);
-  border-radius: 20px;
+  border-radius: var(--q-radius-card);
   background: var(--q-bg);
   color: var(--q-text);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px rgba(0, 0, 0, 0.72);
@@ -1193,7 +1223,7 @@ body:has(.qview) dialog[aria-label="Поиск по панели"] {
   .qview .q-settings-dialog {
     width: calc(100% - 12px);
     max-height: 92dvh;
-    border-radius: 18px;
+    border-radius: var(--q-radius-card);
   }
   .qview .q-sd-body-full {
     padding: 14px;

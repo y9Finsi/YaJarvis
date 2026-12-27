@@ -7,7 +7,7 @@
   import AmbientStatus from "#components/Shell/AmbientStatus.svelte";
   import PinButton from "#components/Shell/PinButton.svelte";
   import { preferenceDestinations, visiblePreferences } from "#helpers/preferences.js";
-  import { profilePath } from "#helpers/paths.js";
+  import { openProfileBeforeActivation, profilePath } from "#helpers/paths.js";
   import { reload } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
   import LiteModel from "./LiteModel.svelte";
@@ -59,6 +59,7 @@
   });
 
   let routeInfo = $derived(resolveQuasarRoute(route.url, activeProfileId));
+  let isPinnedRoute = $derived(route.url.searchParams.has("pin"));
   let activeTab = $derived(routeInfo.tab);
   let isTabHome = $derived(routeInfo.tab === "home" && routeInfo.isLanding);
   let isTabExtLanding = $derived(routeInfo.tab === "ext" && routeInfo.isLanding);
@@ -77,7 +78,7 @@
     { id: "ext", label: "Расширения", href: "/plugins", dot: hasPluginUpdates },
   ]);
 
-  let showBackBar = $derived(routeInfo.showBackBar);
+  let showBackBar = $derived(!isPinnedRoute && routeInfo.showBackBar);
   let backTarget = $derived(resolveBackTarget(returns, href, routeInfo));
 
   async function returnBack(event) {
@@ -164,10 +165,10 @@
     if (switching) return;
     switching = true;
     try {
+      if (!await openProfileBeforeActivation(id, () => navKey.startsWith("p:") ? route.params.id : undefined, goto)) return;
       await api("POST", "/api/active", { id });
       await reload();
       chooser?.close();
-      if (navKey.startsWith("p:")) await goto(profilePath(id));
       const name = profiles.find((p) => p.id === id)?.name || id;
       toast(`Ассистент по умолчанию — «${name}»`);
     } catch (err) {
@@ -271,9 +272,9 @@
           <QuasarExtensions {children} />
         {:else if isTabSettingsLanding}
           <QuasarSettings {sidebar} {logout} />
-        {:else if activeTab === "home"}
+        {:else if activeTab === "home" || isPinnedRoute}
           <div class="q-pane-inner">
-            {@render subbar()}
+            {#if !isPinnedRoute}{@render subbar()}{/if}
             <div class="q-reused">
               {@render children?.()}
             </div>

@@ -434,8 +434,8 @@
   .q-vosk-summary { cursor: pointer; font-size: 14px; font-weight: 500; color: var(--q-text); min-height: 28px; display: flex; align-items: center; }
   .q-vosk-form { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; border-top: 1px solid var(--q-border); }
   .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
-  .q-btn { min-height: 36px; border-radius: 10px; }
-  .q-input { min-height: 40px; border-radius: 10px; }
+  .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
+  .q-input { min-height: 40px; border-radius: var(--q-radius-ctl); }
   .q-badge { flex: none; white-space: nowrap; }
   @media (max-width: 650px) {
     .q-btn { min-height: 44px; }

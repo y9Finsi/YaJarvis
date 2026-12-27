@@ -124,7 +124,7 @@
   .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
   .q-panel { background: transparent; border-radius: 16px; }
   .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
-  .q-btn { min-height: 36px; border-radius: 10px; }
+  .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
   .q-badge { flex: none; white-space: nowrap; }
   @media (max-width: 650px) { .q-btn { min-height: 44px; } }
 </style>

@@ -48,7 +48,7 @@
   .q-ambient-link-head .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
   .q-ambient-link-info .q-muted { font-size: 13px; line-height: 19px; }
   .q-ambient-link-actions { flex: none; }
-  .q-ambient-link-actions .q-btn { min-height: 36px; border-radius: 10px; }
+  .q-ambient-link-actions .q-btn { min-height: 36px; border-radius: var(--q-radius-ctl); }
   @media (max-width: 650px) {
     .q-ambient-link-actions { width: 100%; }
     .q-ambient-link-actions .q-btn { min-height: 44px; flex: 1 1 auto; }

@@ -19,6 +19,7 @@
     isAmbientActive,
     isSilentPilot,
     normalizeVoskLanEndpoint,
+    pauseReasonLabel,
     revokeAmbientFact,
     saveAmbientFact,
     saveVoskLanEndpoint,
@@ -28,11 +29,26 @@
   const dayMs = 86_400_000;
   let { showFacts = false } = $props();
   let state = $derived($speaker);
+  let ambientCap = $derived(state?.capabilities?.ambient);
+  let ambientContract = $derived(ambientCap?.version === "1.0");
   let supported = $derived(hasAmbientCapability(state));
   let ambient = $derived(state?.ambient);
   let silentPilot = $derived(isSilentPilot(state));
   let running = $derived(isAmbientActive(state));
   let sttOptions = $derived(ambientSttOptions(state));
+  let activeSttLabel = $derived(sttOptions.find((p) => p.id === ambient?.stt_provider)?.name || ambient?.stt_provider || "не указан");
+  let explicitPauseReason = $derived(
+    ambient?.pause_reason && !["none", "disabled"].includes(ambient.pause_reason) && ["paused", "disabled"].includes(ambient?.state)
+      ? pauseReasonLabel(ambient.pause_reason)
+      : ""
+  );
+  let badgeText = $derived(
+    supported || ambient
+      ? ambientStateLabel(ambient, supported)
+      : ambientCap?.version === "1.0"
+        ? "не подключено"
+        : "не поддерживается"
+  );
   let profileId = $derived(state?.profiles?.find((p) => p.id === state?.active)?.id || "");
   let ttlMinutes = $state(30);
   let consentAck = $state(false);
@@ -223,11 +239,9 @@
 <section class="q-section" aria-label="Участие в разговоре">
   <div class="q-section-head">
     <h2 class="q-section-title">Участие в разговоре</h2>
-    {#if supported || ambient}
-      <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={!supported || ambient?.state === "paused"}>
-        {ambientStateLabel(ambient, supported)}
-      </span>
-    {/if}
+    <span class="q-badge" class:ok={supported && ambient?.state === "active"} class:warn={(!supported && running) || ambient?.state === "paused"}>
+      {badgeText}
+    </span>
   </div>
 
   {#if voskSetup}
@@ -248,7 +262,7 @@
       <p class="q-muted">Сохранение меняет только настройку, без проверки соединения, записи или передачи звука. Изменение адреса отзывает прежнее разрешение на фон. Пилот запускается только отдельным действием после согласия.</p>
       <div class="q-section-actions">
         <button type="submit" class="q-btn" disabled={busy || voskInvalid || !voskChanged}>Сохранить адрес</button>
-        <button type="button" class="q-btn" disabled={busy || !savedVoskEndpoint} onclick={() => configureVosk(null)}>Удалить адрес</button>
+        <button type="button" class="q-btn danger" disabled={busy || !savedVoskEndpoint} onclick={() => configureVosk(null)}>Удалить адрес</button>
         {#if voskSetupError}
           <button type="button" class="q-btn" disabled={busy} onclick={refreshVoskSetup}>Перечитать настройки</button>
         {:else if draftVoskEndpoint !== null}
@@ -260,9 +274,27 @@
 
   {#if !supported}
     <div class="q-panel">
-      <p class="q-muted">{capabilityReason(state, "ambient", "Фоновый режим недоступен в этой версии ядра.")}</p>
+      <p class="q-muted">
+        {#if !ambientContract}
+          Фоновый режим не поддерживается в этой версии ядра.
+        {:else}
+          {capabilityReason(state, "ambient", "Фоновый режим пока не подключён.")}
+        {/if}
+      </p>
+      {#if ambient?.error}
+        <p class="q-small q-err-text" role="alert">{ambient.error}</p>
+      {/if}
+      {#if explicitPauseReason}
+        <p class="q-small">Причина: {explicitPauseReason}.</p>
+      {/if}
       {#if running}
-        <p class="q-small">Разрешение можно отозвать даже при недоступном фоновом режиме.</p>
+        <p class="q-small">
+          Маршрут STT: {activeSttLabel}.
+          {#if ambient?.grant_expires_at_ms}
+            Согласие действует до {new Date(ambient.grant_expires_at_ms).toLocaleString("ru-RU")}.
+          {/if}
+        </p>
+        <p class="q-small">Разрешение можно отозвать даже при недоступном провайдере.</p>
         <div class="q-section-actions">
           <button type="button" class="q-btn danger" disabled={$ambientStopPending} onclick={handleStop}>Остановить</button>
         </div>
@@ -276,9 +308,12 @@
       {#if ambient?.error}
         <p class="q-small q-err-text" role="alert">{ambient.error}</p>
       {/if}
+      {#if explicitPauseReason}
+        <p class="q-small">Причина: {explicitPauseReason}.</p>
+      {/if}
       {#if running}
         <p class="q-small">
-          Маршрут STT: {sttOptions.find((p) => p.id === ambient?.stt_provider)?.name || ambient?.stt_provider || "не указан"}.
+          Маршрут STT: {activeSttLabel}.
           {#if ambient?.grant_expires_at_ms}
             Согласие действует до {new Date(ambient.grant_expires_at_ms).toLocaleString("ru-RU")}.
           {/if}
@@ -347,7 +382,10 @@
         {#if factsLoading}
           <p class="q-muted" role="status">Загрузка…</p>
         {:else if factsError}
-          <p class="q-small q-err-text" role="alert">{factsError}</p>
+          <p class="q-small q-err-text" role="alert">Ошибка загрузки: {factsError}</p>
+          <div class="q-section-actions">
+            <button type="button" class="q-btn" onclick={loadFacts} disabled={factBusy || factsLoading}>Повторить</button>
+          </div>
         {:else if facts.length}
           <div class="q-fact-list">
             {#each facts as f (f.id)}
@@ -388,3 +426,16 @@
     {/if}
   {/if}
 </section>
+
+<style>
+  .q-section-title { font-size: 16px; line-height: 24px; font-weight: 500; }
+  .q-panel { background: var(--q-card); border-radius: 16px; }
+  .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
+  .q-btn { min-height: 36px; border-radius: 10px; }
+  .q-input { min-height: 40px; border-radius: 10px; }
+  .q-badge { flex: none; white-space: nowrap; }
+  @media (max-width: 650px) {
+    .q-btn { min-height: 44px; }
+    .q-input { font-size: 16px; min-height: 44px; }
+  }
+</style>

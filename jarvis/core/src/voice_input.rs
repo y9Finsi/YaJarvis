@@ -1,7 +1,7 @@
 //! Полнодуплексная диагностика речи и детекция перебивания поверх WebRTC AEC3 + NS.
 //! Модели активации остаются на своих исходных каналах.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use jarvis_dsp::echo::CaptureStats;
 
@@ -50,8 +50,70 @@ pub(super) fn voiced(pcm: &[i16]) -> bool {
     false
 }
 
+pub(super) fn bio_stop_confirmed(finalized: bool, since: Duration, quiet: Duration) -> bool {
+    // Older Live models may not signal the end of the transcription. A provisional
+    // "стоп" must not stop audio or close a turn while the user is still talking.
+    finalized || (since >= Duration::from_millis(250) && quiet >= Duration::from_millis(950))
+}
+
+/// PCM admission during audible playback. The cloud VAD gets a continuous stream of
+/// silence while the local detector decides. On confirmation resend only the bounded
+/// prefix (never PCM already sent to the cloud), including the quiet first consonant.
+#[derive(Default)]
+pub(super) struct PlaybackInputGate {
+    held: Vec<i16>,
+    open: bool,
+    recovery_left: usize,
+}
+
+pub(super) enum GatedInput<'a> {
+    Silence(usize),
+    Voice(&'a [i16]),
+}
+
+impl PlaybackInputGate {
+    pub(super) fn should_track(&mut self, echo: bool, candidate: bool, samples: usize) -> bool {
+        if echo {
+            self.recovery_left = RATE / 10;
+            return true;
+        }
+        // A syllable may straddle the playback tail. Give existing evidence at
+        // most 100 ms of clean input to confirm without losing its prefix.
+        if !self.open && !self.held.is_empty() && candidate && self.recovery_left > 0 {
+            self.recovery_left = self.recovery_left.saturating_sub(samples);
+            return true;
+        }
+        self.reset();
+        false
+    }
+
+    pub(super) fn feed<'a>(&'a mut self, clean: &'a [i16], confirmed: bool) -> GatedInput<'a> {
+        if self.open {
+            self.held.clear();
+            return GatedInput::Voice(clean);
+        }
+        let samples = clean.len();
+        let keep = DoubleTalkDetector::KEEP;
+        let clean = &clean[clean.len().saturating_sub(keep)..];
+        let discard = (self.held.len() + clean.len()).saturating_sub(keep);
+        self.held.drain(..discard);
+        self.held.extend_from_slice(clean);
+        if confirmed {
+            self.open = true;
+            GatedInput::Voice(&self.held)
+        } else {
+            GatedInput::Silence(samples)
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.held.clear();
+        self.open = false;
+        self.recovery_left = 0;
+    }
+}
+
 /// Детектор встречной речи (double-talk) на очищенном после AEC3+NS сигнале.
-/// Не режет поток во время пауз и работает только для мгновенного сброса хвоста ответа при перебивании.
 pub(super) struct DoubleTalkDetector {
     recent: Vec<i16>,
     frames: VecDeque<(usize, bool, bool)>,
@@ -97,8 +159,20 @@ impl DoubleTalkDetector {
         self.floor
     }
 
+    pub(super) fn has_candidate(&self) -> bool {
+        self.frames.iter().rev().take(3).any(|&(_, _, voiced)| voiced)
+    }
+
     /// Возвращает `true` один раз на фронте подтверждённой речи пользователя поверх ответа колонки.
     pub(super) fn observe(&mut self, clean: &[i16], human: bool, stats: CaptureStats) -> bool {
+        self.observe_inner(clean, human, stats, false)
+    }
+
+    pub(super) fn observe_playback(&mut self, clean: &[i16], human: bool, stats: CaptureStats) -> bool {
+        self.observe_inner(clean, human, stats, true)
+    }
+
+    fn observe_inner(&mut self, clean: &[i16], human: bool, stats: CaptureStats, guard_echo: bool) -> bool {
         if clean.is_empty() {
             return false;
         }
@@ -163,9 +237,12 @@ impl DoubleTalkDetector {
                 || strong_unvoiced
         } else {
             (voice >= 60 * ms && sound >= 80 * ms)
-                || (sound >= 100 * ms && clean_rms >= (self.floor * 4.5).max(260.0))
+                || (sound >= 100 * ms
+                    && clean_rms >= (self.floor * 4.5).max(260.0)
+                    && (!guard_echo || !stats.echo_active || (stats.converged && stats.erle_db >= 10.0)))
         };
-        if confirmed {
+        // Buffered evidence from earlier frames isn't a new onset on a quiet frame.
+        if confirmed && (!guard_echo || self.frames.back().is_some_and(|&(_, active, _)| active)) {
             self.triggered = true;
             self.triggers += 1;
             return true;
@@ -299,4 +376,86 @@ mod tests {
             det.floor()
         );
     }
+
+    #[test]
+    fn guarded_input_rejects_loud_unvoiced_residual_echo_at_low_erle() {
+        let mut detector = DoubleTalkDetector::default();
+        let mut gate = PlaybackInputGate::default();
+        let mut seed = 53u32;
+        let mut old = DoubleTalkDetector::default();
+        let mut old_cut = false;
+        for _ in 0..400 {
+            let frame = [(); RATE / 100].map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 20) as i16 - 2048
+            });
+            let stats = CaptureStats { erle_db: 2., ..converged_stats(6000., rms(&frame) as f32) };
+            old_cut |= old.observe(&frame, false, stats);
+            let confirm = detector.observe_playback(&frame, false, stats);
+            assert!(!confirm);
+            assert!(gate.should_track(true, detector.has_candidate(), frame.len()));
+            assert!(matches!(gate.feed(&frame, confirm), GatedInput::Silence(160)));
+        }
+        assert!(old_cut, "the previous RMS-only branch false-triggers");
+        assert!(!gate.should_track(false, detector.has_candidate(), 160));
+        assert!(gate.held.is_empty(), "old echo was never replayed");
+    }
+
+    #[test]
+    fn guarded_input_replays_quiet_prefix_on_confirmation_exactly_once() {
+        let mut detector = DoubleTalkDetector::default();
+        let mut gate = PlaybackInputGate::default();
+        let mut blocked_pcm = Vec::new();
+        let mut resumed = false;
+        for i in 0..16 {
+            // The first consonant falls below VAD; speech starts in the speaker tail.
+            let frame: Vec<i16> = (i * 160..(i + 1) * 160)
+                .map(|n| if i < 3 { (n % 39) as i16 - 19 } else { speech(n, 440.0) })
+                .collect();
+            let echo = i < 7;
+            let track = gate.should_track(echo, detector.has_candidate(), frame.len());
+            if !resumed {
+                assert!(track);
+                blocked_pcm.extend_from_slice(&frame);
+            }
+            if !track {
+                continue;
+            }
+            let stats = CaptureStats { echo_active: echo, ..converged_stats(650.0, rms(&frame) as f32) };
+            let confirm = detector.observe_playback(&frame, true, stats);
+            match gate.feed(&frame, confirm) {
+                GatedInput::Silence(n) => assert_eq!(n, frame.len()),
+                GatedInput::Voice(pcm) if !resumed => {
+                    assert!(confirm);
+                    assert_eq!(pcm, blocked_pcm);
+                    resumed = true;
+                }
+                GatedInput::Voice(pcm) => assert_eq!(pcm, frame),
+            }
+        }
+        assert!(resumed);
+        assert!(gate.held.is_empty());
+    }
+
+    #[test]
+    fn playback_gate_caps_lookback_and_discards_it_on_new_session_or_mute() {
+        let mut gate = PlaybackInputGate::default();
+        let long = (0..4000).map(|i| i as i16).collect::<Vec<_>>();
+        assert!(gate.should_track(true, false, long.len()));
+        assert!(matches!(gate.feed(&long, false), GatedInput::Silence(4000)));
+        assert_eq!(gate.held, long[160..]);
+        gate.reset();
+        assert!(matches!(gate.feed(&[100, 101], true), GatedInput::Voice([100, 101])));
+        assert!(matches!(gate.feed(&[102, 103], false), GatedInput::Voice([102, 103])));
+    }
+
+    #[test]
+    fn provisional_stop_does_not_interrupt_active_speech() {
+        let ms = Duration::from_millis;
+        assert!(!bio_stop_confirmed(false, ms(249), ms(1500)));
+        assert!(!bio_stop_confirmed(false, ms(300), ms(949)));
+        assert!(bio_stop_confirmed(false, ms(300), ms(950)));
+        assert!(bio_stop_confirmed(true, ms(0), ms(0)));
+    }
+
 }

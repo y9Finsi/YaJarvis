@@ -40,6 +40,10 @@ pub trait Session: Send + Sync {
     fn voice_barge_in(&self) -> bool {
         true
     }
+    /// Wait for local double-talk confirmation before exposing playback-time PCM to cloud VAD.
+    fn confirms_barge_in_before_cloud(&self) -> bool {
+        false
+    }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).

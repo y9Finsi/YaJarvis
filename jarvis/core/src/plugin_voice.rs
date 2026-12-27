@@ -236,6 +236,7 @@ impl PluginVoice {
         }
         let ok = res.is_ok();
         let _ = started.send(res);
+        let (mut input_sent, mut input_peak, mut saturated) = (0usize, 0u16, 0usize);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while ok && !self.cancelled.load(Ordering::SeqCst) && !self.journal.is_private() {
@@ -251,7 +252,13 @@ impl PluginVoice {
                 continue;
             }
             self.dialog.sent_audio(&pcm);
-            let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            input_sent += pcm.len();
+            let bytes: Vec<u8> = pcm.iter().flat_map(|v| {
+                let peak = v.unsigned_abs();
+                input_peak = input_peak.max(peak);
+                saturated += usize::from(peak >= 32760);
+                v.to_le_bytes()
+            }).collect();
             if let Err(e) = n.request("realtime.feed", json!({"id": self.id, "pcm": B64.encode(bytes)}), Duration::from_secs(3)).await {
                 log::info!("{}: realtime.feed: {e}", self.plugin);
                 self.fail(crate::voice_error::Stage::Stream, &e);
@@ -261,6 +268,10 @@ impl PluginVoice {
         self.out_tx.lock().unwrap().take();
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("realtime.close", json!({"id": self.id}), Duration::from_secs(1)).await;
+        if input_sent != 0 {
+            log::debug!("{}: PCM вход 16 кГц, {} мс, peak {}, около клиппинга {} из {} отсчётов",
+                self.plugin, input_sent / 16, input_peak, saturated, input_sent);
+        }
         let input_lost = self.input_overflow.load(Ordering::Relaxed);
         if input_lost > 0 {
             log::warn!("{}: входной буфер PCM переполнен, пропущено {} мс", self.plugin, input_lost / 16);
@@ -404,6 +415,9 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
 }
 
 impl Session for PluginVoice {
+    fn confirms_barge_in_before_cloud(&self) -> bool {
+        self.plugin == "gemini-live-bio"
+    }
     fn speech_onset(&self) {
         if self.cancelled.load(Ordering::SeqCst) || self.journal.is_private() {
             return;

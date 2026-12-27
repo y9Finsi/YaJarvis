@@ -1693,7 +1693,9 @@ impl Engine {
             .name("engine".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let (_, rx) = e.mic.subscribe(256);
+                let (_, rx, mic_losses) = e.mic.subscribe_tracked(256);
+                let mut last_mic_losses = 0;
+                let mut last_loss_report = None::<Instant>;
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut voice_proc: Option<VoiceProcessor> = None;
@@ -1702,6 +1704,8 @@ impl Engine {
                 let mut late: Vec<i16> = Vec::new();
                 let mut last_render_gen: u64 = 0;
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
+                let mut playback_input = voice_input::PlaybackInputGate::default();
+                let mut input_session: Option<std::sync::Weak<dyn Session>> = None;
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1713,6 +1717,16 @@ impl Engine {
                     log::info!("слово активации: при запуске голосовая активация выключена");
                 }
                 for raw in rx {
+                    let lost = mic_losses.load(Ordering::Acquire);
+                    if lost != last_mic_losses {
+                        if last_loss_report.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                            log::warn!("микрофон: пропуски в очереди движка (всего кадров: {lost})");
+                            last_loss_report = Some(Instant::now());
+                        }
+                        last_mic_losses = lost;
+                        playback_input.reset();
+                        let _ = double_talk.reset();
+                    }
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
                         det = replacement;
@@ -2007,6 +2021,21 @@ impl Engine {
                         }
                     }
                     let playback_active = muted_input || playing_voice;
+                    let confirm_before_cloud = live.as_ref().is_some_and(|s| s.confirms_barge_in_before_cloud());
+                    if confirm_before_cloud {
+                        if let Some(session) = live.as_ref() {
+                            if !input_session.as_ref().and_then(std::sync::Weak::upgrade)
+                                .is_some_and(|previous| same(&previous, session))
+                            {
+                                playback_input.reset();
+                                let _ = double_talk.reset();
+                                input_session = Some(Arc::downgrade(session));
+                            }
+                        }
+                    } else if input_session.take().is_some() {
+                        playback_input.reset();
+                        let _ = double_talk.reset();
+                    }
                     let barge_enabled = e.store.voice_barge_in()
                         && live.as_ref().is_some_and(|session| session.voice_barge_in());
                     let closing = live.as_ref().is_some_and(|session| {
@@ -2021,7 +2050,11 @@ impl Engine {
                     }
                     if let Some(v) = e.intonation.get() {
                         if live.is_some() && !mic_muted && playback_active && barge_enabled && !closing {
-                            v.feed_multi(&raw, multi.as_deref());
+                            if confirm_before_cloud {
+                                v.feed_multi(&clean, None);
+                            } else {
+                                v.feed_multi(&raw, multi.as_deref());
+                            }
                         } else {
                             v.idle();
                         }
@@ -2030,6 +2063,14 @@ impl Engine {
                         if !mic_muted && let Some(replay) = e.st.lock().unwrap().replay.as_mut() {
                             replay.push(&clean);
                         }
+                        let echo = muted_input || (confirm_before_cloud && proc_stats.echo_active);
+                        let guarded = confirm_before_cloud && !closing && !mic_muted && barge_enabled;
+                        let track = if guarded {
+                            playback_input.should_track(echo, double_talk.has_candidate(), clean.len())
+                        } else {
+                            playback_input.reset();
+                            false
+                        };
                         if mic_muted {
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
@@ -2042,25 +2083,39 @@ impl Engine {
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
-                            } else if hides_answer_echo(barge_enabled, muted_input) {
+                            } else if hides_answer_echo(barge_enabled, echo) {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
-                            } else if playback_active && barge_enabled {
-                                if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                            } else if track || (!confirm_before_cloud && playback_active && barge_enabled) {
+                                let human = e.human_speaking();
+                                let confirmed = if confirm_before_cloud {
+                                    double_talk.observe_playback(&clean, human, proc_stats)
+                                } else {
+                                    double_talk.observe(&clean, human, proc_stats)
+                                };
+                                if confirmed {
                                     log::info!(
                                         "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
                                         proc_stats.erle_db,
                                         proc_stats.delay_ms,
                                         proc_stats.in_rms,
                                         proc_stats.out_rms,
-                                        if e.human_speaking() { ", детектор речи" } else { "" }
+                                        if human { ", детектор речи" } else { "" }
                                     );
                                     live.dialog().confirmed_speech(Instant::now());
-                                    live.speech_onset();
+                                    if echo || !confirm_before_cloud {
+                                        live.speech_onset();
+                                    }
                                 }
-                                // The detector can interrupt playback, but waiting for it
-                                // must not erase the first consonant of a short command.
-                                feed_voice(&*live, &clean, boost_db);
+                                if confirm_before_cloud {
+                                    use voice_input::GatedInput;
+                                    match playback_input.feed(&clean, confirmed) {
+                                        GatedInput::Voice(pcm) => feed_voice(&*live, pcm, boost_db),
+                                        GatedInput::Silence(samples) => feed_silence(&*live, samples),
+                                    }
+                                } else {
+                                    feed_voice(&*live, &clean, boost_db);
+                                }
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
@@ -4685,8 +4740,9 @@ impl Engine {
                 close(&sess);
                 return None;
             }
-            let (id, text, since) = x.dialog().utterance();
-            if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
+            let turn = x.dialog().user_turn_snapshot();
+            let (id, text, since, finalized) = (turn.turn_id, turn.text, turn.since_last_user_chunk, turn.user_finalized);
+            if id != 0 && !text.is_empty() && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
                 if by_word && checked == 0 && fastcmd::norm_text(&wake_phrase) == "джарвис"
                     && fastcmd::wake_confusion(&text) {
@@ -4698,6 +4754,9 @@ impl Engine {
                     return None;
                 }
                 let is_stop = fastcmd::is_stop(&command);
+                let quiet_for = self.st.lock().unwrap().last_loud.map(|time| time.elapsed()).unwrap_or(Duration::MAX);
+                let stop_confirmed = !is_stop || !x.confirms_barge_in_before_cloud()
+                    || voice_input::bio_stop_confirmed(finalized, since, quiet_for);
                 let set_alarm_music = crate::music::is_set_current_track_as_alarm(&command);
                 let question = (!set_alarm_music)
                     .then(|| fastcmd::clarification(&command))
@@ -4716,7 +4775,7 @@ impl Engine {
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
-                        || (crate::led_scene::lamp_command(&command).is_some() && crate::led::lamp_available()) || is_stop
+                        || (crate::led_scene::lamp_command(&command).is_some() && crate::led::lamp_available()) || (is_stop && stop_confirmed)
                         || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
@@ -4735,10 +4794,10 @@ impl Engine {
                         pre_muted = false;
                     }
                 }
-                let quiet_for = self.st.lock().unwrap().last_loud.map(|time| time.elapsed()).unwrap_or(Duration::MAX);
-                let finalized = x.dialog().user_finalized();
                 let dictating = crate::multiroom::house::dictating(&command);
-                let settled = if dictating {
+                let settled = if !stop_confirmed {
+                    false
+                } else if dictating {
                     note_settled(finalized, since, quiet_for)
                 } else {
                     command_settled_ex(schedule, is_stop, finalized, since, quiet_for)

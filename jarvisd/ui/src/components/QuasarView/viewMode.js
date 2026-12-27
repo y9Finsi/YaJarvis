@@ -45,7 +45,6 @@ function readStoredModel() {
 
 export const uiView = writable(readStoredView());
 export const quasarModel = writable(readStoredModel());
-export const quasarReturn = writable(null);
 export const quasarResetSeq = writable(0);
 
 // URL override (?view=stock or ?view=quasar) for direct safe recovery to stock panel.
@@ -85,12 +84,4 @@ export function updateModelPrefs(patch) {
 
 export function requestModelReset() {
   quasarResetSeq.update((n) => n + 1);
-}
-
-export function saveQuasarReturn(info) {
-  quasarReturn.set(info ? { ...info, ts: Date.now() } : null);
-}
-
-export function clearQuasarReturn() {
-  quasarReturn.set(null);
 }

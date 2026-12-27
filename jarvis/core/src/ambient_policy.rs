@@ -722,7 +722,54 @@ impl FactStore {
             .is_some_and(|(_, last)| now_ms.saturating_sub(*last) < cooldown_ms)
     }
 
-    /// Отбирает до 3 разрешённых кандидатов для `ambient.decide` без утечки метаданных.
+    fn eligible_facts<'a>(
+        &'a self,
+        profile: &'a str,
+        audience: Audience,
+        now_ms: u64,
+        topic_cooldown_seconds: u64,
+    ) -> impl Iterator<Item = &'a ApprovedFact> {
+        let cooldown_ms = topic_cooldown_seconds.saturating_mul(SECOND_MS);
+        self.facts.iter().filter(move |fact| {
+            self.memory_enabled
+                && fact.approved
+                && !fact.revoked
+                && fact.profile == profile
+                && fact.expires_at_ms > now_ms
+                && fact.audience_scope.visible_to(audience)
+                && !self.topic_on_cooldown(&fact.topic, now_ms, cooldown_ms)
+                && fact.validate().is_ok()
+        })
+    }
+
+    pub(crate) fn has_visible_candidates(
+        &self,
+        profile: &str,
+        audience: Audience,
+        now_ms: u64,
+        topic_cooldown_seconds: u64,
+    ) -> bool {
+        self.eligible_facts(profile, audience, now_ms, topic_cooldown_seconds)
+            .next()
+            .is_some()
+    }
+
+    pub(crate) fn is_candidate_current(
+        &self,
+        candidate: &CandidateView,
+        profile: &str,
+        audience: Audience,
+        now_ms: u64,
+        topic_cooldown_seconds: u64,
+    ) -> bool {
+        self.eligible_facts(profile, audience, now_ms, topic_cooldown_seconds)
+            .any(|fact| {
+                fact.id == candidate.id && fact.topic == candidate.topic && fact.line == candidate.line
+            })
+    }
+
+    /// Select visible metadata only. For the pilot's actual request use the
+    /// contextual version below; this is also used by the policy's baseline fixtures.
     pub fn select_candidates(
         &self,
         profile: &str,
@@ -730,40 +777,67 @@ impl FactStore {
         now_ms: u64,
         topic_cooldown_seconds: u64,
     ) -> Vec<CandidateView> {
-        if !self.memory_enabled {
+        self.eligible_facts(profile, audience, now_ms, topic_cooldown_seconds)
+            .take(MAX_CANDIDATES)
+            .map(candidate_view)
+            .collect()
+    }
+
+    /// Filter authorization first, then rank *all* eligible facts locally.
+    /// A positive lexical match is required; unrelated facts are not sent as filler.
+    pub(crate) fn select_relevant_candidates(
+        &self,
+        profile: &str,
+        audience: Audience,
+        now_ms: u64,
+        topic_cooldown_seconds: u64,
+        recent_text: &str,
+    ) -> Vec<CandidateView> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut words = BTreeMap::new();
+        // Each line is a single recognized fragment. A word's most recent use
+        // wins; repetition of it never inflates its score.
+        for (index, fragment) in recent_text.lines().rev().enumerate() {
+            let recency = match index {
+                0 => 4,
+                1 => 2,
+                _ => 1,
+            };
+            for word in ambient_match_words(fragment) {
+                words.entry(word).or_insert(recency);
+            }
+        }
+        if words.is_empty() {
             return Vec::new();
         }
-        let cooldown_ms = topic_cooldown_seconds.saturating_mul(SECOND_MS);
-        let mut out = Vec::with_capacity(MAX_CANDIDATES);
-        for f in &self.facts {
-            if !f.approved || f.revoked {
+
+        let mut top: Vec<(u32, &ApprovedFact)> = Vec::with_capacity(MAX_CANDIDATES);
+        for fact in self.eligible_facts(profile, audience, now_ms, topic_cooldown_seconds) {
+            let matching = |text| {
+                ambient_match_words(text)
+                    .collect::<BTreeSet<_>>()
+                    .iter()
+                    .filter_map(|word| words.get(word))
+                    .copied()
+                    .sum::<u32>()
+            };
+            let score = 3 * matching(&fact.topic) + matching(&fact.line);
+            if score == 0 {
                 continue;
             }
-            if f.profile != profile {
-                continue;
-            }
-            if f.expires_at_ms <= now_ms {
-                continue;
-            }
-            if !f.audience_scope.visible_to(audience) {
-                continue;
-            }
-            if self.topic_on_cooldown(&f.topic, now_ms, cooldown_ms) {
-                continue;
-            }
-            if f.validate().is_err() {
-                continue;
-            }
-            out.push(CandidateView {
-                id: f.id.clone(),
-                topic: f.topic.clone(),
-                line: f.line.clone(),
+            // Stable ties are independent of approval/import order.
+            let index = top.partition_point(|(prior, previous)| {
+                *prior > score || (*prior == score && previous.id < fact.id)
             });
-            if out.len() >= MAX_CANDIDATES {
-                break;
+            if index < MAX_CANDIDATES {
+                if top.len() == MAX_CANDIDATES {
+                    top.pop();
+                }
+                top.insert(index, (score, fact));
             }
         }
-        out
+        top.into_iter().map(|(_, fact)| candidate_view(fact)).collect()
     }
 
     pub fn snapshot(&self) -> FactStoreSnapshot {
@@ -798,6 +872,49 @@ impl FactStore {
         self.facts.clear();
         self.topic_last_used_ms.clear();
     }
+}
+
+fn candidate_view(fact: &ApprovedFact) -> CandidateView {
+    CandidateView {
+        id: fact.id.clone(),
+        topic: fact.topic.clone(),
+        line: fact.line.clone(),
+    }
+}
+
+/// Unicode word boundaries, case/ё folding and a small set of common Russian
+/// inflections. Heuristics only: no aliases, embedding model or inference call.
+fn ambient_match_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter_map(|token| {
+        if token.chars().count() < 3 || !token.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        let word = token.to_lowercase().replace('ё', "е");
+        if matches!(
+            word.as_str(),
+            "это" | "этот" | "эта" | "эти" | "того" | "что" | "чтобы" | "как" | "где"
+                | "когда" | "так" | "или" | "уже" | "вот" | "про" | "для" | "есть" | "еще"
+                | "мне" | "тебе" | "нас" | "там" | "тут" | "надо" | "можно" | "они"
+                | "the" | "this" | "that" | "you" | "and" | "for" | "with" | "about" | "are"
+        ) {
+            return None;
+        }
+        if word.chars().all(|c| ('а'..='я').contains(&c)) {
+            const ENDINGS: &[&str] = &[
+                "иями", "ами", "ями", "ого", "ему", "ыми", "ими", "иях", "иям",
+                "ах", "ях", "ов", "ев", "ей", "ом", "ам", "ям", "ой", "ый", "ий", "ую",
+                "юю", "ая", "яя", "ое", "ее", "ые", "ие", "а", "я", "ы", "и", "у", "ю",
+                "е", "о",
+            ];
+            if let Some(stem) = ENDINGS.iter().find_map(|ending| {
+                word.strip_suffix(ending)
+                    .filter(|stem| stem.chars().count() >= 4)
+            }) {
+                return Some(stem.to_owned());
+            }
+        }
+        Some(word)
+    })
 }
 
 /// Кандидат для проводного контракта `ambient.decide` (только `id`, `topic`, `line`).

@@ -1090,6 +1090,17 @@ impl Inner {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub(crate) fn add_process_fixture(
+        &self, manifest: Manifest, tools: Vec<Value>, reply: Value,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(String, Value)> {
+        let (rt, requests) = process::Process::fixture(manifest.provides("music"), tools, reply);
+        self.inner.lock().unwrap().plugins.insert(manifest.id.clone(), Plugin {
+            manifest, dir: self.data_dir.clone(), rt: Some(Runtime::Process(rt)), err: String::new(),
+        });
+        requests
+    }
+
     pub async fn install_module(self:&Arc<Self>,id:&str)->Result<Manifest,String> {
         let raw=modules::archive(id)?;
         self.install(&raw,"core",true).await.map(|result| result.manifest)
@@ -1647,6 +1658,26 @@ impl Host {
 
     pub fn supports_realtime(&self, id: &str) -> bool {
         self.realtime_provider(id).is_ok()
+    }
+
+    /// Штатный публичный жребий для голосового диалога. Имя инструмента само по
+    /// себе не даёт доступ: проверяем источник, право, наличие и исполняем у
+    /// конкретного плагина (не через глобальный поиск имени).
+    pub(crate) fn realtime_public_dice(&self, realtime_id: &str) -> Option<Runtime> {
+        const ID: &str = "dice";
+        if realtime_id == ID {
+            return None;
+        }
+        let g = self.inner.lock().unwrap();
+        let p = g.plugins.get(ID)?;
+        let s = g.state.get(ID)?;
+        if !s.enabled || s.removed || !s.official || !s.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+            || p.manifest.kind != "lua" || !p.manifest.permissions.iter().any(|perm| perm == "tools")
+        {
+            return None;
+        }
+        let rt = p.rt.as_ref().filter(|rt| rt.running())?;
+        rt.tools().iter().any(|tool| tool["name"] == "random_number").then(|| rt.clone())
     }
 
     /// Установленные Realtime-провайдеры для выбора движка (и выключенные: профиль их помнит).

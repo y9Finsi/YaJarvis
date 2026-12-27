@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, icon, TELEGRAM_URL } from "#helpers/core.js";
-  import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
+  import { plCatalog, plHasUpdate, plLoad } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
   import { household } from "#state/house.js";
   import { S } from "#state/panelState.js";
@@ -45,9 +45,9 @@
     try {
       const core = await api("GET", "/api/update");
       if (!core?.check) return;
-      PL.data = await api("GET", "/api/plugins");
+      const inventory = await plLoad({ strict: true });
       await Promise.all([plCatalog(false, "official"), plCatalog(false, "community")]);
-      const fresh = (PL.data?.installed || []).filter(p => plHasUpdate(p)).map(p => ({
+      const fresh = inventory.installed.filter(p => plHasUpdate(p)).map(p => ({
         name: p.name || p.id, official: !!p.official, key: `${p.id}@${p.version}`,
       }));
       updates = {

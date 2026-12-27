@@ -1,4 +1,4 @@
-import { writable } from "svelte/store";
+import { derived, writable } from "svelte/store";
 
 // Group, label, deep link, icon and additional search terms. Keep pinned URLs stable.
 export const destinations = [
@@ -26,6 +26,14 @@ export const destinations = [
 
 // Вкладка каждого установленного плагина — в группе «Плагины», сразу под каталогом.
 export const pluginNav = writable([]);
+export const preferenceDestinations = derived(pluginNav, (entries) => {
+  const afterCatalog = destinations.findIndex((entry) => entry[2] === "/plugins") + 1;
+  return [...destinations.slice(0, afterCatalog), ...entries, ...destinations.slice(afterCatalog)];
+});
+
+export const visiblePreferences = (entries, training) =>
+  entries.filter((entry) => training || entry[2] !== "/training");
+
 let pluginEntries = [];
 pluginNav.subscribe((entries) => { pluginEntries = entries; });
 

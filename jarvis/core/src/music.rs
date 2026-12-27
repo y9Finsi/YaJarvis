@@ -867,6 +867,29 @@ impl Music {
         self.transport_with_source(host, None, op, args).await
     }
 
+    /// Общая голосовая сессия может управлять только уже выбранным плеером.
+    /// Не обрабатываем предложения, не ищем музыку, не возобновляем сохранённую
+    /// историю и не переключаемся на поставщика по умолчанию.
+    pub(crate) async fn realtime_public_transport(&self, host: &Host, realtime_id: &str, op: &str) -> bool {
+        if !matches!(op, "pause" | "resume" | "next" | "prev" | "stop") {
+            return false;
+        }
+        if self.phone.selected() && let Some(result) = self.phone_command(op).await {
+            return result.is_ok();
+        }
+        if self.use_alice() {
+            return self.alice_control(op, &Value::Null).await.is_ok();
+        }
+        let current = {
+            let state = self.state.lock().unwrap();
+            state.active && !state.proposal && !state.personal_search
+        };
+        let Some(id) = self.active_provider_id().filter(|id| current && id != realtime_id) else {
+            return false;
+        };
+        self.transport_with_source(host, Some(&id), op, Value::Null).await.is_ok()
+    }
+
     pub(crate) async fn phone_command(&self, op: &str) -> Option<Result<&'static str, String>> {
         if self.phone.selected() {
             match op {

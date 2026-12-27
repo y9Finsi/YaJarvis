@@ -1,13 +1,9 @@
 <script>
   import { onMount } from "svelte";
-  import { goto } from "$app/navigation";
   import { api, toast } from "#helpers/core.js";
-  import { pluginNav } from "#helpers/preferences.js";
-  import { PL, plCatItem, plHasUpdate, plIcon, plLoad, plState, plUpload } from "#state/plugins.js";
   import { speaker } from "#state/panelState.js";
   import QuasarCommitments from "./QuasarCommitments.svelte";
   import { hasCapability } from "./ambientApi.js";
-  import { saveQuasarReturn } from "./viewMode.js";
 
   let { children } = $props();
   let hasMac = $derived(hasCapability($speaker, "mac"));
@@ -16,11 +12,6 @@
   let scenariosError = $state("");
   let scenariosLoading = $state(true);
   let carousel = $state();
-  let fileInput = $state();
-  let installed = $state.raw([]);
-  let uploading = $state(false);
-  let addMenu = $state();
-
   async function loadScenarios() {
     scenariosLoading = true;
     scenariosError = "";
@@ -34,25 +25,11 @@
     }
   }
 
-  function syncInstalled() {
-    installed = Array.isArray(PL.data?.installed) ? [...PL.data.installed] : [];
-  }
-
-  onMount(() => {
-    void loadScenarios();
-    syncInstalled();
-    void plLoad().then(syncInstalled);
-    const unsub = pluginNav.subscribe(() => syncInstalled());
-    return unsub;
-  });
+  onMount(() => { void loadScenarios(); });
 
   function scrollCarousel(dir) {
     if (!carousel) return;
     carousel.scrollBy({ left: dir * 284, behavior: "smooth" });
-  }
-
-  function rememberHere() {
-    saveQuasarReturn({ tab: "ext", path: "/plugins", scrollY: window.scrollY });
   }
 
   async function runScenario(sc) {
@@ -73,35 +50,6 @@
     }
   }
 
-  async function onZipPicked(event) {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file || uploading) return;
-    if (addMenu) addMenu.open = false;
-    uploading = true;
-    try {
-      await plUpload(file, (plugin) => {
-        syncInstalled();
-        if (plugin?.id) {
-          rememberHere();
-          void goto("/plugins/" + encodeURIComponent(plugin.id));
-        }
-      });
-    } finally {
-      uploading = false;
-    }
-  }
-
-  function pluginStatus(p) {
-    const cat = plCatItem(p);
-    const st = plState(cat ? { ...cat, inst: p } : { ...p, inst: p });
-    return {
-      text: st.text,
-      cls: st.cls === "ok" ? "ok" : st.cls === "bad" ? "bad" : st.cls === "warn" ? "warn" : "",
-      hasUpdate: plHasUpdate(p, cat),
-    };
-  }
 </script>
 
 <div class="q-pane-inner">
@@ -109,7 +57,7 @@
     <div class="q-section-head">
       <h2 class="q-section-title">Сценарии</h2>
       <div class="q-section-actions">
-        <a class="q-btn" href="/home-assistant#scenarios" onclick={rememberHere}>Редактор сценариев</a>
+        <a class="q-btn" href="/home-assistant#scenarios">Редактор сценариев</a>
         <button class="q-icon-btn-sm" type="button" onclick={() => scrollCarousel(-1)} title="Предыдущие сценарии" aria-label="Предыдущие сценарии">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 12H5M12 19l-7-7 7-7" />
@@ -120,7 +68,7 @@
             <path d="M5 12h14M12 5l7 7-7 7" />
           </svg>
         </button>
-        <a class="q-icon-btn" href="/home-assistant?scenario=new#scenarios" onclick={rememberHere} title="Новый сценарий" aria-label="Новый сценарий">+</a>
+        <a class="q-icon-btn" href="/home-assistant?scenario=new#scenarios" title="Новый сценарий" aria-label="Новый сценарий">+</a>
       </div>
     </div>
 
@@ -134,13 +82,13 @@
     {:else if !scenarios.length}
       <div class="q-panel">
         <p class="q-muted">Сценариев пока нет. Создайте их в штатном редакторе сценариев и умного дома.</p>
-        <div><a class="q-btn" href="/home-assistant" onclick={rememberHere}>Открыть умный дом и сценарии</a></div>
+        <div><a class="q-btn" href="/home-assistant">Открыть умный дом и сценарии</a></div>
       </div>
     {:else}
       <div class="q-scenario-grid" bind:this={carousel}>
         {#each scenarios as sc (sc.id)}
           <article class="q-scenario-card" class:off={!sc.enabled}>
-            <h4><a href={`/home-assistant?scenario=${encodeURIComponent(sc.id)}#scenarios`} onclick={rememberHere}>{sc.name || "Сценарий"}</a></h4>
+            <h4><a href={`/home-assistant?scenario=${encodeURIComponent(sc.id)}#scenarios`}>{sc.name || "Сценарий"}</a></h4>
             <p>
               {sc.triggers?.length ? `Триггеров: ${sc.triggers.length}` : "Запуск вручную"}
               {sc.actions?.length ? ` · шагов: ${sc.actions.length}` : ""}
@@ -158,47 +106,8 @@
     <p class="q-muted">Студия нод и YAM относятся к старому Go-мосту (нет аналога в API YaJarvis).</p>
   </section>
 
-  <section class="q-section" aria-label="Плагины и инструменты">
-    <div class="q-section-head">
-      <h2 class="q-section-title">Плагины и инструменты</h2>
-      <details class="q-add-menu" bind:this={addMenu}>
-        <summary class="q-icon-btn" title="Добавить плагин" aria-label="Добавить плагин">+</summary>
-        <div class="q-add-menu-list">
-          <button type="button" onclick={() => { if (addMenu) addMenu.open = false; fileInput?.click(); }}>
-            {uploading ? "Устанавливаю…" : "Загрузить .zip"}
-          </button>
-          <a href="#q-catalog" onclick={() => { if (addMenu) addMenu.open = false; }}>Открыть каталог</a>
-        </div>
-      </details>
-      <input bind:this={fileInput} type="file" accept=".zip,application/zip" hidden onchange={onZipPicked} />
-    </div>
-
-    {#if installed.length}
-      <div class="q-grid-2">
-        {#each installed as p (p.id)}
-          {@const st = pluginStatus(p)}
-          <a
-            class="q-card-link"
-            class:off={!p.enabled}
-            href={"/plugins/" + encodeURIComponent(p.id)}
-            onclick={rememberHere}
-          >
-            <span class="q-card-link-ic">{@html plIcon(p.icon, p.id)}</span>
-            <span class="q-card-link-body">
-              <b>{p.name || p.id}</b>
-              <small>
-                {p.version ? `v${p.version} · ` : ""}{st.text}
-              </small>
-            </span>
-            {#if st.hasUpdate}<span class="q-badge warn">upd</span>{/if}
-          </a>
-        {/each}
-      </div>
-    {:else}
-      <div class="q-panel">
-        <p class="q-muted">Установленных плагинов пока нет. Выберите пакет в каталоге ниже или загрузите .zip.</p>
-      </div>
-    {/if}
+  <section class="q-section q-reused" id="q-catalog" aria-label="Плагины и инструменты">
+    {@render children?.()}
   </section>
 
   <QuasarCommitments />
@@ -231,7 +140,4 @@
     </div>
   </section>
 
-  <section class="q-section q-reused" id="q-catalog" aria-label="Каталог плагинов">
-    {@render children?.()}
-  </section>
 </div>

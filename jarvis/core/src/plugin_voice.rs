@@ -14,7 +14,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Condvar, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -54,17 +54,33 @@ fn parse_speaker_changed_audience(v: &Value) -> Option<crate::ambient_policy::Au
     }
 }
 
+/// Только встроенная публичная персона. Настройки prompt могут содержать имена,
+/// личные факты и пользовательские инструкции даже у пресетов `jarvis`/`bro`.
+pub(crate) fn public_instructions(prompt: &str, language: &str) -> String {
+    let persona = match prompt {
+        "bro" => crate::settings::BRO_PROMPT,
+        _ => crate::settings::DEFAULT_PROMPT,
+    };
+    let language = if language.is_empty() { "русском" } else { language };
+    format!(
+        "{persona}\n\nГовори на {language} языке. Веди обычный диалог, реагируй на прямое обращение. \
+Не считай распознавание голоса разрешением на личные данные или действия. \
+Не выдумывай личные данные, историю или результат инструмента. \
+Используй только предоставленные инструменты. При явной просьбе замолчать вызови end_conversation и не отвечай вслух."
+    )
+}
+
 pub struct Open {
     pub host: Arc<Host>,
     pub plugin: String,
     pub tools: Arc<Tools>,
     pub journal: Arc<Journal>,
+    pub music: Arc<crate::music::Music>,
     pub instructions: String,
     pub voice: String,
     pub model: String,
     pub language: String,
-    pub speaker: Option<crate::bio::Speaker>,
-    pub audience: crate::ambient_policy::Audience,
+    pub private_mode: bool,
 }
 
 pub struct PluginVoice {
@@ -73,6 +89,8 @@ pub struct PluginVoice {
     dialog: Dialog,
     rt: tokio::runtime::Handle,
     tools: Arc<Tools>,
+    journal: Arc<Journal>,
+    music: Arc<crate::music::Music>,
     pending: Mutex<Vec<i16>>,
     out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
@@ -83,7 +101,10 @@ pub struct PluginVoice {
     interrupted: AtomicBool,
     first_audio: AtomicBool,
     output_overflow: AtomicUsize,
-    audience: Mutex<crate::ambient_policy::Audience>,
+    // Admission follows the actual foreground session's advertised capabilities.
+    // Speaker events only report a safety downgrade to the room/ambient logic.
+    advertised_tools: Mutex<HashSet<String>>,
+    room_audience: Mutex<crate::ambient_policy::Audience>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -104,6 +125,8 @@ impl PluginVoice {
             dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model }),
             rt: rt.clone(),
             tools: o.tools.clone(),
+            journal: o.journal.clone(),
+            music: o.music.clone(),
             pending: Mutex::default(),
             out_tx: Mutex::new(Some(tx)),
             out_rx: Mutex::new(Some(rx)),
@@ -114,7 +137,8 @@ impl PluginVoice {
             interrupted: AtomicBool::new(false),
             first_audio: AtomicBool::new(false),
             output_overflow: AtomicUsize::new(0),
-            audience: Mutex::new(o.audience),
+            advertised_tools: Mutex::default(),
+            room_audience: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             last_failure: Mutex::new(None),
@@ -135,6 +159,11 @@ impl PluginVoice {
     }
 
     async fn run(self: Arc<Self>, o: Open, started: SyncSender<Result<(), String>>) {
+        // A third-party Realtime provider is not an audited W10 private route.
+        if o.private_mode || self.journal.is_private() {
+            let _ = started.send(Err("В приватном режиме сторонний Realtime недоступен".into()));
+            return self.finish();
+        }
         let n = match o.host.realtime_provider(&self.plugin) {
             Ok(n) => n,
             Err(e) => {
@@ -143,21 +172,16 @@ impl PluginVoice {
             }
         };
         *self.provider.lock().unwrap() = Some(n.clone());
+        let tools = self.tools.realtime_public_definitions(&self.plugin);
+        *self.advertised_tools.lock().unwrap() = tools.iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
-        let (context, tools) = self
-            .tools
-            .prepare_except_for_audience(Some(&self.plugin), o.audience)
-            .await;
-        let mut instructions =
-            crate::ambient_policy::filter_instructions_for_audience(&o.instructions, &context, o.audience);
-        if o.audience == crate::ambient_policy::Audience::OwnerOnly {
-            instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
-        }
         let open = n.request(
             "realtime.open",
             json!({
                 "id": self.id,
-                "instructions": instructions,
+                "instructions": o.instructions,
                 "voice": o.voice,
                 "model": o.model,
                 "language": o.language,
@@ -187,10 +211,13 @@ impl PluginVoice {
         let _ = started.send(res);
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while ok && !self.cancelled.load(Ordering::SeqCst) {
+        while ok && !self.cancelled.load(Ordering::SeqCst) && !self.journal.is_private() {
             tokio::select! {
                 _ = self.wake.notified() => continue,
                 _ = tick.tick() => {}
+            }
+            if self.cancelled.load(Ordering::SeqCst) || self.journal.is_private() {
+                break;
             }
             let pcm = take_mic(&mut self.pending.lock().unwrap(), FEED_MAX);
             if pcm.is_empty() {
@@ -241,7 +268,7 @@ fn session(plugin: &str, params: &Value) -> Option<Arc<PluginVoice>> {
     let id = params["id"].as_str()?;
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade)?;
     // Плагин видит только свои разговоры.
-    (s.plugin == plugin && !s.cancelled.load(Ordering::SeqCst)).then_some(s)
+    (s.plugin == plugin && !s.cancelled.load(Ordering::SeqCst) && !s.journal.is_private()).then_some(s)
 }
 
 /// `realtime.event {id, kind, value, final}` от плагина.
@@ -288,7 +315,7 @@ pub fn on_event(plugin: &str, p: Value) {
         "speaker_changed" => {
             if let Some(next) = parse_speaker_changed_audience(&p["value"]) {
                 let prev = {
-                    let mut g = s.audience.lock().unwrap();
+                    let mut g = s.room_audience.lock().unwrap();
                     let prev = *g;
                     *g = next;
                     prev
@@ -313,40 +340,36 @@ pub fn on_event(plugin: &str, p: Value) {
 pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let s = session(plugin, &p).ok_or("Разговор уже закрыт")?;
     let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?.to_string();
-    if !crate::ambient_policy::is_tool_allowed_for_audience(&name, *s.audience.lock().unwrap()) {
-        return Err("Инструмент недоступен для этой аудитории".into());
+    if !s.advertised_tools.lock().unwrap().contains(&name) || !s.tools.host.supports_realtime(plugin) {
+        return Err("Инструмент недоступен в этом разговоре".into());
     }
     let arguments = match &p["arguments"] {
         Value::String(raw) => raw.clone(),
         Value::Null => "{}".into(),
         other => other.to_string(),
     };
-    let limit = match name.as_str() {
-        "play_music" => 35,
-        "ask_gemini_agent" => 100,
-        _ => 15,
-    };
     s.dialog.note_tool_call();
     s.dialog.working(1);
-    let result = match s.tools.taken_by_speaker(&name, &arguments).await {
-        Some(reply) => reply,
-        None => match tokio::time::timeout(Duration::from_secs(limit), s.tools.call(&name, &arguments)).await {
-            Ok(result) => result,
-            Err(_) => {
-                if name == "play_music" {
-                    s.tools.cancel_loading_music().await;
-                }
-                "Инструмент не ответил вовремя".into()
-            }
-        },
-    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        s.tools.call_realtime_public(plugin, &name, &arguments, &s.music),
+    )
+    .await
+    .unwrap_or_else(|_| Err("Инструмент не ответил вовремя".into()));
     s.dialog.working(-1);
+    if s.cancelled.load(Ordering::SeqCst) || s.journal.is_private() {
+        return Err("Разговор уже закрыт".into());
+    }
+    let result = result?;
     log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));
     Ok(json!({"result": result}))
 }
 
 impl Session for PluginVoice {
     fn speech_onset(&self) {
+        if self.cancelled.load(Ordering::SeqCst) || self.journal.is_private() {
+            return;
+        }
         if self.first_audio.load(Ordering::Acquire) {
             self.interrupted.store(true, Ordering::Release);
             if let Some(n) = self.provider.lock().unwrap().clone() {
@@ -361,7 +384,9 @@ impl Session for PluginVoice {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
-        queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        if !self.cancelled.load(Ordering::SeqCst) && !self.journal.is_private() {
+            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -374,6 +399,9 @@ impl Session for PluginVoice {
         rx.recv_timeout(timeout).unwrap_or_else(|_| Err("Realtime-плагин не ответил вовремя".into()))
     }
     fn say(&self, text: &str) -> Result<(), String> {
+        if self.cancelled.load(Ordering::SeqCst) || self.journal.is_private() {
+            return Err("Разговор уже закрыт".into());
+        }
         let n = self.provider.lock().unwrap().clone().ok_or("Realtime-плагин не готов")?;
         let p = json!({"id": self.id, "text": text});
         self.rt.block_on(async move { n.request("realtime.say", p, Duration::from_secs(20)).await }).map(|_| ())

@@ -1,6 +1,7 @@
 <script>
   import { untrack } from "svelte";
   import { toast } from "#helpers/core.js";
+  import { ambientStopPending, stopAmbientFromPanel } from "#state/ambientControl.js";
   import { trackDraft } from "#helpers/drafts.js";
   import { acceptAmbientSetupState, reload, speaker } from "#state/panelState.js";
   import {
@@ -22,7 +23,6 @@
     saveAmbientFact,
     saveVoskLanEndpoint,
     sendAmbientFeedback,
-    stopAmbient,
   } from "./ambientApi.js";
 
   const dayMs = 86_400_000;
@@ -162,20 +162,9 @@
     }
   }
 
-  async function handleStop() {
-    if (!running || busy) return;
-    busy = true;
+  function handleStop() {
     consentAck = false;
-    try {
-      await stopAmbient(state);
-      await reload();
-      if (isAmbientActive($speaker)) toast("Ядро не подтвердило остановку фона", true);
-      else toast("Фоновый режим остановлен");
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      busy = false;
-    }
+    return stopAmbientFromPanel();
   }
 
   async function sendRating(rating) {
@@ -289,7 +278,7 @@
           {/if}
         </p>
         <div class="q-section-actions">
-          <button type="button" class="q-btn danger" disabled={busy} onclick={handleStop}>Остановить</button>
+          <button type="button" class="q-btn danger" disabled={busy || $ambientStopPending} onclick={handleStop}>Остановить</button>
         </div>
       {:else if sttOptions.length > 0}
         <div class="q-field-row">
@@ -310,7 +299,10 @@
           <input type="checkbox" bind:checked={consentAck} disabled={busy || !sttRoute || voskChanged || voskInvalid || !!voskSetupError} />
           <span>Все присутствующие уведомлены и согласны на временное распознавание новой речи выбранным STT.</span>
         </label>
-        <p class="q-muted">Используется один маршрут, без перебора провайдеров. После перезагрузки фон выключен.</p>
+        {#if silentPilot}
+          <p class="q-muted">Для локального решения используется недавний распознанный текст только в оперативной памяти (до 60 с). Он не записывается и не отправляется по сети.</p>
+        {/if}
+        <p class="q-muted">Используется один маршрут, без перебора провайдеров. При обнаруженной смене аудитории потребуется новое согласие. После перезагрузки фон выключен.</p>
         <div class="q-section-actions">
           <button type="button" class="q-btn primary"
             disabled={busy || voskChanged || voskInvalid || !!voskSetupError || !consentAck || !sttRoute || !Number.isInteger(ttlMinutes) || ttlMinutes < AMBIENT_MIN_TTL_MINUTES || ttlMinutes > AMBIENT_MAX_TTL_MINUTES}

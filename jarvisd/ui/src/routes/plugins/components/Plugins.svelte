@@ -4,6 +4,7 @@
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { bindConnections, closeConnectionDialog, connShowInline, getService } from "#state/connections.js";
+  import { pluginInventory, plLoad } from "#state/plugins.js";
   import { speaker } from "#state/panelState.js";
   import PluginWarning from "../../connections/[...openKey]/components/ConnectionDialog/PluginWarning.svelte";
   import Catalog from "./Catalog.svelte";
@@ -44,6 +45,13 @@
 {#if id}
   {#if plugin}
     <PluginPage {plugin} {services} panel={$speaker} />
+  {:else if $pluginInventory.loading || (!$pluginInventory.hasData && !$pluginInventory.error)}
+    <header class="ph"><h1>{id}</h1></header>
+    <p class="muted" role="status">Загружаю список плагинов…</p>
+  {:else if $pluginInventory.error}
+    <header class="ph"><h1>{id}</h1></header>
+    <p class="note bad" role="alert">Не удалось загрузить список плагинов: {$pluginInventory.error}</p>
+    <button class="btn" type="button" onclick={() => plLoad()}>Повторить</button>
   {:else if catalog}
     <header class="ph"><h1>{id}</h1></header>
     <p class="muted">Плагин не найден. Возможно, его удалили — загляните в <a class="lnk" href="/plugins">каталог</a>.</p>

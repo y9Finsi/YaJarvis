@@ -3,6 +3,8 @@
   import { page as route } from "$app/state";
 
   import { scrollThumb } from "#helpers/scrollThumb.js";
+  import AmbientStatus from "./AmbientStatus.svelte";
+  import PinButton from "./PinButton.svelte";
   import HouseCall from "./HouseCall.svelte";
   import QuickFind from "./QuickFind.svelte";
   import { onMount, setContext } from "svelte";
@@ -37,26 +39,27 @@
   });
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
-  import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
+  import { matches, preferenceDestinations, settingFor, visiblePreferences } from "#helpers/preferences.js";
   import { reveal } from "#helpers/reveal.js";
   import { findSettings } from "#helpers/settingsIndex.js";
-  import { plCatalog, plLoad, pluginUpdates } from "#state/plugins.js";
-  // каталог плагинов, затем вкладки установленных — сразу после него
-  let destinations = $derived.by(() => {
-    const at = staticDestinations.findIndex(d => d[2] === "/plugins") + 1;
-    return [...staticDestinations.slice(0, at), ...$pluginNav, ...staticDestinations.slice(at)];
-  });
+  import { pinnedSections, pinnedStockHref, loadPinnedSections } from "#state/pinnedSections.js";
+  import { plCatalog, plLoad, pluginUpdates, resetPluginInventory } from "#state/plugins.js";
+  let destinations = $derived(visiblePreferences($preferenceDestinations, sidebar?.training));
   let hasPluginUpdates = $derived($pluginUpdates.length > 0);
   let pluginsLoaded = false;
   $effect(() => {
     if (active && !pluginsLoaded) {
       pluginsLoaded = true;
       void plLoad().then((data) => {
+        if (!pluginsLoaded) return;
         void plCatalog(false);
         if ((data?.installed || []).some((p) => !p.official)) {
           void plCatalog(false, "community");
         }
       });
+    } else if (!active && pluginsLoaded) {
+      pluginsLoaded = false;
+      resetPluginInventory();
     }
   });
 
@@ -64,31 +67,17 @@
   let current=$derived(settingFor(route.url));
   let index=$derived(active && !desktop && route.url.pathname==="/speaker" && !route.url.hash);
   let selected=$derived(index ? "" : current?.[2]);
-  const pinKey="yajarvis.nav.pinned";
-  let pins=$state([]);
-  function togglePin(url){
-    pins=pins.includes(url)?pins.filter(p=>p!==url):[...pins,url];
-    try {localStorage.setItem(pinKey,JSON.stringify(pins))}
-    catch {toast("Браузер не сохранил меню",true)}
-  }
-  // Закреплённый раздел открывается не окном настроек, а обычной страницей основного окна
-  // (ссылка с ?pin): как Главная или Плеер, с пунктом в левом меню.
-  const pinHref=url=>url.replace(/(#.*)?$/,m=>"?pin"+m);
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
   let modal=$derived(active && desktop && !!current && !pinnedView);
-  let links=$derived(destinations.filter(([group,label,url,,keys]) =>
-    (sidebar?.training || url!=="/training") && matches(filter,group,label,keys)));
+  let links=$derived(destinations.filter(([group,label,,,keys]) => matches(filter,group,label,keys)));
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
   let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id)));
   onMount(()=>{
     applyInitialViewFromUrl();
-    try {
-      const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
-      if(Array.isArray(saved))pins=[...new Set(saved.filter(p=>typeof p==="string"))];
-    }catch{}
+    loadPinnedSections();
     const mq=matchMedia("(min-width:861px)");
     const refresh=()=>desktop=mq.matches;
     refresh();mq.addEventListener("change",refresh);
@@ -250,10 +239,10 @@
       <a href="/player" data-page="player" class:on={page === "player"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
       <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Умный дом</a>
       {#if desktop}
-        {#each pins as url (url)}
+        {#each $pinnedSections as url (url)}
           {@const entry=destinations.find(d=>d[2]===url)}
-          {#if entry && (url!=="/training"||sidebar?.training)}
-            <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
+          {#if entry}
+            <a href={pinnedStockHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
           {/if}
         {/each}
       {/if}
@@ -313,11 +302,7 @@
           <div class="pref-row" class:chosen={selected===url}>
             <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
             {#if desktop}
-            <button type="button" class="pin-section" aria-pressed={pins.includes(url)}
-              aria-label={(pins.includes(url)?"Убрать из меню — ":"Добавить в меню — ")+title}
-              title={pins.includes(url)?"Убрать из левого меню":"Добавить в левое меню"} onclick={()=>togglePin(url)}>
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5-3 1-4 5-.5 4-8-8 4-.5 5-4Z M9.5 14.5 3 21"/></svg>
-            </button>
+              <PinButton href={url} label={title} />
             {:else}{@html icon("right")}{/if}
           </div>
         {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
@@ -340,6 +325,7 @@
       aria-label={pinnedHere ? current[1] : undefined}
       use:scrollThumb={pinnedHere}
       use:observePills bind:this={panel}>
+      {#if active}<AmbientStatus />{/if}
       {#if index}
         <header class="ph"><h1>Настройки</h1></header>
         {@render preferences()}

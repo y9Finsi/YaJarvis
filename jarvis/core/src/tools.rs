@@ -464,19 +464,105 @@ impl Tools {
         (context, definitions)
     }
 
-    /// Версия для W2/W10: фильтрует инструменты и личный контекст по аудитории.
-    /// Для `Audience::OwnerOnly` поведение совпадает с `prepare_except`.
-    pub async fn prepare_except_for_audience(
-        &self,
-        skip_plugin: Option<&str>,
-        audience: crate::ambient_policy::Audience,
-    ) -> (String, Vec<Value>) {
-        if audience == crate::ambient_policy::Audience::OwnerOnly {
-            return self.prepare_except(skip_plugin).await;
+    // У обычного стороннего Realtime свой публичный набор, не фоновая политика.
+    // Никаких запросов к личным каталогам или схемам произвольных плагинов.
+    pub(crate) fn realtime_public_definitions(&self, realtime_id: &str) -> Vec<Value> {
+        let mut defs = vec![def("set_speaker_volume")];
+        if crate::hardware::has_battery() {
+            defs.push(def("get_battery_status"));
         }
-        // Do not fetch personal catalogs merely to discard them.
-        let definitions = self.definitions_except(skip_plugin).await;
-        (String::new(), crate::ambient_policy::filter_tools_for_audience(definitions, audience))
+        if self.has_voice_session() {
+            defs.push(def("end_conversation"));
+        }
+        if crate::led::lamp_available() {
+            defs.push(def("set_lamp"));
+        }
+        if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
+            defs.push(def("show_mood"));
+        }
+        let phone_controls = cfg!(unix) && self.store.with(|s| s.bt_mode != "source");
+        if phone_controls || self.host.music_providers().iter().any(|p| p.ready && p.id != realtime_id) {
+            defs.push(json!({"type": "function", "name": "music_control",
+                "description": "Управлять текущим воспроизведением только по прямой просьбе. Не подходит для поиска, истории, плейлистов, лайков или запроса названия трека.",
+                "parameters": {"type": "object", "properties": {
+                    "command": {"type": "string", "enum": ["pause", "resume", "next", "prev", "stop"]}
+                }, "required": ["command"], "additionalProperties": false}}));
+        }
+        if self.host.realtime_public_dice(realtime_id).is_some() {
+            defs.push(json!({"type": "function", "name": "random_number",
+                "description": "Выбрать случайное целое число в диапазоне, бросить кубик или монетку.",
+                "parameters": {"type": "object", "properties": {
+                    "min": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
+                    "max": {"type": "integer", "minimum": -1000000, "maximum": 1000000}
+                }, "required": ["min", "max"], "additionalProperties": false}}));
+        }
+        defs
+    }
+
+    pub(crate) async fn call_realtime_public(
+        &self,
+        realtime_id: &str,
+        name: &str,
+        args: &str,
+        music: &crate::music::Music,
+    ) -> Result<String, String> {
+        // Перепроверяем capability перед выполнением: плагин/оборудование/настройка
+        // c открытия сессии могли измениться.
+        if !self.realtime_public_definitions(realtime_id).iter().any(|d| d["name"] == name) {
+            return Err("Инструмент недоступен".into());
+        }
+        let a = serde_json::from_str::<Value>(args).map_err(|_| "Неверные аргументы инструмента")?;
+        let fields = a.as_object().ok_or("Аргументы инструмента должны быть объектом")?;
+        if name == "music_control" {
+            let op = match (fields.len(), a["command"].as_str()) {
+                (1, Some(op @ ("pause" | "resume" | "next" | "prev" | "stop"))) => op,
+                _ => return Err("Недоступная музыкальная команда".into()),
+            };
+            if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| {
+                let text = (c.user_turn)().text;
+                crate::multiroom::house::matches(&text) || crate::delayed::matches(&text, &self.store.now())
+            }) {
+                return Ok("Сейчас ничего не переключаю: эту команду обрабатывает колонка.".into());
+            }
+            // transport, а не control: нет query, account, status, respond, истории или рекомендаций.
+            return Ok(if music.realtime_public_transport(&self.host, realtime_id, op).await {
+                "Команда плеера выполнена.".into()
+            } else {
+                "Не удалось выполнить команду плеера.".into()
+            });
+        }
+        if name == "random_number" {
+            let bound = |key| fields.get(key).and_then(Value::as_i64)
+                .filter(|v| (-1_000_000..=1_000_000).contains(v));
+            let (Some(min), Some(max)) = (bound("min"), bound("max")) else {
+                return Err("Нужны целые min и max от −1000000 до 1000000".into());
+            };
+            if min > max || fields.len() != 2 {
+                return Err("Недопустимый диапазон".into());
+            }
+            let dice = self.host.realtime_public_dice(realtime_id).ok_or("Инструмент недоступен")?;
+            let number = dice.call_tool(name, &json!({"min":min,"max":max}).to_string()).await
+                .and_then(|reply| reply.trim().parse::<i64>().ok())
+                .filter(|n| (min..=max).contains(n));
+            return number.map(|n| n.to_string()).ok_or_else(|| "Плагин не вернул число".into());
+        }
+        if name == "get_battery_status" {
+            // Не допускаем fallback на одноимённый инструмент плагина.
+            return tokio::task::spawn_blocking(crate::hardware::battery_status).await
+                .map_err(|_| "Не удалось узнать заряд аккумулятора.".into());
+        }
+        if matches!(name, "set_speaker_volume" | "end_conversation" | "set_lamp" | "show_mood") {
+            if name == "set_lamp" && (fields.len() != 1
+                || !matches!(a["lamp"].as_str(), Some("night" | "lava" | "candle" | "off")))
+            {
+                return Err("Укажи допустимый режим лампы".into());
+            }
+            return Ok(match self.taken_by_speaker(name, args).await {
+                Some(reply) => reply,
+                None => self.call(name, args).await,
+            });
+        }
+        Err("Инструмент недоступен".into())
     }
 
     /// Запрос к плагину, который даёт возможность cap.

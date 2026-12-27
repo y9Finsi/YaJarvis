@@ -156,13 +156,7 @@
   line-height: 20px;
   white-space: nowrap;
 }
-.q-ambient-state {
-  max-width: min(27vw, 170px);
-  display: inline-block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-}
+.q-header-status {display:flex;align-items:center;justify-content:flex-end;min-width:0;gap:8px}
 .q-status.ok { color: var(--q-text-2); }
 .q-status.live { color: var(--q-accent); }
 .q-status.warn { color: var(--q-warn); }
@@ -611,7 +605,6 @@
 .q-card-link-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .q-card-link-body b { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .q-card-link-body small { font-size: 11px; color: var(--q-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.q-card-link.off { opacity: 0.6; }
 
 /* ---------- Spec cards ---------- */
 .q-spec-grid {
@@ -629,38 +622,6 @@
 .q-spec-card .sub { color: var(--q-muted); font-size: 11px; line-height: 16px; }
 
 /* ---------- Add menu ---------- */
-.q-add-menu { position: relative; }
-.q-add-menu summary { list-style: none; cursor: pointer; }
-.q-add-menu summary::-webkit-details-marker { display: none; }
-.q-add-menu-list {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 40;
-  min-width: 180px;
-  padding: 6px;
-  background: var(--q-card);
-  border: 1px solid var(--q-border-strong);
-  border-radius: 12px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.44);
-}
-.q-add-menu-list button,
-.q-add-menu-list a {
-  display: block;
-  width: 100%;
-  padding: 9px 12px;
-  color: var(--q-text-2);
-  background: transparent;
-  border: 0;
-  border-radius: 8px;
-  font-size: 13px;
-  text-align: left;
-  text-decoration: none;
-  cursor: pointer;
-}
-.q-add-menu-list button:hover,
-.q-add-menu-list a:hover { color: var(--q-text); background: var(--q-hover); }
-
 /* ---------- Sub-page back bar & color chips ---------- */
 .q-subbar {
   display: flex;
@@ -793,19 +754,8 @@
 .q-badge.bad { color: var(--q-bad); border-color: rgba(229, 72, 77, 0.35); }
 
 /* ---------- UI-2 / UI-3 capability-gated cards ---------- */
-.q-amb-stop {
-  min-height: 24px;
-  padding: 2px 9px;
-  border: 1px solid rgba(229, 72, 77, 0.45);
-  border-radius: 999px;
-  background: rgba(229, 72, 77, 0.14);
-  color: #ffb4b6;
-  font-size: 11px;
-  line-height: 16px;
-  cursor: pointer;
-}
-.q-amb-stop:hover { background: #b92d35; color: #fff; }
-.q-amb-stop:disabled { opacity: 0.5; cursor: not-allowed; }
+.q-pin-button[aria-pressed=true] {color:var(--q-accent);background:var(--q-accent-soft)}
+.q-pin-button[aria-pressed=true] svg {fill:currentColor}
 .q-field-row { display: flex; flex-direction: column; gap: 6px; }
 .q-field-row label { color: var(--q-text-2); font-size: 12px; line-height: 18px; }
 .q-input {
@@ -865,7 +815,25 @@
 .qview .choose .av { background: var(--q-elevated); width: 36px; height: 36px; display: grid; place-items: center; flex: none; border-radius: 50%; }
 .qview .assistant-sheet .create { font-weight: 500; justify-content: flex-start; padding-left: 4px; margin-top: 4px; }
 
-/* ---------- Responsive breakpoints matching bridge/cmd/quasar-web/static/style.css ---------- */
+/* ---------- Configurable Quasar dashboard ---------- */
+.q-home-layout {display:grid;justify-items:end;gap:8px}
+.q-home-layout > .q-panel {width:100%;min-width:0}
+.q-home-grid {display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:24px;min-width:0}
+.q-home-widget {min-width:0;max-width:100%}
+.q-home-widget.full {grid-column:1/-1}
+.q-widget-tools {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:8px;margin-bottom:8px;border:1px solid var(--q-border);border-radius:8px}
+.q-widget-tools .q-btn {padding-inline:9px}
+.q-home-layout .q-btn[aria-pressed=true], .q-widget-tools .q-btn[aria-pressed=true] {background:var(--q-accent-soft);color:var(--q-accent)}
+@media (min-width:681px) {
+  .q-home-grid[data-columns="2"] {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .q-home-grid[data-columns="2"] .q-home-widget:not(.full) .q-stat-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (min-width:960px) {
+  .qview-inner {width:min(1120px,calc(100% - 64px));max-width:none}
+  .q-pane-inner {width:100%}
+}
+
+/* ---------- Responsive breakpoints ---------- */
 @media (hover: none) and (pointer: coarse) {
   .q-model-view, .q-model-view:active {
     cursor: default;
@@ -878,7 +846,7 @@
   .q-header { height: 64px; margin-bottom: 32px; }
   .q-hero { height: 220px; margin-bottom: 32px; }
   .q-model-view { width: 232px; height: 220px; }
-  .q-nav { margin-bottom: 24px; justify-content: flex-start; }
+  .q-nav { margin-bottom: 24px; justify-content: safe center; }
   .q-nav-pill { height: 34px; padding: 0 12px; font-size: 13px; }
   .q-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .q-stat-card { height: 70px; padding: 10px; }
@@ -896,7 +864,14 @@
   .q-stat-card { min-height: 68px; height: auto; padding: 10px; border-radius: 10px; }
   .q-stat-value { font-size: 13px; }
   .q-stat-label { font-size: 11px; }
-  .q-nav-pill { height: 32px; padding: 0 10px; font-size: 12.5px; }
+  .q-header {gap:8px}
+  .q-brand {font-size:15px;line-height:18px}
+  .q-header-status {gap:6px}
+  .q-nav {height:auto;gap:4px;justify-content:safe center;padding-block:3px;scrollbar-width:thin}
+  .q-nav::-webkit-scrollbar {display:block;height:4px}
+  .q-nav-pill {position:relative;flex:1 0 74px;min-width:0;height:44px;padding:3px;flex-direction:column;gap:2px;font-size:clamp(10px,2.85vw,12px);line-height:15px}
+  .q-nav-pill svg {width:15px;height:15px}
+  .q-nav-dot {position:absolute;top:7px;left:calc(50% + 10px)}
 }
 
 @media (prefers-reduced-motion: reduce) {

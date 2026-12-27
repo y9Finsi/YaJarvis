@@ -1,0 +1,510 @@
+use super::*;
+use crate::ambient_policy::{AmbientSettings, ApprovedFact, Availability, FactScope, ReasonCode};
+
+const START_MS: u64 = 10_000;
+
+fn now(at: Instant, offset: u64) -> Now {
+    Now {
+        wall: START_MS + offset,
+        monotonic: at + Duration::from_millis(offset),
+    }
+}
+
+fn fact(id: &str, topic: &str, line: &str) -> ApprovedFact {
+    ApprovedFact {
+        id: id.into(),
+        topic: topic.into(),
+        line: line.into(),
+        profile: "test-owner".into(),
+        source_ref: "fixture-only".into(),
+        audience_scope: FactScope::Public,
+        approved: true,
+        expires_at_ms: START_MS + 120_000,
+        revoked: false,
+    }
+}
+
+fn start(policy: &mut AmbientPolicy, pilot: &mut Pilot, at: u64) -> Turn {
+    policy
+        .enable_grant(
+            EnableGrantRequest {
+                ttl_minutes: 1,
+                consent_ack: true,
+                stt_provider: RNNT_ID.into(),
+            },
+            at,
+        )
+        .unwrap();
+    let scope = ConsentScope {
+        grant_generation: policy.generation(),
+        observed_audience: policy.audience,
+    };
+    pilot.scope = Some(scope);
+    Turn {
+        scope,
+        generation: policy.generation(),
+        pause_ms: 1200,
+    }
+}
+
+fn setup() -> (Pilot, AmbientPolicy, Turn, Instant) {
+    let mut policy = AmbientPolicy::from_settings(&AmbientSettings::default(), "test-owner", true);
+    policy.availability = Availability::all_available();
+    let mut pilot = Pilot::default();
+    let turn = start(&mut policy, &mut pilot, START_MS);
+    (pilot, policy, turn, Instant::now())
+}
+
+fn recognized(
+    pilot: &mut Pilot,
+    policy: &mut AmbientPolicy,
+    turn: Turn,
+    at: Now,
+    text: &str,
+    pending: bool,
+) -> Option<PilotRequest> {
+    pilot.decide_request(
+        policy,
+        turn,
+        at,
+        SegmentTiming {
+            started_at: at.monotonic,
+            utterance_end: at.monotonic,
+        },
+        EphemeralText(text.into()),
+        pending,
+    )
+}
+
+#[test]
+fn multiple_fragments_rank_the_relevant_fourth_fact_before_truncating() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    for (id, topic, line) in [
+        ("a", "погода", "Сегодня ожидается дождь."),
+        ("b", "автомобиль", "После поездки проверьте колеса."),
+        ("c", "лес", "Поездка через заповедник."),
+        (
+            "d",
+            "велосипеды",
+            "Перед выездом проверьте давление в шинах.",
+        ),
+    ] {
+        policy.facts.approve(fact(id, topic, line)).unwrap();
+    }
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            turn,
+            now(at, 1000),
+            "Мы говорили о ВЕЛОСИПЕДАХ",
+            true
+        )
+        .is_none()
+    );
+    assert_eq!(policy.budget.decision_calls_today, 0); // New speech cancels RPC, not history.
+    let request = recognized(
+        &mut pilot,
+        &mut policy,
+        turn,
+        now(at, 4100),
+        "А поездка завтра?",
+        false,
+    )
+    .unwrap()
+    .0
+    .clone();
+    assert_eq!(
+        request.allowed_context.recent_text,
+        "Мы говорили о ВЕЛОСИПЕДАХ\nА поездка завтра?"
+    );
+    // The top ranked candidate comes from the earlier fragment and was approved fourth.
+    let ids: Vec<_> = request
+        .candidates
+        .iter()
+        .map(|candidate| candidate.id.as_str())
+        .collect();
+    assert_eq!(ids, ["d", "b", "c"]);
+    assert_eq!(request.audience, Audience::Unknown);
+    assert_eq!(
+        request.allowed_context.speaker_confidence,
+        SpeakerConfidence::UnknownGroup
+    );
+}
+
+#[test]
+fn candidates_are_public_current_approved_owned_and_not_on_cooldown() {
+    let (mut pilot, mut policy, _, at) = setup();
+    // Even recognized owner does not grant the ambient pilot any more visibility.
+    policy.set_audience(Audience::OwnerOnly);
+    let turn = start(&mut policy, &mut pilot, START_MS);
+    for scope in [FactScope::OwnerOnly, FactScope::Household] {
+        let mut private = fact(
+            &format!("private-{scope:?}"),
+            "велосипед",
+            "Велосипед, маршрут, мастерская.",
+        );
+        private.audience_scope = scope;
+        policy.facts.approve(private).unwrap();
+    }
+    let mut foreign = fact("foreign", "велосипед", "Велосипед, маршрут, мастерская.");
+    foreign.profile = "somebody-else".into();
+    policy.facts.approve(foreign).unwrap();
+    let mut expired = fact("expired", "велосипед", "Велосипед, маршрут, мастерская.");
+    expired.expires_at_ms = START_MS + 100;
+    policy.facts.approve(expired).unwrap();
+    let mut unapproved = fact("unapproved", "велосипед", "Велосипед, маршрут, мастерская.");
+    unapproved.approved = false;
+    policy.facts.approve(unapproved).unwrap();
+    policy
+        .facts
+        .approve(fact(
+            "revoked",
+            "велосипед",
+            "Велосипед, маршрут, мастерская.",
+        ))
+        .unwrap();
+    policy.revoke_fact("revoked");
+    let turn = Turn {
+        generation: policy.generation(),
+        ..turn
+    };
+    policy
+        .facts
+        .approve(fact(
+            "cooldown",
+            "маршрут",
+            "Велосипед, маршрут, мастерская.",
+        ))
+        .unwrap();
+    policy.facts.mark_topic_used("маршрут", START_MS);
+    for id in ["b-public", "a-public"] {
+        policy
+            .facts
+            .approve(fact(id, "велосипед", "Мастерская открывается по субботам."))
+            .unwrap();
+    }
+    let request = recognized(
+        &mut pilot,
+        &mut policy,
+        turn,
+        now(at, 100),
+        "Велосипед, маршрут, мастерская",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        request
+            .0
+            .candidates
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a-public", "b-public"]
+    );
+    let wire = serde_json::to_string(&request.0).unwrap();
+    for secret in [
+        "private",
+        "foreign",
+        "expired",
+        "unapproved",
+        "revoked",
+        "cooldown",
+        "fixture-only",
+    ] {
+        assert!(!wire.contains(secret));
+    }
+}
+
+#[test]
+fn no_public_candidates_or_consent_fail_closed_and_lexical_misses_do_not_call_rpc() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    let mut private = fact("private", "поездка", "Велосипед.");
+    private.audience_scope = FactScope::OwnerOnly;
+    policy.facts.approve(private).unwrap();
+    assert!(!pilot.synchronize(&mut policy, turn.scope, now(at, 100)));
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            turn,
+            now(at, 100),
+            "Первый велосипед",
+            false
+        )
+        .is_none()
+    );
+    assert!(pilot.speech.render(at, Duration::from_secs(40)).is_none());
+    policy
+        .facts
+        .approve(fact("public", "велосипед", "Велосипед готов."))
+        .unwrap();
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            turn,
+            now(at, 200),
+            "Где тут есть кофе",
+            false
+        )
+        .is_none()
+    );
+    policy.grant.consent_ack = false;
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            turn,
+            now(at, 300),
+            "Велосипед",
+            false
+        )
+        .is_none()
+    );
+    assert!(
+        pilot
+            .speech
+            .render(at + Duration::from_millis(300), Duration::from_secs(40))
+            .is_none()
+    );
+    assert_eq!(policy.budget.decision_calls_today, 0);
+}
+
+#[test]
+fn invalidation_wipes_window_and_never_reuses_already_recognized_speech() {
+    for reason in [
+        "revoke",
+        "audience",
+        "expiry",
+        "voice-stop",
+        "mute",
+        "memory-off",
+        "profile",
+        "dnd",
+    ] {
+        let (mut pilot, mut policy, turn, at) = setup();
+        policy
+            .facts
+            .approve(fact("public", "велосипед", "Велосипед готов."))
+            .unwrap();
+        assert!(
+            recognized(
+                &mut pilot,
+                &mut policy,
+                turn,
+                now(at, 100),
+                "Первый велосипед",
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            pilot
+                .speech
+                .render(at + Duration::from_millis(100), Duration::from_secs(40))
+                .is_some()
+        );
+        let mut second = now(at, 200);
+        match reason {
+            "revoke" => policy.stop_and_revoke(),
+            "audience" => {
+                policy.set_audience(Audience::Guest);
+            }
+            "expiry" => second.wall = START_MS + 60_000,
+            "voice-stop" => policy.on_voice_stop(),
+            "mute" => policy.set_muted(true),
+            "memory-off" => policy.set_memory_enabled(false),
+            "profile" => policy.set_profile("different-profile"),
+            "dnd" => policy.silencers.dnd = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            recognized(
+                &mut pilot,
+                &mut policy,
+                turn,
+                second,
+                "Второй велосипед",
+                false
+            )
+            .is_none(),
+            "{reason}"
+        );
+        assert!(
+            pilot
+                .speech
+                .render(second.monotonic, Duration::from_secs(40))
+                .is_none(),
+            "{reason}"
+        );
+        assert_eq!(policy.budget.decision_calls_today, 0, "{reason}");
+        if matches!(reason, "revoke" | "audience" | "expiry") {
+            assert!(pilot.scope.is_none(), "{reason}");
+        }
+    }
+}
+
+#[test]
+fn a_late_old_grant_cannot_read_or_clear_the_new_grant() {
+    let (mut pilot, mut policy, stale, at) = setup();
+    policy
+        .facts
+        .approve(fact("public", "велосипед", "Велосипед готов."))
+        .unwrap();
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            stale,
+            now(at, 100),
+            "Старый велосипед",
+            true
+        )
+        .is_none()
+    );
+    policy.stop_and_revoke();
+    let active = start(&mut policy, &mut pilot, START_MS + 200);
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            active,
+            now(at, 300),
+            "Первая новая фраза",
+            true
+        )
+        .is_none()
+    );
+    assert!(
+        recognized(
+            &mut pilot,
+            &mut policy,
+            stale,
+            now(at, 400),
+            "Поздний старый результат",
+            false
+        )
+        .is_none()
+    );
+    let request = recognized(
+        &mut pilot,
+        &mut policy,
+        active,
+        now(at, 500),
+        "Велосипед теперь готов",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        request.0.allowed_context.recent_text,
+        "Первая новая фраза\nВелосипед теперь готов"
+    );
+}
+
+#[test]
+fn old_future_and_foreign_generation_fragments_are_excluded_and_unicode_is_bounded() {
+    let mut window = SpeechWindow::default();
+    let start = Instant::now();
+    let ttl = Duration::from_secs(2);
+    let second = start + Duration::from_secs(1);
+    let boundary = start + ttl;
+    window.reconcile(7, start, ttl);
+    assert!(window.push(start, start, ttl, EphemeralText("старый".into())));
+    assert!(window.push(
+        second,
+        second,
+        ttl,
+        EphemeralText("новый\r\n кусок\0".into())
+    ));
+    window.reconcile(7, boundary, ttl);
+    let (rendered, remaining) = window.render(boundary, ttl).unwrap();
+    assert_eq!(rendered.0, "новый кусок");
+    assert_eq!(remaining, 1000);
+    assert!(!window.push(start, boundary, ttl, EphemeralText("просроченный".into())));
+    assert!(!window.push(
+        boundary + ttl,
+        boundary,
+        ttl,
+        EphemeralText("будущий".into())
+    ));
+    let too_large = "я".repeat(ambient_policy::MAX_RECENT_TEXT_CHARS + 1);
+    assert!(window.push(boundary, boundary, ttl, EphemeralText(too_large)));
+    let (rendered, _) = window.render(boundary, ttl).unwrap();
+    assert_eq!(
+        rendered.0.chars().count(),
+        ambient_policy::MAX_RECENT_TEXT_CHARS
+    );
+    assert!(rendered.0.chars().all(|c| c == 'я'));
+    window.reconcile(8, boundary, ttl);
+    assert!(window.render(boundary, ttl).is_none());
+    for _ in 0..32 {
+        assert!(window.push(boundary, boundary, ttl, EphemeralText("новая фраза".into())));
+    }
+    assert!(window.render(boundary, ttl).unwrap().0.0.lines().count() <= 12);
+    window.reconcile(8, boundary + ttl, ttl);
+    assert!(window.render(boundary + ttl, ttl).is_none());
+}
+
+#[test]
+fn decision_is_dry_run_only_and_expired_or_invalid_replies_are_skipped() {
+    let (mut pilot, mut policy, turn, at) = setup();
+    let mut public = fact("public", "велосипед", "Велосипед готов.");
+    public.expires_at_ms = START_MS + 500;
+    policy.facts.approve(public).unwrap();
+    let request = recognized(
+        &mut pilot,
+        &mut policy,
+        turn,
+        now(at, 100),
+        "Велосипед готов?",
+        false,
+    )
+    .unwrap();
+    let response = json!({
+        "schema_version": ambient_policy::SCHEMA_VERSION,
+        "generation": turn.generation,
+        "request_id": request.0.request_id,
+        "decision": "comment",
+        "candidate_id": "public",
+        "reason_code": "candidate_selected"
+    });
+    let good = ambient_policy::validate_decision_response(
+        &request.0,
+        Some(&response.to_string()),
+        turn.generation,
+        START_MS + 110,
+        START_MS + 1000,
+    );
+    assert!(good.accepted);
+    record_silent_decision(&mut policy, &request.0, good.clone(), START_MS + 500);
+    assert_eq!(policy.budget.would_comment_today, 0);
+    let mut bad = response;
+    bad["tool_calls"] = json!([{"name":"example"}]);
+    let bad = ambient_policy::validate_decision_response(
+        &request.0,
+        Some(&bad.to_string()),
+        turn.generation,
+        START_MS + 120,
+        START_MS + 1000,
+    );
+    assert_eq!(bad.reason_code, ReasonCode::MalformedReply);
+    record_silent_decision(&mut policy, &request.0, bad, START_MS + 120);
+    record_silent_decision(&mut policy, &request.0, good, START_MS + 130);
+    assert_eq!(policy.budget.decision_calls_today, 1);
+    assert_eq!(policy.budget.would_comment_today, 1);
+    assert_eq!(policy.budget.skipped_today, 2);
+    assert_eq!(policy.budget.comments_completed_today, 0);
+    assert!(policy.budget.recent_comment_timestamps_ms.is_empty());
+    assert!(policy.continuation().is_none());
+    assert!(
+        !policy
+            .evaluate_gate(GateStage::RunTool, START_MS + 130)
+            .allowed
+    );
+    assert!(
+        !serde_json::to_string(&policy.status_snapshot(START_MS + 130))
+            .unwrap()
+            .contains("Велосипед")
+    );
+}

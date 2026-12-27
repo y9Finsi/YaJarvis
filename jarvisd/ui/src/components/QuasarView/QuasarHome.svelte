@@ -1,9 +1,10 @@
 <script>
   import { onMount } from "svelte";
-  import { api, icon } from "#helpers/core.js";
-  import { PL, plCatalog, plHasUpdate } from "#state/plugins.js";
+  import { api, icon, toast } from "#helpers/core.js";
+  import { plCatalog, plHasUpdate, plLoad } from "#state/plugins.js";
   import { getPanel } from "#state/panelContext.js";
   import { S, speaker } from "#state/panelState.js";
+  import { HOME_WIDGETS, moveHomeWidget, normalizeHomeLayout, readHomeLayout, writeHomeLayout } from "./homeLayout.js";
   import QuasarStats from "./QuasarStats.svelte";
   import { filterNeutralEvents, hasCapability } from "./ambientApi.js";
   import HomeChat from "../../routes/components/HomeChat/HomeChat.svelte";
@@ -28,9 +29,9 @@
     try {
       const core = await api("GET", "/api/update");
       if (!core?.check) return;
-      PL.data = await api("GET", "/api/plugins");
+      const inventory = await plLoad({ strict: true });
       await Promise.all([plCatalog(false, "official"), plCatalog(false, "community")]);
-      const fresh = (PL.data?.installed || []).filter((p) => plHasUpdate(p)).map((p) => ({
+      const fresh = inventory.installed.filter((p) => plHasUpdate(p)).map((p) => ({
         name: p.name || p.id, official: !!p.official, key: `${p.id}@${p.version}`,
       }));
       updates = {
@@ -63,7 +64,28 @@
     return filterNeutralEvents($speaker?.events, audience);
   });
 
+  let layout = $state.raw(normalizeHomeLayout());
+  let editing = $state(false);
+  let ordered = $derived(layout.order.filter((id) =>
+    (id !== "events" || neutralEvents.length) && (id !== "updates" || showUpdates)));
+
+  function setLayout(next) {
+    layout = next;
+    try { writeHomeLayout(next, localStorage); }
+    catch { toast("Браузер не сохранил раскладку", true); }
+  }
+
+  function move(id, step) {
+    setLayout(moveHomeWidget(layout, id, ordered[ordered.indexOf(id) + step]));
+  }
+
+  function toggleWidth(id) {
+    setLayout({ ...layout, full: layout.full.includes(id)
+      ? layout.full.filter((entry) => entry !== id) : [...layout.full, id] });
+  }
+
   onMount(() => {
+    try { layout = readHomeLayout(localStorage); } catch { /* keep defaults */ }
     void loadUpdates();
     return onPoll(() => {
       overview = readOverview(S);
@@ -86,8 +108,7 @@
   }
 </script>
 
-<QuasarStats />
-
+{#snippet chatWidget()}
 <section class="q-section" aria-label="Общение">
   <div class="q-section-head">
     <h2 class="q-section-title">Общение</h2>
@@ -108,8 +129,9 @@
     <HomeChat {poll} {overview} bind:this={chat} />
   </div>
 </section>
+{/snippet}
 
-{#if neutralEvents.length}
+{#snippet eventsWidget()}
   <section class="q-section" aria-label="Сводка событий">
     <h2 class="q-section-title">События</h2>
     <div class="q-panel">
@@ -123,16 +145,9 @@
       </div>
     </div>
   </section>
-{/if}
+{/snippet}
 
-<div class="q-home-extra" aria-label="Плеер, расписание и диагностика">
-  <HomePlayer />
-  <HomeSchedule bind:this={schedule} />
-  <HomeMetrics bind:this={metrics} />
-  <HomeLogs bind:this={logs} />
-</div>
-
-{#if showUpdates}
+{#snippet updatesWidget()}
   <aside class="q-panel" id="update-notice" aria-label="Доступны обновления">
     <div class="q-section-head">
       <b class="q-section-title">Вышли обновления</b>
@@ -156,4 +171,45 @@
       {/if}
     </div>
   </aside>
-{/if}
+{/snippet}
+
+<div class="q-home-layout">
+  <button type="button" class="q-btn" aria-expanded={editing} onclick={() => editing = !editing}>
+    {editing ? "Готово" : "Настроить сетку"}
+  </button>
+  {#if editing}
+    <div class="q-panel">
+      <div class="q-section-actions" role="group" aria-label="Количество колонок">
+        <button type="button" class="q-btn" aria-pressed={layout.columns === 1} onclick={() => setLayout({ ...layout, columns: 1 })}>1 колонка</button>
+        <button type="button" class="q-btn" aria-pressed={layout.columns === 2} onclick={() => setLayout({ ...layout, columns: 2 })}>2 колонки</button>
+        <button type="button" class="q-btn" onclick={() => setLayout(normalizeHomeLayout())}>Сбросить сетку</button>
+      </div>
+      <p class="q-muted">Стрелки меняют порядок виджетов. В режиме двух колонок широкий виджет занимает весь ряд; на узком экране виджеты всегда в одну колонку.</p>
+    </div>
+  {/if}
+</div>
+
+<div class="q-home-grid" data-columns={layout.columns}>
+  {#each ordered as id, i (id)}
+    <div class="q-home-widget" data-widget={id} class:full={layout.full.includes(id)}>
+      {#if editing}
+        <div class="q-widget-tools" role="group" aria-label={"Раскладка: " + HOME_WIDGETS[id]}>
+          <span>{HOME_WIDGETS[id]}</span>
+          <div class="q-section-actions">
+            <button type="button" class="q-btn" aria-label={"Переместить раньше: " + HOME_WIDGETS[id]} disabled={i === 0} onclick={() => move(id, -1)}>↑</button>
+            <button type="button" class="q-btn" aria-label={"Переместить позже: " + HOME_WIDGETS[id]} disabled={i === ordered.length - 1} onclick={() => move(id, 1)}>↓</button>
+            <button type="button" class="q-btn" aria-pressed={layout.full.includes(id)} disabled={layout.columns === 1} onclick={() => toggleWidth(id)}>На весь ряд</button>
+          </div>
+        </div>
+      {/if}
+      {#if id === "stats"}<QuasarStats />
+      {:else if id === "chat"}{@render chatWidget()}
+      {:else if id === "events"}{@render eventsWidget()}
+      {:else if id === "player"}<div class="q-home-extra"><HomePlayer /></div>
+      {:else if id === "schedule"}<div class="q-home-extra"><HomeSchedule bind:this={schedule} /></div>
+      {:else if id === "metrics"}<div class="q-home-extra"><HomeMetrics bind:this={metrics} /></div>
+      {:else if id === "logs"}<div class="q-home-extra"><HomeLogs bind:this={logs} /></div>
+      {:else if id === "updates"}{@render updatesWidget()}{/if}
+    </div>
+  {/each}
+</div>

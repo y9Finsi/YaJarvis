@@ -1,10 +1,14 @@
 <script>
   import { onMount, setContext, tick } from "svelte";
   import { beforeNavigate, goto } from "$app/navigation";
+  import { SvelteMap } from "svelte/reactivity";
   import { page as route } from "$app/state";
   import { api, icon, toast } from "#helpers/core.js";
+  import AmbientStatus from "#components/Shell/AmbientStatus.svelte";
+  import PinButton from "#components/Shell/PinButton.svelte";
+  import { preferenceDestinations, visiblePreferences } from "#helpers/preferences.js";
   import { profilePath } from "#helpers/paths.js";
-  import { reload, speaker } from "#state/panelState.js";
+  import { reload } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
   import LiteModel from "./LiteModel.svelte";
   import QuasarHome from "./QuasarHome.svelte";
@@ -12,8 +16,7 @@
   import QuasarSettings from "./QuasarSettings.svelte";
   import QuasarAmbientCard from "./QuasarAmbientCard.svelte";
   import QuasarPersonaPrivate from "./QuasarPersonaPrivate.svelte";
-  import { ambientStateLabel, isAmbientActive, stopAmbient } from "./ambientApi.js";
-  import { clearQuasarReturn, quasarReturn, saveQuasarReturn, setUiView } from "./viewMode.js";
+  import { setUiView } from "./viewMode.js";
   import "./quasar.css";
 
   let { logout, sidebar, orb, navigation, children } = $props();
@@ -25,24 +28,18 @@
   let hasPluginUpdates = $derived($pluginUpdates.length > 0);
   let chooser = $state();
   let switching = $state(false);
-  let stoppingAmbient = $state(false);
   let navEl = $state();
-  let ambientActive = $derived(isAmbientActive($speaker));
+  let viewEl = $state();
+  const returns = new SvelteMap();
+  let returning = false;
 
-  async function stopAmbientNow() {
-    if (!ambientActive || stoppingAmbient) return;
-    stoppingAmbient = true;
-    try {
-      await stopAmbient($speaker);
-      await reload();
-      if (isAmbientActive($speaker)) toast("Ядро не подтвердило остановку фона", true);
-      else toast("Фоновый режим остановлен");
-    } catch (err) {
-      toast(err.message, true);
-    } finally {
-      stoppingAmbient = false;
-    }
+  function hrefFor(url) {
+    return url.pathname + url.search + url.hash;
   }
+
+  let href = $derived(hrefFor(route.url));
+  let pinnable = $derived(visiblePreferences($preferenceDestinations, sidebar?.training)
+    .find((entry) => entry[2] === route.url.pathname + route.url.hash));
 
   setContext("openAssistantPicker", () => chooser?.showModal());
 
@@ -90,56 +87,76 @@
   );
 
   let backTarget = $derived.by(() => {
-    const ret = $quasarReturn;
-    if (ret?.tab === activeTab && ret.path !== route.url.pathname) {
-      return {
-        href: ret.path,
-        scrollY: ret.scrollY || 0,
-        label:
-          ret.tab === "ext" ? "Расширения"
-          : ret.tab === "ai" ? "Настройка ИИ"
-          : ret.tab === "home" ? "Главная"
-          : "Настройки",
-      };
-    }
+    const saved = returns.get(href);
+    if (saved && saved.href !== href) return saved;
     if (activeTab === "ext") return { href: "/plugins", scrollY: 0, label: "Расширения" };
     if (activeTab === "ai") return { href: profilePath(activeProfileId), scrollY: 0, label: "Настройка ИИ" };
     return { href: "/speaker", scrollY: 0, label: "Настройки" };
   });
 
   async function returnBack(event) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    if (returning) return;
     const target = backTarget;
-    await goto(target.href);
-    await tick();
-    if (route.url.pathname + route.url.search + route.url.hash !== target.href) return;
-    clearQuasarReturn();
-    if (target.scrollY > 0) window.scrollTo({ top: target.scrollY, behavior: "instant" });
+    const source = href;
+    returning = true;
+    try {
+      await goto(target.href, { noScroll: true });
+      await tick();
+      if (href !== target.href) return;
+      returns.delete(source);
+      window.scrollTo({ top: target.scrollY, behavior: "instant" });
+    } catch (error) {
+      if (href !== source) toast(error.message, true);
+    } finally {
+      returning = false;
+    }
   }
 
-  // Catalog and shared profile links use their stock components. Remember the
-  // tab's offset even for those links, without reimplementing plugin routing.
-  beforeNavigate(({ from, to }) => {
-    if (!from || !to || from.url.pathname === to.url.pathname && from.url.hash === to.url.hash) return;
-    if (isTabExtLanding && (to.url.pathname.startsWith("/plugins/") || to.url.pathname === "/home-assistant")) {
-      saveQuasarReturn({ tab: "ext", path: "/plugins", scrollY: window.scrollY });
-    } else if (isTabSettingsLanding && to.url.pathname !== "/") {
-      saveQuasarReturn({ tab: "settings", path: "/speaker", scrollY: window.scrollY });
-    } else if (from.url.pathname === profilePath(activeProfileId) &&
-      ["/connections", "/characters", "/memory"].some(path => to.url.pathname === path || to.url.pathname.startsWith(path + "/"))) {
-      saveQuasarReturn({ tab: "ai", path: from.url.pathname, scrollY: window.scrollY });
-    }
+  beforeNavigate(({ from, to, type, complete }) => {
+    if (returning || type === "popstate" || !from || !to?.route.id || from.url.origin !== to.url.origin) return;
+    const origin = hrefFor(from.url), destination = hrefFor(to.url);
+    if (origin === destination || tabDefs.some((t) => t.href === to.url.pathname && !to.url.hash)) return;
+    const label = $preferenceDestinations.find((entry) => entry[2] === from.url.pathname + from.url.hash)?.[1]
+      || tabDefs.find((tab) => tab.id === activeTab)?.label;
+    const scrollY = window.scrollY;
+    void complete.then(() => {
+      if (href !== destination) return;
+      // Keep offsets scoped to the exact destination, including query and hash.
+      returns.set(destination, { href: origin, label, scrollY });
+      if (returns.size > 64) returns.delete(returns.keys().next().value);
+    }).catch(() => { /* navigation cancelled */ });
   });
 
-  // Keep active tab pill scrolled into view on mobile viewports.
+  // SvelteKit's native same-path hash links skip beforeNavigate. Use regular
+  // navigation for those links as well, so they respect drafts and undo offsets.
+  onMount(() => {
+    const container = viewEl;
+    function navigateHash(event) {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target.closest?.("a[href]");
+      if (!link || link.hasAttribute("download") || link.target && link.target !== "_self") return;
+      const url = new URL(link.href);
+      const current = route.url;
+      if (url.origin !== current.origin || url.pathname !== current.pathname ||
+          url.search !== current.search || !url.hash || url.hash === current.hash) return;
+      event.preventDefault();
+      void goto(hrefFor(url)).catch(() => { /* draft guard cancelled navigation */ });
+    }
+    container?.addEventListener("click", navigateHash);
+    return () => container?.removeEventListener("click", navigateHash);
+  });
+
   $effect(() => {
     const current = activeTab;
-    void tick().then(() => {
-      navEl?.querySelector(`[data-qtab="${current}"]`)?.scrollIntoView({
-        block: "nearest",
-        inline: "nearest",
-      });
-    });
+    const nav = navEl;
+    const pill = nav?.querySelector(`[data-qtab="${current}"]`);
+    if (!pill) return;
+    const viewport = nav.getBoundingClientRect();
+    const item = pill.getBoundingClientRect();
+    if (item.left < viewport.left) nav.scrollLeft += item.left - viewport.left;
+    if (item.right > viewport.right) nav.scrollLeft += item.right - viewport.right;
   });
 
   async function activateProfile(id) {
@@ -159,10 +176,6 @@
     }
   }
 
-  onMount(() => {
-    // Clear stale return pointer when user lands directly on a tab root.
-    if (isTabHome || isTabExtLanding || isTabSettingsLanding) clearQuasarReturn();
-  });
 </script>
 
 <div class="qview" data-qview="quasar">
@@ -171,14 +184,9 @@
       <a class="q-brand" href="/">
         <span>Яндекс Станция</span>
       </a>
-      <div class={["q-status", statusMeta.cls]} role="status" aria-live="polite" title={orb?.text || statusMeta.text}>
-        {#if ambientActive}
-          <span class="q-badge q-ambient-state" title={ambientStateLabel($speaker?.ambient)} class:ok={$speaker?.ambient?.state === "active"} class:warn={$speaker?.ambient?.state === "paused"}>{ambientStateLabel($speaker?.ambient)}</span>
-          <button type="button" class="q-amb-stop" disabled={stoppingAmbient} onclick={stopAmbientNow} aria-label="Остановить фоновое участие">
-            Стоп
-          </button>
-        {/if}
-        <span>{statusMeta.text}</span>
+      <div class="q-header-status">
+        <AmbientStatus variant="quasar" />
+        <div class={["q-status", statusMeta.cls]} role="status" title={orb?.text || statusMeta.text}>{statusMeta.text}</div>
       </div>
     </header>
 
@@ -210,7 +218,16 @@
       {/each}
     </nav>
 
-    <main class="q-main" id="view" data-route={navKey} tabindex="-1">
+    {#snippet subbar()}
+      {#if showBackBar || pinnable}
+        <div class="q-subbar">
+          {#if showBackBar}<a class="q-btn" href={backTarget.href} onclick={returnBack}>← {backTarget.label}</a>{/if}
+          {#if pinnable}<PinButton variant="quasar" href={pinnable[2]} label={pinnable[1]} />{/if}
+        </div>
+      {/if}
+    {/snippet}
+
+    <main bind:this={viewEl} class="q-main" id="view" data-route={navKey} tabindex="-1">
       <svelte:boundary>
         {#if isTabHome}
           <QuasarHome />
@@ -236,11 +253,7 @@
                 <a class="q-chip" class:active={route.url.pathname === "/characters"} href="/characters">Характеры</a>
                 <a class="q-chip" class:active={route.url.pathname === "/memory"} href="/memory">Память</a>
               </div>
-              {#if showBackBar}
-                <div class="q-subbar">
-                  <a class="q-btn" href={backTarget.href} onclick={returnBack}>← {backTarget.label}</a>
-                </div>
-              {/if}
+              {@render subbar()}
             </section>
             <div class="q-reused">
               {@render children?.()}
@@ -253,11 +266,7 @@
           </div>
         {:else}
           <div class="q-pane-inner">
-            {#if showBackBar}
-              <div class="q-subbar">
-                <a class="q-btn" href={backTarget.href} onclick={returnBack}>← {backTarget.label}</a>
-              </div>
-            {/if}
+            {@render subbar()}
             <div class="q-reused">
               {@render children?.()}
             </div>

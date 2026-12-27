@@ -1,8 +1,14 @@
+<script module>
+  const stockFilters = $state({ query: "", status: "all", source: "all", category: "", sort: "popular" });
+  const quasarFilters = $state({ query: "", status: "installed", source: "all", category: "", sort: "popular" });
+</script>
+
 <script>
   // Каталог плагинов: всё бесплатно, ставится в одно нажатие.
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
-  import { plIcon, plSize } from "#state/plugins.js";
+  import { uiView } from "#components/QuasarView/viewMode.js";
+  import { pluginInventory, plIcon, plLoad, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
 
   const categories = [
@@ -10,25 +16,26 @@
     ["info", "Погода и справки"], ["productivity", "Дела и заметки"], ["dev", "Кодинг и IT"],
     ["fun", "Игры и развлечения"], ["system", "Колонка и система"], ["other", "Другое"],
   ];
-  const sources = [["all", "Все"], ["official", "Официальные"], ["community", "От сообщества"], ["installed", "Установленные"]];
+  const statuses = [["all", "Все"], ["installed", "Установленные"], ["available", "Доступные"], ["updates", "Обновления"]];
+  const sources = [["all", "Все источники"], ["official", "Официальные"], ["community", "От сообщества"]];
   const sorts = [["popular", "Сначала популярные"], ["installed", "Сначала установленные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
 
   let { catalog } = $props();
-  let query = $state("");
-  let source = $state("all");
-  let category = $state("");
-  let sort = $state("popular");
+  let filters = $derived($uiView === "quasar" ? quasarFilters : stockFilters);
   let busy = $state("");
   let filePicker = $state();
 
   const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
   let items = $derived.by(() => {
+    const { query, status, source, category, sort } = filters;
     const words = norm(query).split(/\s+/).filter(Boolean);
     const list = (catalog?.plugins || []).filter((plugin) => {
       const x = plugin.x;
       if (source === "official" && !x.official) return false;
       if (source === "community" && x.official) return false;
-      if (source === "installed" && !x.inst) return false;
+      if (status === "installed" && !x.inst) return false;
+      if (status === "available" && x.inst) return false;
+      if (status === "updates" && !plugin.hasUpdate) return false;
       if (category && (x.category || "other") !== category) return false;
       const text = norm([plugin.name, plugin.about, x.author, x.id].join(" "));
       return words.every((word) => text.includes(word));
@@ -42,7 +49,17 @@
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
-  let loading = $derived(!catalog || (!catalog.officialReady && !catalog.officialError));
+  let loadingCatalog = $derived(!catalog || (!catalog.officialReady && !catalog.officialError));
+  let initialLoading = $derived(!$pluginInventory.hasData && !$pluginInventory.error);
+  let emptyMessage = $derived(
+    filters.query || filters.category || filters.source !== "all" ? "Ничего не найдено."
+    : filters.status === "installed" ? "Установленных плагинов пока нет."
+    : loadingCatalog ? "Загружаю каталог…"
+    : catalog?.officialError || catalog?.communityError ? "Не удалось получить полный каталог."
+    : filters.status === "updates" ? "Доступных обновлений нет."
+    : filters.status === "available" ? "Доступных плагинов пока нет."
+    : "Каталог пуст."
+  );
 
   async function run(key, action) {
     if (busy) return;
@@ -68,29 +85,42 @@
   };
 </script>
 
-<header class="ph"><h1>Каталог</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
+<header class="ph"><h1>{$uiView === "quasar" ? "Плагины и инструменты" : "Каталог"}</h1><p class="sub">Бесплатные плагины для Джарвиса. Ставятся в одно нажатие.</p></header>
 
 <div class="cat-bar">
   <div class="cat-tools">
-    <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={query}></label>
-    <select aria-label="Категория" bind:value={category}>
+    <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={filters.query}></label>
+    <select aria-label="Источник" bind:value={filters.source}>
+      {#each sources as [id, name] (id)}<option value={id}>{name}</option>{/each}
+    </select>
+    <select aria-label="Категория" bind:value={filters.category}>
       {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
-    <select aria-label="Сортировка" bind:value={sort}>
+    <select aria-label="Сортировка" bind:value={filters.sort}>
       {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
   </div>
-  <div class="seg cat-sources" role="tablist" aria-label="Источник">
-    {#each sources as [id, name] (id)}
-      <button type="button" role="tab" aria-selected={source === id} class:on={source === id} onclick={() => source = id}>
+  <div class="seg cat-sources" role="group" aria-label="Статус плагинов">
+    {#each statuses as [id, name] (id)}
+      <button type="button" aria-pressed={filters.status === id} class:on={filters.status === id} onclick={() => filters.status = id}>
         {name}{#if id === "installed" && installedCount}<small>{installedCount}</small>{/if}
       </button>
     {/each}
   </div>
 </div>
 
-<section class="sec cat-sec">
-  <div class="sec-h"><h2>{source === "installed" ? "Установленные" : "Плагины"}</h2><p>{items.length ? `Показано: ${items.length}` : "Пусто"}</p></div>
+{#if $pluginInventory.error}
+  <div class="cat-read-error" role="alert">
+    <p>Не удалось загрузить список плагинов: {$pluginInventory.error}{#if $pluginInventory.hasData}. Показаны последние загруженные данные.{/if}</p>
+    <button class="btn" type="button" disabled={!!busy} onclick={() => run("retry", () => plLoad())}>Повторить</button>
+  </div>
+{/if}
+
+{#if initialLoading}
+  <p class="muted" role="status">Загружаю список плагинов…</p>
+{:else if $pluginInventory.hasData}
+<section class="sec cat-sec" aria-label="Список плагинов" aria-busy={$pluginInventory.loading}>
+  <div class="sec-h"><h2>{filters.status === "all" ? "Плагины" : statuses.find(([id]) => id === filters.status)[1]}</h2>{#if items.length}<p>Показано: {items.length}</p>{/if}</div>
   <div class="sec-b cat-list">
     {#each items as plugin (plugin.key)}
       {@const x = plugin.x}
@@ -98,6 +128,7 @@
         <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
         <div class="cat-t">
           <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
+          {#if x.inst}<small class="cat-status" data-status={plugin.status.cls}>{x.inst.version ? `v${x.inst.version} · ` : ""}{plugin.status.text}</small>{/if}
           <small>{plugin.about || "Без описания"}</small>
           <small class="cat-meta">{[x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
         </div>
@@ -117,10 +148,11 @@
         {/if}
       </div>
     {:else}
-      <p class="muted">{loading ? "Загружаю каталог…" : query || category || source !== "all" ? "Ничего не найдено." : "Каталог пуст."}</p>
+      <p class="muted" role="status">{emptyMessage}</p>
     {/each}
   </div>
 </section>
+{/if}
 
 {#if catalog?.officialError || catalog?.communityError}
   <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
@@ -153,10 +185,19 @@
 
 <style>
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
-  .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px}
-  .cat-tools select {width:auto;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
+  .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:8px}
+  .cat-search {display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;background:var(--raise);color:var(--fg2)}
+  .cat-search:focus-within {border-color:var(--acc)}
+  .cat-search :global(.ic) {width:15px;height:15px;flex:none}
+  .cat-search input {width:100%;min-width:0;padding:0;border:0;background:transparent;box-shadow:none;font-size:13.5px}
+  .cat-tools select {width:auto;min-width:0;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
   .cat-sources {margin:0;width:fit-content;max-width:100%;flex-wrap:wrap;border-radius:var(--pref-r,8px)}
   .cat-sources button {height:calc(var(--pref-h,34px) - 6px);min-height:0;padding:0 12px;border-radius:calc(var(--pref-r,8px) - 2px);font-size:13px}
+  .cat-read-error {display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;margin-bottom:16px;color:var(--q-bad,#ff8c90)}
+  .cat-read-error p {margin:0}
+  .cat-status[data-status=ok] {color:var(--q-ok,#69d69b)}
+  .cat-status[data-status=warn] {color:var(--q-warn,#efba61)}
+  .cat-status[data-status=bad] {color:var(--q-bad,#ff8c90)}
   .cat-sources small {margin-left:6px;color:var(--fg3)}
   .cat-row {display:grid;grid-template-columns:36px minmax(0,1fr) auto;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--soft-line);border-radius:0;box-shadow:none}
   .cat-row:first-child {border-top:0}
@@ -177,9 +218,9 @@
     :global(#view.pinned-page) .cat-tools {flex:1 1 400px;max-width:660px}
     :global(#view.pinned-page) .cat-row {padding:15px 0}
   }
-  @media (max-width:560px) {
-    .cat-tools {grid-template-columns:1fr 1fr}
-    .cat-search {grid-column:1/-1}
+  @media (max-width:650px) {
+    .cat-tools {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .cat-search {min-width:0}
     .cat-tools select {width:100%}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
     .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}

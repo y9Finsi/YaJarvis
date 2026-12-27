@@ -290,6 +290,37 @@ pub struct Process {
 }
 
 impl Process {
+    #[cfg(test)]
+    pub(super) fn fixture(
+        music: bool,
+        tools: Vec<Value>,
+        reply: Value,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (seen, requests) = mpsc::unbounded_channel();
+        let (tx, mut calls) = mpsc::channel::<Call>(CALL_QUEUE);
+        let (stop, mut stopped) = watch::channel(false);
+        let (alive, running) = watch::channel(ProcessState::Running);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    call = calls.recv() => {
+                        let Some(call) = call else { break };
+                        let _ = seen.send((call.method, call.params));
+                        if let Some(tx) = call.reply {
+                            let _ = tx.send(Ok(reply.clone()));
+                        }
+                    }
+                }
+            }
+            alive.send_replace(ProcessState::Stopped);
+        });
+        (Arc::new(Self {
+            tx, rpc: None, runtime: tokio::runtime::Handle::current(), stop, running, tools,
+            chat: false, stt: false, tts: false, music, events: false,
+        }), requests)
+    }
+
     pub async fn start(
         manifest: &Manifest,
         dir: &Path,

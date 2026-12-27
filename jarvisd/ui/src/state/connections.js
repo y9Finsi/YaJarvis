@@ -5,7 +5,7 @@
 import { tick } from "svelte";
 import { act, api, plural, toast } from "#helpers/core.js";
 import { S, reload } from "./panelState.js";
-import { PL, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
+import { PL, pluginInventory, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
   plRemove, plRepo, plSave, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload, plWarned } from "./plugins.js";
 
 const CONN = { open: "", net: {}, tab: "svc" };
@@ -138,10 +138,12 @@ export function bindConnections(modal, render, renderDialog, setPhase, openKey, 
     drawConns();
     if (openKey && connOpen(openKey)) openKey = "";
   };
-  const requests = [plLoad(), plCatalog(false), plCatalog(false, "community")];
-  refresh();
+  void plLoad();
+  const requests = [plCatalog(false), plCatalog(false, "community")];
+  const unsubscribe = pluginInventory.subscribe(refresh);
   for (const request of requests) void request.then(refresh);
   return () => {
+    unsubscribe();
     controller.abort();
     clearTimeout(view.wait);
     clearTimeout(view.focus);
@@ -393,7 +395,7 @@ async function refreshConnectionState(view) {
 
 export function refreshConnectionCatalog() {
   const view = connectionView;
-  const requests = [plCatalog(true), plCatalog(true, "community")];
+  const requests = [plLoad(), plCatalog(true), plCatalog(true, "community")];
   drawConns();
   return Promise.all(requests.map((request) => request.then(() => {
     if (connectionView === view) drawConns();

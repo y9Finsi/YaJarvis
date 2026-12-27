@@ -1,0 +1,26 @@
+<script>
+  import { ambientControl, stopAmbientFromPanel } from "#state/ambientControl.js";
+
+  let { variant = "stock" } = $props();
+</script>
+
+{#if $ambientControl}
+  <div class="ambient-control" class:stock={variant === "stock"}>
+    <span class="ambient-label" class:paused={$ambientControl.paused} title={$ambientControl.label} role="status">
+      {$ambientControl.pending ? "Останавливаю фон…" : $ambientControl.label}
+    </span>
+    <button type="button" disabled={$ambientControl.pending} onclick={stopAmbientFromPanel} aria-label="Остановить фоновое участие">
+      Стоп
+    </button>
+  </div>
+{/if}
+
+<style>
+  .ambient-control {display:flex;align-items:center;gap:6px;min-width:0}
+  .stock {position:sticky;z-index:3;top:0;width:fit-content;max-width:100%;margin:0 0 12px auto;padding:2px 6px;background:var(--card);border:1px solid var(--soft-line);border-radius:8px}
+  .ambient-label {color:var(--q-ok,#69d69b);font-size:12px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ambient-label.paused {color:var(--q-warn,#efba61)}
+  button {min-width:42px;min-height:32px;padding:0 8px;border:1px solid #e5484d55;border-radius:7px;background:#e5484d18;color:#ff8c90;cursor:pointer;font:inherit;font-size:12px;font-weight:500;line-height:1.2}
+  button:hover:not(:disabled) {background:#a4222b;color:#fff}
+  button:disabled {opacity:.55;cursor:wait}
+</style>

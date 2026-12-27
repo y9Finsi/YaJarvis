@@ -1,11 +1,15 @@
 // Плагины: данные и действия (поставить, обновить, включить, настроить, удалить).
-// Своей страницы у плагинов больше нет — они живут на странице «Подключения» рядом с сервисами (connections.js).
+// Общий инвентарь для обеих тем, каталога и подключений.
 import { writable } from "svelte/store";
 import { ICONS, act, api, icon, toast, upload } from "#helpers/core.js";
 import { S } from "./panelState.js";
 import { pluginNav } from "#helpers/preferences.js";
 
 export const pluginUpdates = writable([]);
+export const pluginInventory = writable({ loading: false, error: "", hasData: false });
+let inventoryRequest;
+let inventoryRevision = 0;
+let inventorySession = 0;
 
 export const PL = {
   data: null,
@@ -30,10 +34,38 @@ function navIcon(p) {
 }
 export const plSize = (b) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} КБ` : `${(b / 1048576).toFixed(1).replace(".", ",")} МБ`);
 
-export async function plLoad() {
-  try { PL.data = await api("GET", "/api/plugins"); } catch (e) { toast(e.message, true); }
+export function plLoad({ fresh = false, strict = false } = {}) {
+  if (!inventoryRequest || fresh) {
+    const revision = ++inventoryRevision;
+    pluginInventory.set({ loading: true, error: "", hasData: PL.data !== null });
+    inventoryRequest = api("GET", "/api/plugins").then((data) => {
+      if (!Array.isArray(data?.installed)) throw new Error("Колонка вернула неверный список плагинов.");
+      if (revision === inventoryRevision) {
+        PL.data = data;
+        syncNav();
+        pluginInventory.set({ loading: false, error: "", hasData: true });
+      }
+      return data;
+    }).catch((error) => {
+      if (revision === inventoryRevision) {
+        pluginInventory.set({ loading: false, error: error.message, hasData: PL.data !== null });
+      }
+      throw error;
+    }).finally(() => {
+      if (revision === inventoryRevision) inventoryRequest = undefined;
+    });
+  }
+  return strict ? inventoryRequest : inventoryRequest.catch(() => PL.data);
+}
+
+export function resetPluginInventory() {
+  inventoryRevision++;
+  inventorySession++;
+  inventoryRequest = undefined;
+  PL.data = null;
+  for (const scope of ["official", "community"]) Object.assign(PL[scope], { items: null, error: "", request: null });
   syncNav();
-  return PL.data;
+  pluginInventory.set({ loading: false, error: "", hasData: false });
 }
 
 // Каждый установленный плагин — своя вкладка в группе «Плагины».
@@ -60,7 +92,9 @@ function syncNav() {
 export function plCatalog(fresh, scope = "official") {
   const catalog = PL[scope];
   if (catalog.request) return catalog.request;
+  const session = inventorySession;
   catalog.request = api("GET", `/api/plugins/catalog?scope=${scope}${fresh ? "&fresh=1" : ""}`).then((r) => {
+    if (session !== inventorySession) return;
     if (!Array.isArray(r.items)) throw new Error("Колонка вернула неверный формат каталога.");
     const items = r.items.filter((item) => item.official === (scope === "official"));
     catalog.error = r.error || "";
@@ -70,8 +104,9 @@ export function plCatalog(fresh, scope = "official") {
       catalog.items = items;
     }
   }).catch((error) => {
-    catalog.error = error.message;
+    if (session === inventorySession) catalog.error = error.message;
   }).finally(() => {
+    if (session !== inventorySession) return;
     catalog.request = null;
     syncNav();
   });
@@ -152,14 +187,19 @@ function communityCatalog() {
   return community;
 }
 export function plItems() {
-  const inst = PL.data?.installed || [];
-  const out = [...plOfficialItems(), ...communityCatalog().values()].map((c) => {
+  const inst = [...new Map((PL.data?.installed || []).map((p) => [p.id, p])).values()];
+  const seen = new Set();
+  const official = new Map(plOfficialItems().map((entry) => [entry.id, entry]));
+  const out = [];
+  for (const c of [...official.values(), ...communityCatalog().values()]) {
     const p = inst.find((p) => (c.official ? p.official && p.id === c.id : !p.official && sameRepo(p.source, c.repo)));
-    return { ...c, id: p?.id || c.id, name: p?.name || c.name, description: p ? plDescription(p, c) : c.description, inst: p };
-  });
+    if (p && seen.has(p.id)) continue;
+    if (p) seen.add(p.id);
+    out.push({ ...c, id: p?.id || c.id, name: p?.name || c.name || c.id, description: p ? plDescription(p, c) : c.description, inst: p });
+  }
   for (const p of inst) {
-    if (out.some((x) => x.inst === p)) continue;
-    out.push({ id: p.id, repo: p.source, name: p.name, description: plDescription(p), category: p.category, icon: p.icon, kind: p.kind,
+    if (seen.has(p.id)) continue;
+    out.push({ id: p.id, repo: p.source, name: p.name || p.id, description: plDescription(p), category: p.category, icon: p.icon, kind: p.kind,
       version: p.version, author: p.author, official: p.official, url: p.homepage, inst: p });
   }
   return out;
@@ -229,8 +269,7 @@ async function verifyInstall(manifests, rebootFrom) {
       } catch { /* The speaker is restarting. */ }
     }
   }
-  PL.data = await api("GET", "/api/plugins");
-  syncNav();
+  await plLoad({ fresh: true, strict: true });
   if (rebootFrom && (!PL.data.boot_id || PL.data.boot_id === rebootFrom)) throw new Error("Колонка не подтвердила перезагрузку");
   for (const m of manifests) {
     const p = plInstalled(m.id);
@@ -240,11 +279,11 @@ async function verifyInstall(manifests, rebootFrom) {
 }
 
 export async function plEnable(id, on, then) {
-  await act(null, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/enable`, { on }); await plLoad(); await then?.(); }, on ? "Плагин включён" : "Плагин выключен");
+  await act(null, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/enable`, { on }); await plLoad({ fresh: true, strict: true }); await then?.(); }, on ? "Плагин включён" : "Плагин выключен");
 }
 
 export async function plSave(btn, id, vals, then) {
-  await act(btn, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/settings`, vals); await plLoad(); await then?.(); }, "Сохранено");
+  await act(btn, async () => { await api("POST", `/api/plugins/${encodeURIComponent(id)}/settings`, vals); await plLoad({ fresh: true, strict: true }); await then?.(); }, "Сохранено");
 }
 
 export async function plRemove(btn, id, then) {
@@ -254,7 +293,7 @@ export async function plRemove(btn, id, then) {
     : "Настройки, токены и всё, что в нём сохранено (например, список), сотрутся: после новой установки их придётся вводить заново.";
   const linked = p?.kind === "module" ? " Код будет освобождён после перехода на точную сборку без этого модуля. Колонка применит её автоматически, если она есть в релизе и автообновление включено." : "";
   if (!confirm(`Удалить плагин «${p?.name || id}»? ${data}${linked}`)) return;
-  await act(btn, async () => { const r = await api("DELETE", `/api/plugins/${encodeURIComponent(id)}`); if (r.restarting && !await waitModuleChange()) return; await plLoad(); await then?.(); }, "Плагин удалён");
+  await act(btn, async () => { const r = await api("DELETE", `/api/plugins/${encodeURIComponent(id)}`); if (r.restarting && !await waitModuleChange()) return; await plLoad({ fresh: true, strict: true }); await then?.(); }, "Плагин удалён");
 }
 
 async function waitModuleChange() {

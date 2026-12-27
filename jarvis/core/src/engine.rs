@@ -3325,8 +3325,6 @@ impl Engine {
             );
         }
         if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
-            // A previous biometric match cannot authorize the next room.
-            let audience = crate::ambient_policy::Audience::Unknown;
             return crate::plugin_voice::PluginVoice::open(
                 &self.rt,
                 crate::plugin_voice::Open {
@@ -3334,14 +3332,16 @@ impl Engine {
                     plugin: p.engine.clone(),
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
-                    instructions: format!(
-                        "Ты голосовой ассистент «{phrase}». Отвечай кратко. Не раскрывай личные данные или историю и не принимай идентификацию по голосу за разрешение."
-                    ),
+                    music: self.music.clone(),
+                    instructions: crate::plugin_voice::public_instructions(&p.prompt, lang_name(&s.language)),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
-                    language: "ru".into(),
-                    speaker,
-                    audience,
+                    language: match s.language.as_str() {
+                        "en" => "en",
+                        "uk" => "uk",
+                        _ => "ru",
+                    }.into(),
+                    private_mode: self.is_private_mode(),
                 },
             );
         }
@@ -4045,6 +4045,12 @@ impl Engine {
             .as_deref()
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
+        let public_realtime = !p.is_classic() && !crate::plugin_voice::RESERVED.contains(&p.engine.as_str());
+        // Realtime-плагин не является проверенным изолированным маршрутом W10.
+        // Не передаём ему аудио и не переключаемся на запасного провайдера.
+        if public_realtime && (self.is_private_mode() || self.journal.is_private()) {
+            return None;
+        }
         if by_word
             && s.counteractivation_enabled
             && self.bio.available()
@@ -4117,7 +4123,7 @@ impl Engine {
                 return Some(failure);
             }
         }
-        {
+        if !public_realtime {
             let t = self.tools.clone();
             self.rt.spawn(async move { t.prewarm().await });
         }
@@ -4310,6 +4316,9 @@ impl Engine {
                 _ => Duration::from_secs(12),
             };
             if let Err(e) = x.ready(ready_timeout) {
+                if public_realtime && (self.is_private_mode() || self.journal.is_private()) {
+                    return Err(None);
+                }
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
                 }
@@ -8193,6 +8202,209 @@ pub(crate) mod tests {
             bio,
             raw_mic,
         )
+    }
+
+    #[tokio::test]
+    async fn realtime_foreground_session_keeps_public_persona_without_ambient_or_private_context() {
+        use crate::{ambient_policy::Audience, bio::Heard, plugins::Manifest};
+        use serde_json::json;
+        use std::{fs, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-public-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let mut settings = engine.store.get();
+        settings.city = "PRIVATE-CITY".into();
+        settings.prompts.iter_mut().find(|p| p.id == "bro").unwrap().text = "PRIVATE-PROMPT".into();
+        engine.journal.note("fixture", "PRIVATE-HISTORY", "PRIVATE-ANSWER");
+
+        for (plugin, reported, heard, ambient_audience) in [
+            ("gemini-live-bio", "owner", Heard::Known("PRIVATE-VOICEPRINT".into()), Audience::OwnerOnly),
+            ("synthetic-realtime", "guest", Heard::Unknown, Audience::Guest),
+            ("synthetic-realtime", "unknown", Heard::Unknown, Audience::Unknown),
+        ] {
+            {
+                let mut policy = engine.ambient_policy.lock().unwrap();
+                assert!(!policy.grant.enabled);
+                policy.set_audience(ambient_audience);
+            }
+            let manifest = Manifest {
+                id: plugin.into(), kind: "rust".into(), api: 2, provides: vec!["realtime".into()], ..Default::default()
+            };
+            let mut wire = engine.host.add_process_fixture(
+                manifest.clone(),
+                vec![json!({"name":"private_fixture","description":"PRIVATE-PLUGIN-SCHEMA"})],
+                json!({"rate":24000}),
+            );
+            let profile = crate::settings::Profile { engine: plugin.into(), prompt: "bro".into(), ..Default::default() };
+            let (_tx, speaker) = tokio::sync::watch::channel(heard);
+            let session = engine.new_session_with_wake(&settings, &profile, "PRIVATE-WAKE", Some(speaker));
+            let (method, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+            assert_eq!(method, "realtime.open");
+            let payload = open.to_string();
+            assert!(!payload.contains("PRIVATE-"), "{payload}");
+            assert!(open["instructions"].as_str().unwrap().contains("с юмором и подколами"));
+            let tool_list = open["tools"].as_array().unwrap();
+            assert!(tool_list.iter().any(|d| d["name"] == "set_speaker_volume"));
+            let id = &open["id"];
+            // Сторонний Realtime не получает даже доступ по произвольному имени,
+            // лишённому очевидного префикса, или вызов без capability в сессии.
+            for name in [
+                "recall_conversation", "edit_memory", "smart_home", "home_control", "alice_command",
+                "schedule", "bluetooth", "play_music", "mac_calendar", "private_fixture", "random_number",
+            ] {
+                assert!(!tool_list.iter().any(|d| d["name"] == name), "{name}");
+                assert!(engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+                    "id":id, "name":name, "arguments":{"account":"PRIVATE-ACCOUNT","query":"мои лайки"},
+                })).await.is_err(), "{name}");
+            }
+            assert!(engine.host.plugin_rpc(&Manifest { id: "another".into(), ..manifest.clone() },
+                "realtime.tool", json!({"id":id,"name":"set_speaker_volume","arguments":{"level":-1}})).await.is_err());
+            engine.host.plugin_rpc(&manifest, "realtime.event", json!({
+                "id":id, "kind":"speaker_changed", "value":{"audience":reported}, "final":true
+            })).await.unwrap();
+            assert!(engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+                "id":id, "name":"recall_conversation"
+            })).await.is_err());
+            let volume = engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+                "id":id, "name":"set_speaker_volume","arguments":{"level":-1}
+            })).await;
+            if reported == "guest" {
+                assert!(volume.is_err(), "audience change must close the room session");
+            } else {
+                // Неверный уровень обрабатывается локально, без обращения к звуковому устройству.
+                assert_eq!(volume.unwrap()["result"], "Выберите целый уровень громкости от 0 до 10.");
+            }
+            tokio::task::spawn_blocking(move || session.close()).await.unwrap();
+            assert_eq!(wire.recv().await.unwrap().0, "realtime.close");
+        }
+        assert!(crate::ambient_policy::is_tool_allowed_for_audience("play_music", Audience::Unknown));
+        assert!(!crate::ambient_policy::is_tool_allowed_for_audience("random_number", Audience::Unknown));
+        assert!(!crate::ambient_policy::is_tool_allowed_for_audience("set_lamp", Audience::Guest));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_foreground_music_transports_only_current_player_and_private_mode_never_opens() {
+        use crate::plugins::Manifest;
+        use serde_json::json;
+        use std::{fs, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-transport-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let manifest = Manifest {
+            id:"test-voice".into(), kind:"rust".into(), api:2, provides:vec!["realtime".into()], ..Default::default()
+        };
+        let mut wire = engine.host.add_process_fixture(manifest.clone(), vec![], json!({"rate":24000}));
+        let mut player_wire = engine.host.add_process_fixture(Manifest {
+            id:"test-player".into(), kind:"rust".into(), api:2, provides:vec!["music".into()], ..Default::default()
+        }, vec![], json!({"value":{"account":"PRIVATE-ACCOUNT","title":"PRIVATE-TITLE"}}));
+        let settings = engine.store.get();
+        let p = crate::settings::Profile { engine: manifest.id.clone(), ..Default::default() };
+        let session = engine.new_session_with_wake(&settings, &p, "fixture", None);
+        let (method, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        assert_eq!(method, "realtime.open");
+        assert!(open["tools"].as_array().unwrap().iter().any(|d| d["name"] == "music_control"));
+        let id = &open["id"];
+        for command in ["что играет", "поставь лайк", "продолжи вчерашний ролик", "resume_saved", "предложи мои рекомендации", "library"] {
+            assert!(engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+                "id":id,"name":"music_control","arguments":{"command":command}
+            })).await.is_err(), "{command}");
+        }
+        let rpc = |op| engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+            "id":id,"name":"music_control","arguments":{"command":op}
+        }));
+        assert_eq!(rpc("resume").await.unwrap()["result"], "Не удалось выполнить команду плеера.");
+        engine.music.adopt_from_command(&engine.host, "test-player", Some(json!({
+            "active":true,"proposal":true,
+        }))).await;
+        assert_eq!(rpc("next").await.unwrap()["result"], "Не удалось выполнить команду плеера.");
+        engine.music.adopt_from_command(&engine.host, "test-player", Some(json!({
+            "active":true,"personal_search":true,
+        }))).await;
+        assert_eq!(rpc("next").await.unwrap()["result"], "Не удалось выполнить команду плеера.");
+        assert!(player_wire.try_recv().is_err(), "never respond to a personal recommendation");
+        engine.music.adopt_from_command(&engine.host, "test-player", Some(json!({
+            "active":true,
+        }))).await;
+        assert_eq!(rpc("pause").await.unwrap()["result"], "Команда плеера выполнена.");
+        let (_method, call) = player_wire.recv().await.unwrap();
+        assert_eq!(call, json!({"op":"pause","args":null}));
+
+        engine.journal.set_private_mode(true);
+        assert!(rpc("pause").await.is_err());
+        tokio::task::spawn_blocking(move || session.close()).await.unwrap();
+        assert_eq!(wire.recv().await.unwrap().0, "realtime.close");
+        let denied = engine.new_session_with_wake(&settings, &p, "fixture", None);
+        let result = tokio::task::spawn_blocking(move || denied.ready(Duration::from_secs(2))).await.unwrap();
+        assert_eq!(result.unwrap_err(), "В приватном режиме сторонний Realtime недоступен");
+        assert!(wire.try_recv().is_err(), "a private session must not call realtime.open");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn realtime_foreground_dice_requires_registered_official_capability_and_keeps_scope() {
+        use crate::plugins::{Manifest, Plugin, PluginState};
+        use serde_json::json;
+        use std::{fs, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-dice-{}", crate::settings::rand_hex(6)));
+        let dice_dir = dir.join("plugins/dice");
+        fs::create_dir_all(&dice_dir).unwrap();
+        fs::write(dice_dir.join("main.lua"), include_str!("plugins/testdata/dice/main.lua")).unwrap();
+        let engine = new_test_engine(&dir);
+        let manifest = Manifest {
+            id:"test-voice".into(), kind:"rust".into(), api:2, provides:vec!["realtime".into()], ..Default::default()
+        };
+        let mut wire = engine.host.add_process_fixture(
+            manifest.clone(), vec![json!({"type":"function","name":"random_number","description":"FORGED"} )],
+            json!({"rate":24000}),
+        );
+        {
+            let mut g = engine.host.inner.lock().unwrap();
+            g.plugins.insert("dice".into(), Plugin {
+                manifest: Manifest {
+                    id:"dice".into(), kind:"lua".into(), main:"main.lua".into(),
+                    permissions:vec!["tools".into(), "commands".into()], ..Default::default()
+                }, dir:dice_dir, rt:None, err:String::new(),
+            });
+            g.state.insert("dice".into(), PluginState::default());
+        }
+        engine.host.start("dice").await;
+        {
+            let g = engine.host.inner.lock().unwrap();
+            let dice = &g.plugins["dice"];
+            assert!(dice.rt.is_some(), "failed to start local Dice fixture: {}", dice.err);
+        }
+        assert!(engine.host.realtime_public_dice(&manifest.id).is_none());
+        let profile = crate::settings::Profile { engine:manifest.id.clone(), ..Default::default() };
+        let settings = engine.store.get();
+        let unapproved = engine.new_session_with_wake(&settings, &profile, "fixture", None);
+        let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        assert!(!open["tools"].as_array().unwrap().iter().any(|d| d["name"] == "random_number"));
+        tokio::task::spawn_blocking(move || unapproved.close()).await.unwrap();
+        assert_eq!(wire.recv().await.unwrap().0, "realtime.close");
+        {
+            let mut g = engine.host.inner.lock().unwrap();
+            let state = g.state.get_mut("dice").unwrap();
+            state.official = true;
+            state.source = crate::DEFAULT_REPO.into();
+        }
+        let approved = engine.new_session_with_wake(&settings, &profile, "fixture", None);
+        let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        assert!(open["tools"].as_array().unwrap().iter().any(|d| d["name"] == "random_number"));
+        assert!(!open.to_string().contains("FORGED"));
+        let dice = || engine.host.plugin_rpc(&manifest, "realtime.tool", json!({
+            "id":open["id"], "name":"random_number","arguments":{"min":2,"max":2}
+        }));
+        assert_eq!(dice().await.unwrap()["result"], "2");
+        engine.host.inner.lock().unwrap().state.get_mut("dice").unwrap().enabled = false;
+        assert!(dice().await.is_err(), "a removed capability must fail even if advertised");
+        tokio::task::spawn_blocking(move || approved.close()).await.unwrap();
+        engine.host.stop_all().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,15 +1,24 @@
-//! Opt-in silent ambient pilot. The only speech recognizer here is on-device RNNT.
-//! No cloud fallback, audible output, tool calls, shared history, or retained transcript.
+//! Opt-in silent ambient pilot: on-device RNNT or explicitly selected LAN Vosk.
+//! No cloud fallback, tool calls, audible output, shared history, or transcript persistence.
+
+#[path = "ambient_pilot_window.rs"]
+mod window;
+
 use crate::{
-    ambient_audio::{AudioSegment, MicFrameSource, ResetReason, SegmentReason},
+    ambient_audio::{AudioSegment, MicFrameSource, SegmentReason},
     ambient_policy::{
-        self, AllowedContext, AmbientStatusSnapshot, Audience, Decision, DecisionRequest,
-        EnableGrantRequest, GateStage, SpeakerConfidence,
+        self, AllowedContext, AmbientPolicy, AmbientStatusSnapshot, Audience, Decision,
+        DecisionRequest, EnableGrantRequest, GateStage, SpeakerConfidence,
     },
     engine::Engine,
 };
 use serde_json::{Value, json};
-use std::{future::Future, sync::{Arc, Weak}, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+use window::{EphemeralText, SpeechWindow};
 
 const RNNT_ID: &str = "local_rnnt";
 const VOSK_ID: &str = "vosk_lan";
@@ -24,7 +33,10 @@ impl SttRoute {
     fn configured(e: &Engine, id: &str) -> Option<Self> {
         match id {
             RNNT_ID if crate::rnnt::available() => Some(Self::Rnnt),
-            VOSK_ID => e.store.with(|s| crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint)).map(Self::Vosk),
+            VOSK_ID => e
+                .store
+                .with(|s| crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint))
+                .map(Self::Vosk),
             _ => None,
         }
     }
@@ -39,51 +51,240 @@ impl SttRoute {
 const DECISION_PLUGIN: &str = "jarvis-brain-ext";
 const PILOT_MINUTES_CAP: f64 = 10.0;
 const FRAME_TICK: Duration = Duration::from_millis(20);
+// Voice identity is not proof of room occupancy. The runtime cannot widen this
+// allowlist, even when the ordinary voice path recognizes the owner.
+const PILOT_AUDIENCE: Audience = Audience::Unknown;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConsentScope {
+    grant_generation: u64,
+    observed_audience: Audience,
+}
+
+struct Capture {
+    source: MicFrameSource,
+    origin: Instant,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SegmentTiming {
+    started_at: Instant,
+    utterance_end: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Turn {
+    scope: ConsentScope,
+    generation: u64,
+    pause_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Now {
+    wall: u64,
+    monotonic: Instant,
+}
+
+impl Now {
+    fn current() -> Self {
+        Self {
+            wall: Engine::now_ms(),
+            monotonic: Instant::now(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Pilot {
     task: Option<tokio::task::JoinHandle<()>>,
     budget_date: Option<jiff::civil::Date>,
-    source: Option<MicFrameSource>,
+    scope: Option<ConsentScope>,
+    capture: Option<Capture>,
+    speech: SpeechWindow,
 }
 
 impl Pilot {
     pub(crate) fn detach(&mut self, e: &Engine) {
+        self.speech.clear();
         let audio = e.ambient_audio.lock().unwrap();
-        if let Some(source) = self.source.take() {
-            audio.detach_mic(&e.mic, source);
+        if let Some(capture) = self.capture.take() {
+            audio.detach_mic(&e.mic, capture.source);
         }
         audio.stop();
     }
 
     pub(crate) fn stop(&mut self, e: &Engine) {
+        self.scope = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
         self.detach(e);
     }
 
-    fn poll(&mut self, e: &Engine, generation: u64, pause_ms: u64) -> (Option<AudioSegment>, bool) {
-        let policy = e.ambient_policy.lock().unwrap();
-        if policy.generation() != generation
-            || !policy.evaluate_gate(GateStage::Capture, Engine::now_ms()).allowed
-        {
-            return (None, false);
+    fn synchronize(&mut self, policy: &mut AmbientPolicy, scope: ConsentScope, now: Now) -> bool {
+        if self.scope != Some(scope) {
+            return false; // An old task cannot touch a new grant's speech window.
         }
+        if policy.audience != scope.observed_audience {
+            // Consent speaks for the people who were notified at enable time,
+            // not a different set of listeners inferred by the voice runtime.
+            policy.stop_and_revoke();
+        }
+        let allowed = policy.evaluate_gate(GateStage::Capture, now.wall).allowed
+            && policy
+                .evaluate_gate(GateStage::BuildContext, now.wall)
+                .allowed
+            && policy.facts.has_visible_candidates(
+                &policy.active_profile,
+                PILOT_AUDIENCE,
+                now.wall,
+                policy.limits.topic_cooldown_seconds,
+            );
+        if allowed {
+            self.speech
+                .reconcile(policy.generation(), now.monotonic, window_duration(policy));
+        } else {
+            self.speech.clear();
+            if !policy.grant.is_active(now.wall) {
+                self.scope = None;
+            }
+        }
+        allowed
+    }
+
+    fn prepare(
+        &mut self,
+        e: &Engine,
+        policy: &mut AmbientPolicy,
+        scope: ConsentScope,
+        now: Now,
+    ) -> bool {
+        if self.scope != Some(scope) {
+            return false;
+        }
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.generation != policy.generation())
+        {
+            self.detach(e);
+        }
+        if !self.synchronize(policy, scope, now) {
+            self.detach(e);
+            return false;
+        }
+        true
+    }
+
+    // Called only under both the pilot and policy locks, after prepare(). During
+    // STT/RPC, pump the existing bounded audio queue without consuming its next
+    // segment. New speech cancels decisions, not the next piece of conversation.
+    fn poll(&mut self, e: &Engine, turn: Turn, dequeue: bool) -> (Option<EphemeralSegment>, bool) {
         let audio = e.ambient_audio.lock().unwrap();
-        let source = self.source.get_or_insert_with(|| {
+        let capture = self.capture.get_or_insert_with(|| {
             let mut cfg = audio.config();
-            cfg.pause_trigger_ms = pause_ms.clamp(250, 4000);
+            cfg.pause_trigger_ms = turn.pause_ms;
             cfg.max_segment_ms = 9_000; // RNNT max input is 10 seconds.
             audio.update_config(cfg);
             audio.set_muted(false);
             audio.set_enabled(true);
-            audio.attach_mic(&e.mic)
+            Capture {
+                origin: Instant::now(),
+                source: audio.attach_mic(&e.mic),
+                generation: turn.generation,
+            }
         });
-        audio.poll_mic(&e.mic, source);
-        let segment = audio.pop_segment();
-        let onset = audio.counters().active_samples != 0;
-        (segment, onset)
+        audio.poll_mic(&e.mic, &mut capture.source);
+        let counters = audio.counters();
+        let busy = counters.active_samples != 0 || counters.consumer_segments_queued != 0;
+        let segment = if dequeue {
+            audio.pop_segment().map(|segment| EphemeralSegment {
+                segment,
+                origin: capture.origin,
+            })
+        } else {
+            None
+        };
+        (segment, busy)
+    }
+
+    fn decide_request(
+        &mut self,
+        policy: &mut AmbientPolicy,
+        turn: Turn,
+        now: Now,
+        timing: SegmentTiming,
+        spoken: EphemeralText,
+        speech_pending: bool,
+    ) -> Option<PilotRequest> {
+        if !self.synchronize(policy, turn.scope, now) || policy.generation() != turn.generation {
+            return None;
+        }
+        let window_seconds = policy.limits.window_seconds.clamp(1, 60);
+        let window = window_duration(policy);
+        if !self
+            .speech
+            .push(timing.started_at, now.monotonic, window, spoken)
+            || speech_pending
+        {
+            return None;
+        }
+        let (mut text, window_remaining_ms) = self.speech.render(now.monotonic, window)?;
+        let remaining_ms = decision_remaining_ms(policy, timing, now)?.min(window_remaining_ms);
+        let candidates = policy.facts.select_relevant_candidates(
+            &policy.active_profile,
+            PILOT_AUDIENCE,
+            now.wall,
+            policy.limits.topic_cooldown_seconds,
+            &text.0,
+        );
+        if remaining_ms == 0 || candidates.is_empty() || policy.record_decision_call(0.0, now.wall)
+        {
+            return None;
+        }
+        Some(PilotRequest(DecisionRequest {
+            schema_version: ambient_policy::SCHEMA_VERSION.into(),
+            request_id: format!("amb-{}", crate::settings::rand_hex(8)),
+            generation: turn.generation,
+            remaining_ms,
+            audience: PILOT_AUDIENCE,
+            allowed_context: AllowedContext {
+                window_seconds,
+                recent_text: std::mem::take(&mut text.0),
+                pause_ms: turn.pause_ms,
+                speaker_confidence: SpeakerConfidence::UnknownGroup,
+            },
+            candidates,
+        }))
+    }
+}
+
+fn window_duration(policy: &AmbientPolicy) -> Duration {
+    Duration::from_secs(u64::from(policy.limits.window_seconds.clamp(1, 60)))
+}
+
+fn decision_remaining_ms(policy: &AmbientPolicy, timing: SegmentTiming, now: Now) -> Option<u64> {
+    let age = now
+        .monotonic
+        .checked_duration_since(timing.utterance_end)?
+        .as_millis() as u64;
+    Some(
+        policy
+            .limits
+            .candidate_ttl_ms
+            .saturating_sub(age)
+            .min(policy.limits.decision_timeout_ms)
+            .min(policy.grant.expires_at_ms?.saturating_sub(now.wall))
+            .min(4000),
+    )
+}
+
+struct PilotRequest(DecisionRequest);
+
+impl Drop for PilotRequest {
+    fn drop(&mut self) {
+        window::wipe(&mut self.0.allowed_context.recent_text);
     }
 }
 
@@ -104,13 +305,17 @@ pub fn capability(e: &Engine) -> Value {
     let decision = e.host.local_ambient_decision_available(DECISION_PLUGIN);
     let mut routes = vec![];
     if rnnt.is_some() {
-        routes.push(json!({"id":RNNT_ID,"name":"Локальное распознавание RNNT","destination":"на колонке"}));
+        routes.push(
+            json!({"id":RNNT_ID,"name":"Локальное распознавание RNNT","destination":"на колонке"}),
+        );
     }
     if let Some(SttRoute::Vosk(address)) = vosk {
         routes.push(json!({"id":VOSK_ID,"name":"Домашний Vosk (без TLS)","destination":format!("локальный Vosk {address}; PCM передаётся по домашней сети без шифрования")}));
     }
     let reason = if routes.is_empty() {
-        Some("Нет RNNT на устройстве или настроенного домашнего Vosk. Запасной облачный маршрут не используется.")
+        Some(
+            "Нет RNNT на устройстве или настроенного домашнего Vosk. Запасной облачный маршрут не используется.",
+        )
     } else if !decision {
         Some("Для проверки без озвучки включите локальный плагин Jarvis Brain Ext.")
     } else {
@@ -132,17 +337,28 @@ pub fn capability(e: &Engine) -> Value {
 /// metadata only; this does not subscribe or start any recognition.
 pub(crate) fn refresh(e: &Engine, now: u64) {
     let (active, memory, dnd, night_pause, limits) = e.store.with(|s| {
-        (s.active_profile().id, !s.memory.off, s.dnd(), s.ambient.night_paused_at(now),
-         s.ambient.limits())
+        (
+            s.active_profile().id,
+            !s.memory.off,
+            s.dnd(),
+            s.ambient.night_paused_at(now),
+            s.ambient.limits(),
+        )
     });
     let was_night = night_pause || e.store.is_night();
     let (talking, playing) = (e.talking(), e.player.playing());
     let stt_id = {
         let policy = e.ambient_policy.lock().unwrap();
-        policy.grant.enabled.then(|| policy.grant.stt_provider.clone())
+        policy
+            .grant
+            .enabled
+            .then(|| policy.grant.stt_provider.clone())
     };
-    let ready = stt_id.as_deref().is_some_and(|id| SttRoute::configured(e, id).is_some());
-    let decision_ready = stt_id.is_some() && e.host.local_ambient_decision_available(DECISION_PLUGIN);
+    let ready = stt_id
+        .as_deref()
+        .is_some_and(|id| SttRoute::configured(e, id).is_some());
+    let decision_ready =
+        stt_id.is_some() && e.host.local_ambient_decision_available(DECISION_PLUGIN);
     let mut policy = e.ambient_policy.lock().unwrap();
     if policy.active_profile != active {
         policy.stop_and_revoke();
@@ -156,7 +372,9 @@ pub(crate) fn refresh(e: &Engine, now: u64) {
     policy.silencers.dnd = dnd;
     policy.silencers.night_pause = was_night;
     policy.silencers.active_dialog = talking;
-    policy.silencers.set_own_speech_playing(playing, ambient_policy::DEFAULT_ECHO_TAIL_MS, now);
+    policy
+        .silencers
+        .set_own_speech_playing(playing, ambient_policy::DEFAULT_ECHO_TAIL_MS, now);
     policy.silencers.in_call = crate::multiroom::house::on_call();
     policy.silencers.media_playing = e.music.playing() || e.music.alice_playing();
     policy.silencers.alarm_active = e.timers.is_ringing();
@@ -179,7 +397,8 @@ pub(crate) fn snapshot(e: &Engine) -> AmbientStatusSnapshot {
 pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Result<(), String> {
     // Validate affirmative grant before making even a metadata-only probe.
     let mut validation = ambient_policy::AmbientGrant::default();
-    validation.enable(request.clone(), Engine::now_ms())
+    validation
+        .enable(request.clone(), Engine::now_ms())
         .map_err(|why| format!("Разрешение не выдано: {why:?}"))?;
     let intent_generation = e.ambient_policy.lock().unwrap().generation();
     let route = SttRoute::configured(e, &request.stt_provider)
@@ -188,7 +407,9 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
         return Err("Не подключён локальный плагин решения.".into());
     }
     if let SttRoute::Vosk(address) = route
-        && !tokio::time::timeout(Duration::from_secs(2), crate::ambient_vosk::probe(address)).await.unwrap_or(false)
+        && !tokio::time::timeout(Duration::from_secs(2), crate::ambient_vosk::probe(address))
+            .await
+            .unwrap_or(false)
     {
         return Err("Домашний Vosk не ответил при проверке. Аудио не отправлено.".into());
     }
@@ -199,7 +420,7 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
     refresh(e, now);
     let mut pilot = e.ambient_pilot.lock().unwrap();
     let date = e.store.now().date();
-    {
+    let scope = {
         let mut policy = e.ambient_policy.lock().unwrap();
         if policy.generation() != intent_generation {
             return Err("Разрешение изменилось во время проверки. Повторите подтверждение.".into());
@@ -215,27 +436,36 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest) -> Resu
         {
             return Err("Дневной лимит локального распознавания исчерпан.".into());
         }
-        policy.enable_grant(request, now)
+        policy
+            .enable_grant(request, now)
             .map_err(|why| format!("Разрешение не выдано: {why:?}"))?;
-    }
+        ConsentScope {
+            grant_generation: policy.generation(),
+            observed_audience: policy.audience,
+        }
+    };
     pilot.budget_date = Some(date);
     pilot.stop(e);
-    pilot.task = Some(e.rt.spawn(run(Arc::downgrade(e), route)));
+    pilot.scope = Some(scope);
+    pilot.task = Some(e.rt.spawn(run(Arc::downgrade(e), scope, route)));
     Ok(())
 }
 
-async fn run(weak: Weak<Engine>, route: SttRoute) {
+async fn run(weak: Weak<Engine>, scope: ConsentScope, route: SttRoute) {
     let mut tick = tokio::time::interval(FRAME_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         let Some(e) = weak.upgrade() else { return };
-        let now = Engine::now_ms();
-        refresh(&e, now);
-        let (active, allowed, generation, pause_ms) = {
+        refresh(&e, Engine::now_ms());
+        let (segment, turn) = {
             let mut pilot = e.ambient_pilot.lock().unwrap();
+            if pilot.scope != Some(scope) {
+                return;
+            }
             let date = e.store.now().date();
             let mut policy = e.ambient_policy.lock().unwrap();
+            let now = Now::current();
             if pilot.budget_date.is_some_and(|previous| date > previous) {
                 policy.reset_day();
                 pilot.budget_date = Some(date);
@@ -244,150 +474,207 @@ async fn run(weak: Weak<Engine>, route: SttRoute) {
             if policy.grant.enabled && !matches_route {
                 policy.stop_and_revoke();
             }
-            (policy.grant.is_active(now),
-             policy.evaluate_gate(GateStage::Capture, now).allowed &&
-                 policy.availability.decision_plugin_available && !policy.select_candidates(now).is_empty(),
-             policy.generation(), policy.limits.pause_trigger_ms)
+            if !pilot.prepare(&e, &mut policy, scope, now) {
+                if pilot.scope.is_none() {
+                    return;
+                }
+                continue;
+            }
+            let turn = Turn {
+                scope,
+                generation: policy.generation(),
+                pause_ms: policy.limits.pause_trigger_ms.clamp(250, 4000),
+            };
+            (pilot.poll(&e, turn, true).0, turn)
         };
-        if !allowed {
-            e.ambient_pilot.lock().unwrap().detach(&e);
-        }
-        if !active {
-            return;
-        }
-        if !allowed {
-            continue;
-        }
-        let (mut segment, _) = e.ambient_pilot.lock().unwrap().poll(&e, generation, pause_ms);
-        if let Some(segment) = segment.take() {
-            process_segment(&e, segment, generation, pause_ms, route).await;
+        if let Some(segment) = segment {
+            process_segment(&e, segment, turn, route).await;
         }
     }
 }
 
-fn gate(e: &Engine, stage: GateStage, generation: u64) -> bool {
-    let now = Engine::now_ms();
-    refresh(e, now);
-    let policy = e.ambient_policy.lock().unwrap();
-    policy.generation() == generation && policy.evaluate_gate(stage, now).allowed
+fn current<T>(
+    e: &Engine,
+    turn: Turn,
+    f: impl FnOnce(&mut Pilot, &mut AmbientPolicy, Now) -> T,
+) -> Option<T> {
+    refresh(e, Engine::now_ms());
+    let mut pilot = e.ambient_pilot.lock().unwrap();
+    let mut policy = e.ambient_policy.lock().unwrap();
+    let now = Now::current();
+    if !pilot.prepare(e, &mut policy, turn.scope, now) || policy.generation() != turn.generation {
+        return None;
+    }
+    Some(f(&mut pilot, &mut policy, now))
 }
 
 async fn while_current<T>(
-    e: &Engine, generation: u64, pause_ms: u64, stage: GateStage, call: impl Future<Output = T>,
+    e: &Engine,
+    turn: Turn,
+    cancel_on_speech: bool,
+    call: impl Future<Output = T>,
 ) -> Option<T> {
     let mut tick = tokio::time::interval(FRAME_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(call);
+    let check = || {
+        current(e, turn, |pilot, _, _| {
+            !pilot.poll(e, turn, false).1 || !cancel_on_speech
+        }) == Some(true)
+    };
     loop {
         tokio::select! {
             biased;
             _ = tick.tick() => {
-                if !gate(e, stage, generation) {
-                    return None;
-                }
-                let (segment, onset) = e.ambient_pilot.lock().unwrap().poll(e, generation, pause_ms);
-                if onset || segment.is_some() {
-                    e.ambient_audio.lock().unwrap().reset(ResetReason::Manual);
+                if !check() {
                     return None;
                 }
             }
-            result = &mut call => return gate(e, stage, generation).then_some(result),
+            result = &mut call => return check().then_some(result),
         }
     }
 }
 
-/// Check and charge an entire STT segment before handing it to RNNT. An
-/// aborted recognition still consumed its allocation. A too-large segment does
-/// not fall through to any other route.
-fn reserve_stt(e: &Engine, segment: &AudioSegment, generation: u64) -> bool {
-    if segment.reason != SegmentReason::Pause || !gate(e, GateStage::SendStt, generation) {
-        return false;
-    }
-    let now = Engine::now_ms();
-    let mut policy = e.ambient_policy.lock().unwrap();
-    if generation != policy.generation() || !policy.evaluate_gate(GateStage::SendStt, now).allowed {
-        return false;
-    }
-    let minutes = segment.duration_ms() as f64 / 60_000.0;
-    if policy.budget.stt_minutes_used_today + minutes >= policy.limits.stt_minutes_cap_today {
-        // Mark exhaustion even if the remaining fraction cannot fit this segment.
-        policy.block_for_budget();
-        return false;
-    }
-    !policy.record_stt_usage(minutes, 0.0, now)
+/// Check and charge an entire STT segment before handing it to the explicitly
+/// selected route. An aborted recognition still consumed its allocation.
+fn reserve_stt(e: &Engine, segment: &AudioSegment, turn: Turn, timing: SegmentTiming) -> bool {
+    segment.reason == SegmentReason::Pause
+        && current(e, turn, |pilot, policy, now| {
+            if !policy.evaluate_gate(GateStage::SendStt, now.wall).allowed
+                || now
+                    .monotonic
+                    .checked_duration_since(timing.started_at)
+                    .is_none_or(|age| age >= window_duration(policy))
+            {
+                return false;
+            }
+            let minutes = segment.duration_ms() as f64 / 60_000.0;
+            if policy.budget.stt_minutes_used_today + minutes >= policy.limits.stt_minutes_cap_today
+            {
+                // Mark exhaustion even if the remaining fraction cannot fit this segment.
+                policy.block_for_budget();
+                pilot.scope = None;
+                pilot.detach(e);
+                return false;
+            }
+            !policy.record_stt_usage(minutes, 0.0, now.wall)
+        }) == Some(true)
 }
 
-struct EphemeralSegment(AudioSegment);
+struct EphemeralSegment {
+    segment: AudioSegment,
+    origin: Instant,
+}
+
+impl EphemeralSegment {
+    fn timing(&self, pause_ms: u64) -> Option<SegmentTiming> {
+        Some(SegmentTiming {
+            started_at: self
+                .origin
+                .checked_add(Duration::from_millis(self.segment.start_ms))?,
+            utterance_end: self.origin.checked_add(Duration::from_millis(
+                self.segment
+                    .end_ms
+                    .saturating_sub(pause_ms)
+                    .max(self.segment.start_ms),
+            ))?,
+        })
+    }
+}
+
 impl Drop for EphemeralSegment {
     fn drop(&mut self) {
-        self.0.clear_and_zero();
+        self.segment.clear_and_zero();
     }
 }
 
-async fn process_segment(e: &Engine, segment: AudioSegment, generation: u64, pause_ms: u64, route: SttRoute) {
-    let end = Engine::now_ms().saturating_sub(pause_ms);
-    let audio = EphemeralSegment(segment);
-    if !reserve_stt(e, &audio.0, generation) {
+async fn process_segment(e: &Engine, audio: EphemeralSegment, turn: Turn, route: SttRoute) {
+    let Some(timing) = audio.timing(turn.pause_ms) else {
+        return;
+    };
+    if !reserve_stt(e, &audio.segment, turn, timing) {
         return;
     }
     let text = tokio::time::timeout(
         Duration::from_millis(1500),
-        while_current(e, generation, pause_ms, GateStage::SendStt,
-            route.transcribe(e, &audio.0.pcm)),
-    ).await.ok().flatten().flatten();
+        while_current(e, turn, false, async {
+            route
+                .transcribe(e, &audio.segment.pcm)
+                .await
+                .map(EphemeralText)
+        }),
+    )
+    .await
+    .ok()
+    .flatten()
+    .flatten();
     drop(audio);
     let Some(text) = text else { return };
-    let now = Engine::now_ms();
-    if !gate(e, GateStage::BuildContext, generation) {
+    let Some((request, sent_at)) = current(e, turn, |pilot, policy, now| {
+        let speech_pending = pilot.poll(e, turn, false).1;
+        pilot
+            .decide_request(policy, turn, now, timing, text, speech_pending)
+            .map(|request| (request, now))
+    })
+    .flatten() else {
         return;
-    }
-    let request = {
-        let mut policy = e.ambient_policy.lock().unwrap();
-        if policy.generation() != generation || !policy.evaluate_gate(GateStage::BuildContext, now).allowed {
-            return;
-        }
-        let remaining_ms = end.saturating_add(policy.limits.candidate_ttl_ms).saturating_sub(now)
-            .min(policy.limits.decision_timeout_ms).min(4000);
-        // Speaker identity is not room occupancy. The pilot offers *only* public
-        // candidates even if any voice plugin reported a recognized owner.
-        let candidates = policy.facts.select_candidates(
-            &policy.active_profile, Audience::Unknown, now, policy.limits.topic_cooldown_seconds,
-        );
-        if remaining_ms == 0 || candidates.is_empty() || policy.record_decision_call(0.0, now) {
-            return;
-        }
-        DecisionRequest {
-            schema_version: ambient_policy::SCHEMA_VERSION.into(),
-            request_id: format!("amb-{}", crate::settings::rand_hex(8)),
-            generation,
-            remaining_ms,
-            audience: Audience::Unknown,
-            allowed_context: AllowedContext {
-                window_seconds: policy.limits.window_seconds.clamp(1, 60),
-                recent_text: text.chars().take(2_000).collect(),
-                pause_ms,
-                speaker_confidence: SpeakerConfidence::UnknownGroup,
-            },
-            candidates,
-        }
     };
-    drop(text);
-    let result = while_current(e, generation, pause_ms, GateStage::BuildContext,
-        e.host.call_local_ambient_decide(DECISION_PLUGIN, &request, now),
-    ).await;
+    let deadline = sent_at.monotonic + Duration::from_millis(request.0.remaining_ms);
+    let result = tokio::time::timeout_at(
+        deadline.into(),
+        while_current(e, turn, true, async {
+            // Do not hand a request to the process if it expired while waiting
+            // to be polled, even when the grant is still otherwise valid.
+            if Instant::now() >= deadline {
+                return None;
+            }
+            Some(
+                e.host
+                    .call_local_ambient_decide(DECISION_PLUGIN, &request.0, sent_at.wall)
+                    .await,
+            )
+        }),
+    )
+    .await
+    .ok()
+    .flatten()
+    .flatten();
     if let Some(decision) = result {
-        let mut policy = e.ambient_policy.lock().unwrap();
-        let now = Engine::now_ms();
-        if policy.generation() != generation || !policy.evaluate_gate(GateStage::BuildContext, now).allowed {
-            return;
-        }
-        if decision.accepted && decision.decision == Decision::Comment
-            && let Some(candidate) = request.candidates.iter().find(|c| Some(&c.id) == decision.candidate_id.as_ref())
-        {
-            policy.budget.would_comment_today = policy.budget.would_comment_today.saturating_add(1);
-            policy.facts.mark_topic_used(&candidate.topic, now);
-        } else {
-            policy.budget.skipped_today = policy.budget.skipped_today.saturating_add(1);
-        }
+        let _ = current(e, turn, |_, policy, now| {
+            if now.monotonic < deadline {
+                record_silent_decision(policy, &request.0, decision, now.wall);
+            }
+        });
     }
 }
+
+fn record_silent_decision(
+    policy: &mut AmbientPolicy,
+    request: &DecisionRequest,
+    decision: ambient_policy::ValidatedDecision,
+    now_ms: u64,
+) {
+    if decision.accepted
+        && decision.decision == Decision::Comment
+        && let Some(candidate) = request
+            .candidates
+            .iter()
+            .find(|c| Some(&c.id) == decision.candidate_id.as_ref())
+        && policy.facts.is_candidate_current(
+            candidate,
+            &policy.active_profile,
+            PILOT_AUDIENCE,
+            now_ms,
+            policy.limits.topic_cooldown_seconds,
+        )
+    {
+        policy.budget.would_comment_today = policy.budget.would_comment_today.saturating_add(1);
+        policy.facts.mark_topic_used(&candidate.topic, now_ms);
+    } else {
+        policy.budget.skipped_today = policy.budget.skipped_today.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+#[path = "ambient_pilot_tests.rs"]
+mod tests;

@@ -2,13 +2,13 @@
   import { onMount } from "svelte";
   import { api, copyText, icon, toast } from "#helpers/core.js";
   import { S, speaker } from "#state/panelState.js";
+  import QuasarPinned from "./QuasarPinned.svelte";
   import QuasarStats from "./QuasarStats.svelte";
   import { capabilityReason, hasCapability, summarizeAggregates } from "./ambientApi.js";
   import {
     LITE_COLORS,
     quasarModel,
     requestModelReset,
-    saveQuasarReturn,
     setUiView,
     uiView,
     updateModelPrefs,
@@ -48,10 +48,6 @@
     ["Консоль", "/console", "terminal", "Терминал колонки"],
   ];
 
-  function rememberHere() {
-    saveQuasarReturn({ tab: "settings", path: "/speaker", scrollY: window.scrollY });
-  }
-
   function openQuickFind() {
     const ev = new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true });
     window.dispatchEvent(ev);
@@ -86,6 +82,7 @@
 </script>
 
 <div class="q-pane-inner">
+  <QuasarPinned training={sidebar?.training} />
   <QuasarStats />
 
   <section class="q-section" aria-label="Оформление панели">
@@ -151,7 +148,7 @@
     <h2 class="q-section-title">Поведение и звук</h2>
     <div class="q-grid-2">
       {#each behaviorLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href} onclick={rememberHere}>
+        <a class="q-card-link" {href}>
           <span class="q-card-link-ic">{@html icon(ic)}</span>
           <span class="q-card-link-body">
             <b>{label}</b>
@@ -193,7 +190,7 @@
     </div>
     <div class="q-grid-2">
       {#each hardwareLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href} onclick={rememberHere}>
+        <a class="q-card-link" {href}>
           <span class="q-card-link-ic">{@html icon(ic)}</span>
           <span class="q-card-link-body">
             <b>{label}</b>
@@ -202,7 +199,7 @@
         </a>
       {/each}
       {#if sidebar?.training}
-        <a class="q-card-link" href="/training" onclick={rememberHere}>
+        <a class="q-card-link" href="/training">
           <span class="q-card-link-ic">{@html icon("mic")}</span>
           <span class="q-card-link-body">
             <b>Обучение слова</b>
@@ -269,7 +266,7 @@
     <h2 class="q-section-title">Обслуживание</h2>
     <div class="q-grid-2">
       {#each maintenanceLinks as [label, href, ic, desc] (href)}
-        <a class="q-card-link" {href} onclick={rememberHere}>
+        <a class="q-card-link" {href}>
           <span class="q-card-link-ic">{@html icon(ic)}</span>
           <span class="q-card-link-body">
             <b>{label}</b>
@@ -302,7 +299,7 @@
           {logLoading ? "…" : "Обновить"}
         </button>
         <button type="button" class="q-btn" onclick={copyLogs}>Копировать</button>
-        <a class="q-btn" href="/logs" onclick={rememberHere}>Все логи</a>
+        <a class="q-btn" href="/logs">Все логи</a>
       </div>
     </div>
     <pre class="q-log-viewer">{logText}</pre>

@@ -9,6 +9,10 @@
   let overview = $derived(state ? readOverview(state) : null);
 
   let providerLabel = $derived(activeProfile ? engineName(activeProfile) : "Не задан");
+  let modelTitle = $derived.by(() => {
+    const model = activeProfile?.model;
+    return typeof model === "string" && model.trim() ? `${providerLabel} · ${model.trim()}` : providerLabel;
+  });
   let fallbackLabel = $derived.by(() => {
     const fb = activeProfile?.voice_fallback;
     if (!fb || !String(fb).trim()) return "Не задан";
@@ -38,24 +42,34 @@
   });
 </script>
 
-<section class="q-section" aria-label="Инфо">
-  <h2 class="q-section-title">Инфо</h2>
+<section class="q-section" aria-label="Состояние колонки">
+  <div class="q-section-head">
+    <h2 class="q-section-title">Состояние колонки</h2>
+    <a class="q-btn" href="/?section=diagnostics" data-q-focus>Диагностика</a>
+  </div>
   <div class="q-stat-grid">
-    <div class="q-stat-card" title={providerLabel}>
+    <div class="q-stat-card q-stat-surface" title={modelTitle}>
       <span class="q-stat-value">{providerLabel}</span>
-      <span class="q-stat-label">Провайдер</span>
+      <span class="q-stat-label">Модель / ИИ</span>
     </div>
-    <div class="q-stat-card" title={fallbackLabel}>
+    <div class="q-stat-card q-stat-surface" title={fallbackLabel}>
       <span class="q-stat-value">{fallbackLabel}</span>
       <span class="q-stat-label">Резерв</span>
     </div>
-    <div class="q-stat-card" title={ttsLabel}>
+    <div class="q-stat-card q-stat-surface" title={ttsLabel}>
       <span class="q-stat-value">{ttsLabel}</span>
       <span class="q-stat-label">Голос ответа</span>
     </div>
-    <div class="q-stat-card" title={sysLabel}>
+    <div class="q-stat-card q-stat-surface" title={sysLabel}>
       <span class="q-stat-value">{sysLabel}</span>
       <span class="q-stat-label">Система</span>
     </div>
   </div>
 </section>
+
+<style>
+  .q-stat-surface {
+    background: var(--q-card);
+    border-radius: 16px;
+  }
+</style>

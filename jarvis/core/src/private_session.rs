@@ -4,8 +4,8 @@
 //! провайдера STT/LLM/TTS. Политика хранения (ZDR vs логирование) должна проверяться и
 //! раскрываться владельцу отдельно для каждого выбранного провайдера (см. W10-PRIVATE-AUDIT.md).
 //!
-//! Модуль самодостаточен и пока НЕ подключён в `main.rs`/`engine.rs` (подключение выполняется
-//! в едином проходе W5+W7+W10 после слияния W1/W2/W4).
+//! Изолированный конвейер проверяется синтетически. Публичный вход выключен до
+//! настройки и аудита реальных отдельных адаптеров и безопасного транспорта.
 
 #![allow(dead_code)]
 
@@ -166,6 +166,7 @@ pub struct PrivateSessionManager {
     pending_request: Option<PanelConfirmRequest>,
     pending_token: Option<PendingToken>,
     active: Option<PrivateSessionState>,
+    in_flight: Option<u64>,
 }
 
 impl PrivateSessionManager {
@@ -309,14 +310,15 @@ impl PrivateSessionManager {
     }
 
     pub fn exit(&mut self, reason: ExitReason) -> Option<TeardownReport> {
+        self.pending_request = None;
+        self.pending_token = None;
+        self.in_flight = None;
         let mut s = self.active.take()?;
         let wiped = s.ephemeral_turns.len();
         for t in &mut s.ephemeral_turns {
             t.clear();
         }
         s.ephemeral_turns.clear();
-        self.pending_request = None;
-        self.pending_token = None;
         Some(TeardownReport {
             session_id: s.session_id,
             reason,
@@ -351,6 +353,154 @@ impl PrivateSessionManager {
             },
         }
     }
+}
+
+/// The production panel must not create this lease unless it first binds a
+/// specifically approved STT/LLM/TTS tuple to a dedicated adapter. A provider
+/// is passed explicitly; there is no reference to Engine, Tools, shared
+/// memory, journal, persistence or the normal Classic failover path.
+pub(crate) trait IsolatedProvider: Sync {
+    fn config(&self) -> &PrivateRouteConfig;
+    fn stt<'a>(&'a self, pcm: &'a [i16]) -> PrivateStage<'a, String>;
+    fn llm<'a>(&'a self, prompt: &'static str, text: &'a str) -> PrivateStage<'a, String>;
+    fn tts<'a>(&'a self, text: &'a str) -> PrivateStage<'a, PrivateAudio>;
+}
+
+type PrivateStage<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ()>> + Send + 'a>>;
+const MAX_PRIVATE_SAMPLES: usize = 16_000 * 15;
+const MAX_PRIVATE_CHARS: usize = 4_000;
+const PRIVATE_PROMPT: &str =
+    "Ответь только на текущую реплику. История и инструменты недоступны. Не выдумывай их результаты.";
+
+pub(crate) struct PrivateAudio {
+    pub rate: u32,
+    pub pcm: Vec<i16>,
+}
+impl Drop for PrivateAudio {
+    fn drop(&mut self) {
+        self.pcm.fill(0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivateTurnError {
+    NotAuthorized,
+    Busy,
+    InvalidInput,
+    SttFailed,
+    LlmFailed,
+    TtsFailed,
+}
+
+struct VolatileText(String);
+impl Drop for VolatileText {
+    fn drop(&mut self) {
+        // Keep the initialized string valid before dropping it; no hidden
+        // assumption about allocations made inside an external provider.
+        unsafe { self.0.as_mut_vec() }.fill(0);
+    }
+}
+
+struct PrivateTurnLease<'a> {
+    manager: &'a std::sync::Mutex<PrivateSessionManager>,
+    id: u64,
+    now_ms: &'a (dyn Fn() -> u64 + Sync),
+}
+
+impl PrivateTurnLease<'_> {
+    fn is_current(&self) -> bool {
+        let now = (self.now_ms)();
+        let mut manager = self.manager.lock().unwrap();
+        manager.check_timeout(now);
+        manager.active().is_some_and(|s| s.session_id == self.id && s.policy.is_fully_isolated())
+    }
+
+    async fn stage<T>(
+        &self, call: PrivateStage<'_, T>, failure: PrivateTurnError,
+    ) -> Result<T, PrivateTurnError> {
+        use std::time::Duration;
+        if !self.is_current() {
+            return Err(PrivateTurnError::NotAuthorized);
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        let deadline = tokio::time::sleep(Duration::from_secs(8));
+        tokio::pin!(call, deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = tick.tick() => if !self.is_current() {
+                    return Err(PrivateTurnError::NotAuthorized);
+                },
+                _ = &mut deadline => return Err(failure),
+                output = &mut call => {
+                    if !self.is_current() { return Err(PrivateTurnError::NotAuthorized); }
+                    return output.map_err(|_| failure);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PrivateTurnLease<'_> {
+    fn drop(&mut self) {
+        let mut manager = self.manager.lock().unwrap();
+        if manager.in_flight == Some(self.id) {
+            manager.in_flight = None;
+        }
+    }
+}
+
+/// Isolated one-turn path, locally verified against synthetic providers. Do
+/// not fall through to normal dialogue on any failure or lost authorization.
+/// The caller owns a RAM-only PCM buffer and must consume the returned audio
+/// in the same still-authorized session without caches or archives.
+pub(crate) async fn run_isolated_turn(
+    manager: &std::sync::Mutex<PrivateSessionManager>,
+    owner: &str,
+    pcm: &[i16],
+    provider: &impl IsolatedProvider,
+    now_ms: &(dyn Fn() -> u64 + Sync),
+) -> Result<PrivateAudio, PrivateTurnError> {
+    use PrivateTurnError::*;
+    if pcm.is_empty() || pcm.len() > MAX_PRIVATE_SAMPLES {
+        return Err(InvalidInput);
+    }
+    let id = {
+        let now = now_ms();
+        let mut guard = manager.lock().unwrap();
+        guard.check_timeout(now);
+        let state = guard.active().filter(|s| s.owner_id == owner && s.policy.is_fully_isolated()
+            && &s.route == provider.config()).ok_or(NotAuthorized)?;
+        let id = state.session_id;
+        if guard.in_flight.is_some() {
+            return Err(Busy);
+        }
+        guard.in_flight = Some(id);
+        guard.on_activity(now);
+        id
+    };
+    let lease = PrivateTurnLease { manager, id, now_ms };
+    // Setup of each provider call is inert; the route owns exactly one broker
+    // per role. Audio and text stages are never handed an instruction to retry.
+    let text = VolatileText(lease.stage(Box::pin(async { provider.stt(pcm).await }), SttFailed).await?);
+    if text.0.is_empty() || text.0.chars().count() > MAX_PRIVATE_CHARS
+        || text.0.chars().any(|c| c.is_control() && !c.is_whitespace())
+    {
+        return Err(SttFailed);
+    }
+    let answer = VolatileText(lease.stage(Box::pin(async { provider.llm(PRIVATE_PROMPT, &text.0).await }), LlmFailed).await?);
+    drop(text);
+    if answer.0.is_empty() || answer.0.chars().count() > MAX_PRIVATE_CHARS {
+        return Err(LlmFailed);
+    }
+    let audio = lease.stage(Box::pin(async { provider.tts(&answer.0).await }), TtsFailed).await?;
+    if !(8000..=48_000).contains(&audio.rate)
+        || audio.pcm.is_empty() || audio.pcm.len() > audio.rate as usize * 30
+    {
+        return Err(TtsFailed);
+    }
+    Ok(audio)
 }
 
 /// Буферы для теста на утечку синтетической фразы-канарейки (clean exit + crash/SIGKILL).
@@ -471,6 +621,81 @@ mod tests {
             tts_provider: "elevenlabs".into(),
             tts_voice: "test-voice".into(),
         }
+    }
+
+    struct TestRoute {
+        config: PrivateRouteConfig,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+        wait_stt: bool,
+    }
+
+    impl IsolatedProvider for TestRoute {
+        fn config(&self) -> &PrivateRouteConfig { &self.config }
+        fn stt<'a>(&'a self, pcm: &'a [i16]) -> PrivateStage<'a, String> {
+            Box::pin(async move {
+                assert_eq!(pcm, [1, -2, 1, -2]);
+                self.calls.lock().unwrap().push("stt");
+                if self.wait_stt { std::future::pending::<()>().await; }
+                Ok(CANARY_IN.into())
+            })
+        }
+        fn llm<'a>(&'a self, prompt: &'static str, text: &'a str) -> PrivateStage<'a, String> {
+            Box::pin(async move {
+                assert_eq!(prompt, PRIVATE_PROMPT);
+                assert!(!prompt.contains(CANARY_IN));
+                assert_eq!(text, CANARY_IN);
+                self.calls.lock().unwrap().push("llm");
+                Ok(CANARY_OUT.into())
+            })
+        }
+        fn tts<'a>(&'a self, answer: &'a str) -> PrivateStage<'a, PrivateAudio> {
+            Box::pin(async move {
+                assert_eq!(answer, CANARY_OUT);
+                self.calls.lock().unwrap().push("tts");
+                Ok(PrivateAudio { rate: 16_000, pcm: vec![1; 16] })
+            })
+        }
+    }
+
+    fn entered() -> std::sync::Mutex<PrivateSessionManager> {
+        let mut mgr = PrivateSessionManager::new();
+        mgr.issue_panel_token("owner", "synthetic-token", 10_000, 1_000).unwrap();
+        mgr.confirm_from_panel("synthetic-token", "owner", route(), 60_000, 10_000, 2_000).unwrap();
+        std::sync::Mutex::new(mgr)
+    }
+
+    #[tokio::test]
+    async fn isolated_canary_goes_once_through_each_selected_provider_without_history() {
+        let mgr = entered();
+        let adapter = TestRoute { config: route(), calls: Default::default(), wait_stt: false };
+        let pcm = [1, -2, 1, -2];
+        assert!(matches!(run_isolated_turn(&mgr, "guest", &pcm, &adapter, &|| 3_000).await,
+            Err(PrivateTurnError::NotAuthorized)));
+        let reply = run_isolated_turn(&mgr, "owner", &pcm, &adapter, &|| 3_000).await.unwrap();
+        assert_eq!(reply.rate, 16_000);
+        assert_eq!(*adapter.calls.lock().unwrap(), ["stt", "llm", "tts"]);
+        let mut mgr = mgr.lock().unwrap();
+        assert!(mgr.active().unwrap().ephemeral_turns.is_empty());
+        assert_eq!(mgr.exit(ExitReason::UserExit).unwrap().wiped_ephemeral_turns, 0);
+        let status = serde_json::to_string(&mgr.panel_status()).unwrap();
+        assert!(!status.contains(CANARY_IN) && !status.contains(CANARY_OUT));
+    }
+
+    #[tokio::test]
+    async fn exit_during_stt_never_calls_llm_or_tts() {
+        let mgr = entered();
+        let adapter = TestRoute { config: route(), calls: Default::default(), wait_stt: true };
+        let pcm = [1, -2, 1, -2];
+        let (result, _) = tokio::join!(
+            run_isolated_turn(&mgr, "owner", &pcm, &adapter, &|| 3_000),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                mgr.lock().unwrap().on_speaker_change(Some("other"));
+            }
+        );
+        assert!(matches!(result, Err(PrivateTurnError::NotAuthorized)));
+        assert_eq!(*adapter.calls.lock().unwrap(), ["stt"]);
+        assert!(!mgr.lock().unwrap().is_active());
     }
 
     #[test]

@@ -1,0 +1,139 @@
+[
+  {
+    "id": "jarvis-next-morning",
+    "name": "Доброе утро",
+    "enabled": true,
+    "triggers": [
+      {
+        "type": "time",
+        "at": "08:15",
+        "days": []
+      },
+      {
+        "type": "phrase",
+        "phrases": [
+          "доброе утро",
+          "утренний брифинг",
+          "начни утро"
+        ]
+      }
+    ],
+    "conditions": [],
+    "actions": [
+      {
+        "type": "night_pause",
+        "enabled": false
+      },
+      {
+        "type": "device",
+        "devices": [],
+        "command": {
+          "on": true,
+          "brightness": 65,
+          "temperature_k": 4000
+        }
+      },
+      {
+        "type": "briefing",
+        "sources": [
+          "weather",
+          "missed",
+          "news",
+          "mac"
+        ]
+      },
+      {
+        "type": "volume",
+        "level": 6
+      },
+      {
+        "type": "music",
+        "query": "утренний бодрый плейлист"
+      }
+    ],
+    "reply": "",
+    "once_per_day": true,
+    "wait_for_speech_end": true
+  },
+  {
+    "id": "jarvis-next-night",
+    "name": "Спокойной ночи",
+    "enabled": true,
+    "triggers": [
+      {
+        "type": "phrase",
+        "phrases": [
+          "спокойной ночи",
+          "я спать",
+          "пора спать",
+          "время спать",
+          "доброй ночи",
+          "режим сна"
+        ]
+      }
+    ],
+    "conditions": [],
+    "actions": [
+      {
+        "type": "night_pause",
+        "enabled": true,
+        "until": "08:15"
+      },
+      {
+        "type": "music_control",
+        "command": "стоп"
+      },
+      {
+        "type": "device",
+        "devices": [],
+        "command": {
+          "on": false
+        }
+      },
+      {
+        "type": "volume",
+        "level": 3
+      },
+      {
+        "type": "say",
+        "text": "Спокойной ночи."
+      }
+    ],
+    "reply": "",
+    "wait_for_speech_end": false
+  },
+  {
+    "id": "jarvis-next-rest",
+    "name": "Время отдыха",
+    "enabled": true,
+    "triggers": [
+      {
+        "type": "phrase",
+        "phrases": [
+          "время отдыха",
+          "включи релакс",
+          "режим отдыха",
+          "хочу отдохнуть",
+          "пора отдохнуть"
+        ]
+      }
+    ],
+    "conditions": [],
+    "actions": [
+      {
+        "type": "device",
+        "devices": [],
+        "command": {
+          "on": true,
+          "brightness": 30,
+          "temperature_k": 2700
+        }
+      },
+      {
+        "type": "music",
+        "query": "lofi hip hop radio beats to relax chill"
+      }
+    ],
+    "reply": "Включаю спокойную музыку для отдыха."
+  }
+]

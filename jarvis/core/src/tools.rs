@@ -471,14 +471,12 @@ impl Tools {
         skip_plugin: Option<&str>,
         audience: crate::ambient_policy::Audience,
     ) -> (String, Vec<Value>) {
-        let (context, definitions) = self.prepare_except(skip_plugin).await;
-        let filtered_tools = crate::ambient_policy::filter_tools_for_audience(definitions, audience);
-        let filtered_ctx = if audience == crate::ambient_policy::Audience::OwnerOnly {
-            context
-        } else {
-            String::new()
-        };
-        (filtered_ctx, filtered_tools)
+        if audience == crate::ambient_policy::Audience::OwnerOnly {
+            return self.prepare_except(skip_plugin).await;
+        }
+        // Do not fetch personal catalogs merely to discard them.
+        let definitions = self.definitions_except(skip_plugin).await;
+        (String::new(), crate::ambient_policy::filter_tools_for_audience(definitions, audience))
     }
 
     /// Запрос к плагину, который даёт возможность cap.

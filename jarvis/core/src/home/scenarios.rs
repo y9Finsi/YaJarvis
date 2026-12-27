@@ -80,6 +80,8 @@ pub enum Action {
     /// Поставить или снять устойчивую ночную паузу (переживает ребут, не включает ambient).
     NightPause {
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
         #[serde(default = "yes")]
         respect_dnd: bool,
     },
@@ -128,9 +130,10 @@ impl BriefingReport {
 /// Дополнительные хуки W7 без изменения `home::Hooks` и `main.rs` до объединённой интеграции.
 #[derive(Clone)]
 pub struct ScenarioExtHooks {
-    pub night_pause: Arc<dyn Fn(bool, bool) -> Result<(), String> + Send + Sync>,
+    pub night_pause: Arc<dyn Fn(bool, bool, Option<String>) -> Result<(), String> + Send + Sync>,
     pub briefing: Arc<dyn Fn(Vec<String>, bool) -> Result<BriefingReport, String> + Send + Sync>,
     pub say_with_outcome: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
+    pub may_play_after_briefing: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 static EXT_HOOKS: std::sync::OnceLock<ScenarioExtHooks> = std::sync::OnceLock::new();
@@ -166,6 +169,9 @@ pub struct Scenario {
     /// Ждать фактического окончания речи (`Say`/`Briefing`) перед следующими `Volume`/`Music`.
     #[serde(default, alias = "after_speech", skip_serializing_if = "is_false")]
     pub wait_for_speech_end: bool,
+    /// Optional once-per-local-day gate across time, voice and panel triggers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once_per_day: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<i64>,
 }
@@ -243,6 +249,10 @@ impl Scenario {
             if let Action::Delay { seconds } = a {
                 *seconds = seconds.clamp(0.0, 3600.0);
             }
+            if let Action::NightPause { until: Some(until), .. } = a {
+                let (h, m) = parse_hm(until).ok_or("Окончание ночной паузы — в формате ЧЧ:ММ.")?;
+                *until = format!("{h:02}:{m:02}");
+            }
             if let Action::Briefing { sources, .. } = a {
                 sources.iter_mut().for_each(|s| *s = s.trim().to_ascii_lowercase());
                 sources.retain(|s| !s.is_empty());
@@ -254,10 +264,31 @@ impl Scenario {
     }
 }
 
+/// Next station-local occurrence, including across midnight and DST changes.
+pub fn next_local_occurrence(now: &jiff::Zoned, until: &str) -> Option<u64> {
+    let (h, m) = parse_hm(until)?;
+    let at = |date: jiff::civil::Date| {
+        date.at(h as i8, m as i8, 0, 0).to_zoned(now.time_zone().clone()).ok()
+    };
+    let today = at(now.date())?;
+    let due = if today.timestamp() > now.timestamp() {
+        today
+    } else {
+        at(now.date().tomorrow().ok()?)?
+    };
+    u64::try_from(due.timestamp().as_millisecond()).ok()
+}
+
+fn ran_on_local_date(s: &Scenario, now: &jiff::Zoned) -> bool {
+    s.last_run
+        .and_then(|ts| jiff::Timestamp::from_second(ts).ok())
+        .is_some_and(|ts| ts.to_zoned(now.time_zone().clone()).date() == now.date())
+}
+
 /// Проверяет, совпадает ли `Trigger::Time` с текущим временем, и защищает от повторного
 /// запуска в ту же локальную минуту после перезапуска через персистентный `last_run`.
 pub fn time_trigger_due(s: &Scenario, now: &jiff::Zoned) -> bool {
-    if !s.enabled {
+    if !s.enabled || s.once_per_day && ran_on_local_date(s, now) {
         return false;
     }
     let wd = now.weekday().to_monday_one_offset() as u8;
@@ -441,15 +472,20 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
 
 fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
     let Some(hooks) = h.hooks.get() else { return };
-    if check && !conditions_hold(h, &s, &(hooks.now)()) {
+    let now = (hooks.now)();
+    if check && !conditions_hold(h, &s, &now) {
         log::info!("сценарий «{}»: условия не выполнены", s.name);
         return;
     }
     {
         let mut l = h.scenarios.lock().unwrap();
-        if let Some(x) = l.iter_mut().find(|x| x.id == s.id) {
-            x.last_run = Some(jiff::Timestamp::now().as_second());
+        let Some(x) = l.iter_mut().find(|x| x.id == s.id && x.enabled) else { return };
+        if (x.once_per_day && ran_on_local_date(x, &now))
+            || (check && reason == "по времени" && !time_trigger_due(x, &now))
+        {
+            return;
         }
+        x.last_run = Some(now.timestamp().as_second());
     }
     h.save_scenarios();
     h.push_log(&format!("Сценарий «{}» запущен {reason}", s.name));
@@ -461,6 +497,12 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool) {
             if let Err(e) = act_with_opts(&h, a, 0, s.wait_for_speech_end, ext_hooks()) {
                 log::warn!("сценарий «{}»: {e}", s.name);
                 h.push_log(&format!("«{}»: {e}", s.name));
+                // A failed briefing or awaited speech must not be followed by music.
+                if matches!(a, Action::Briefing { .. })
+                    || s.wait_for_speech_end && matches!(a, Action::Say { .. } | Action::Scenario { .. })
+                {
+                    break;
+                }
             }
         }
     });
@@ -538,9 +580,8 @@ fn act_with_opts(
             if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
         }
         Action::Say { text } => {
-            if wait_for_speech_end
-                && let Some(ext) = ext
-            {
+            if wait_for_speech_end {
+                let ext = ext.ok_or("подтверждение озвучки недоступно")?;
                 (ext.say_with_outcome)(text.clone())
             } else {
                 (hooks.say)(text.clone());
@@ -548,6 +589,11 @@ fn act_with_opts(
             }
         }
         Action::Music { query } => {
+            if wait_for_speech_end
+                && !ext.is_some_and(|x| (x.may_play_after_briefing)())
+            {
+                return Err("воспроизведение после брифинга отложено".into());
+            }
             let r = hooks.rt.block_on((hooks.music)(query.clone()));
             log::info!("сценарий: музыка «{query}»: {r}");
             Ok(())
@@ -582,12 +628,17 @@ fn act_with_opts(
             Ok(())
         }
         Action::Volume { level } => {
+            if wait_for_speech_end
+                && !ext.is_some_and(|x| (x.may_play_after_briefing)())
+            {
+                return Err("громкость не менялась в тихом режиме".into());
+            }
             (hooks.volume)((*level).clamp(0, 10));
             Ok(())
         }
-        Action::NightPause { enabled, respect_dnd } => {
+        Action::NightPause { enabled, respect_dnd, until } => {
             let ext = ext.ok_or("ночная пауза ещё не подключена")?;
-            (ext.night_pause)(*enabled, *respect_dnd)
+            (ext.night_pause)(*enabled, *respect_dnd, until.clone())
         }
         Action::Briefing { async_mode, sources } => {
             let ext = ext.ok_or("брифинг ещё не подключён")?;
@@ -596,26 +647,15 @@ fn act_with_opts(
             if text.is_empty() {
                 return Err("брифинг пуст".into());
             }
-            if wait_for_speech_end {
-                (ext.say_with_outcome)(text)
-            } else {
-                (hooks.say)(text);
-                Ok(())
-            }
+            // Briefing is a barrier even in older configs without the scenario flag.
+            (ext.say_with_outcome)(text)
         }
     }
 }
 
-/// Готовые заготовки для пустого списка.
+/// Explicit opt-in templates; never installed or run on upgrade.
 pub fn templates() -> Value {
-    json!([
-        {"name": "Спокойной ночи", "triggers": [{"type": "phrase", "phrases": ["спокойной ночи"]}],
-         "actions": [{"type": "device", "devices": [], "command": {"on": false}}, {"type": "music_control", "command": "стоп"}], "reply": "Спокойной ночи!"},
-        {"name": "Доброе утро", "triggers": [{"type": "time", "at": "07:30", "days": [1, 2, 3, 4, 5]}],
-         "actions": [{"type": "device", "devices": [], "command": {"on": true, "brightness": 60, "temperature_k": 4000}}]},
-        {"name": "Я дома", "triggers": [{"type": "phrase", "phrases": ["я дома"]}],
-         "actions": [{"type": "device", "devices": [], "command": {"on": true}}], "reply": "С возвращением!"}
-    ])
+    serde_json::from_str(include_str!("jarvis_next_scenarios.json")).expect("embedded scenario templates")
 }
 
 #[cfg(test)]
@@ -722,32 +762,37 @@ mod tests {
 
     #[test]
     fn loads_jarvis_next_scenario_fixtures_and_checks_no_double_reply() {
-        let base = std::env::var_os("JARVIS_NEXT_SCENARIOS_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../docs/jarvis-next/scenarios")
-            });
-        for name in ["morning.json", "night.json", "rest.json"] {
-            let raw = std::fs::read_to_string(base.join(name)).expect(name);
-            let mut list: Vec<Scenario> = serde_json::from_str(&raw).expect(name);
-            assert_eq!(list.len(), 1, "{name}");
-            list[0].normalize().expect(name);
-            let s = &list[0];
+        let mut list: Vec<Scenario> = serde_json::from_value(templates()).unwrap();
+        assert_eq!(list.len(), 3);
+        for s in &mut list {
+            s.normalize().unwrap();
             let has_say = s.actions.iter().any(|a| matches!(a, Action::Say { .. }));
             let has_reply = !s.reply.trim().is_empty();
-            // Never emit both Action::Say and Scenario.reply on the same scenario.
-            assert!(!(has_say && has_reply), "{name} has both Say and reply");
-            if name == "night.json" {
-                assert!(has_say && !has_reply);
-            }
-            if name == "rest.json" {
-                assert!(!has_say && has_reply);
-            }
-            if name == "morning.json" {
-                assert!(!has_say && !has_reply);
+            assert!(!(has_say && has_reply), "{} has both Say and reply", s.id);
+            match s.id.as_str() {
+                "jarvis-next-night" => {
+                    assert!(has_say && !has_reply);
+                    assert!(matches!(s.actions.first(), Some(Action::NightPause {
+                        enabled: true, until: Some(until), ..
+                    }) if until == "08:15"));
+                }
+                "jarvis-next-rest" => assert!(!has_say && has_reply),
+                "jarvis-next-morning" => {
+                    assert!(!has_say && !has_reply && s.wait_for_speech_end && s.once_per_day);
+                    assert!(matches!(s.actions.first(), Some(Action::NightPause { enabled: false, .. })));
+                    assert!(matches!(&s.actions[2..], [Action::Briefing { .. }, Action::Volume { level: 6 }, Action::Music { .. }]));
+                }
+                _ => panic!("unexpected embedded scenario"),
             }
         }
+    }
+
+    #[test]
+    fn night_pause_expiry_crosses_midnight_in_station_timezone() {
+        let late: jiff::Zoned = "2026-12-27T23:10:00[Europe/Moscow]".parse().unwrap();
+        let due: jiff::Zoned = "2026-12-28T08:15:00[Europe/Moscow]".parse().unwrap();
+        assert_eq!(next_local_occurrence(&late, "08:15"), Some(due.timestamp().as_millisecond() as u64));
+        assert_eq!(next_local_occurrence(&late, "55:01"), None);
     }
 
     #[test]
@@ -770,6 +815,10 @@ mod tests {
         let prev_day = "2026-12-26T08:15:02[UTC]".parse::<jiff::Zoned>().unwrap();
         s.last_run = Some(prev_day.timestamp().as_second());
         assert!(time_trigger_due(&s, &now));
+        s.once_per_day = true;
+        let earlier_same_day: jiff::Zoned = "2026-12-27T07:30:00[UTC]".parse().unwrap();
+        s.last_run = Some(earlier_same_day.timestamp().as_second());
+        assert!(!time_trigger_due(&s, &now));
     }
 
     #[test]
@@ -829,7 +878,7 @@ mod tests {
         let ev_np = events.clone();
         let ev_say = events.clone();
         let ext = ScenarioExtHooks {
-            night_pause: Arc::new(move |en, dnd| {
+            night_pause: Arc::new(move |en, dnd, _until| {
                 ev_np.lock().unwrap().push(format!("night_pause:{en}:{dnd}"));
                 Ok(())
             }),
@@ -842,10 +891,11 @@ mod tests {
                 ev_say.lock().unwrap().push(format!("speech_done:{text}"));
                 Ok(())
             }),
+            may_play_after_briefing: Arc::new(|| true),
         };
         let actions = vec![
             Action::Ha { entities: vec!["light.missing".into()], command: json!({"on": false}) },
-            Action::NightPause { enabled: true, respect_dnd: true },
+            Action::NightPause { enabled: true, respect_dnd: true, until: None },
             Action::Briefing { async_mode: true, sources: vec!["news".into()] },
             Action::Volume { level: 6 },
             Action::Music { query: "morning".into() },

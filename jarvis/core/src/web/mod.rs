@@ -350,9 +350,12 @@ pub fn router(app: App) -> Router {
         .route("/api/standalone/reboot", post(standalone::reboot))
         .route("/api/ambient/status", get(ambient_status))
         .route("/api/ambient/enable", post(ambient_enable))
+        .route("/api/ambient/vosk-lan", put(ambient_vosk_lan))
         .route("/api/ambient/stop", post(ambient_stop))
         .route("/api/ambient/facts", get(ambient_facts_list).post(ambient_facts_upsert).delete(ambient_facts_delete))
+        .route("/api/ambient/facts/{id}", delete(ambient_facts_delete_id))
         .route("/api/ambient/feedback", post(ambient_feedback))
+        .route("/api/commitments", get(commitments_list).post(commitments_mutation))
         .route("/api/private/status", get(private_status))
         .route("/api/private/request", post(private_request))
         .route("/api/private/confirm", post(private_confirm))
@@ -880,40 +883,77 @@ pub fn empty(code: StatusCode) -> Response {
 }
 
 async fn ambient_status(State(app): State<App>) -> Response {
-    let now_ms = crate::engine::Engine::now_ms();
-    let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
-    reply(StatusCode::OK, json!(snap))
+    reply(StatusCode::OK, json!(crate::ambient_pilot::snapshot(&app.engine)))
 }
 
-async fn ambient_enable(State(app): State<App>, Json(body): Json<Value>) -> Response {
-    let consent_ack = body["consent_ack"].as_bool() == Some(true);
-    let ttl_minutes = body["ttl_minutes"].as_u64().unwrap_or(0) as u32;
-    let stt_provider = body["stt_provider"].as_str().unwrap_or("").trim().to_string();
-    let now_ms = crate::engine::Engine::now_ms();
-    let res = app.engine.ambient_policy.lock().unwrap().enable_grant(
-        crate::ambient_policy::EnableGrantRequest {
-            ttl_minutes,
-            consent_ack,
-            stt_provider: stt_provider.clone(),
+// These modes must not be activated until their isolated runtime pipelines exist.
+pub(crate) const PRIVATE_UNAVAILABLE: &str = "Изолированная цепочка STT → LLM → TTS ещё не подключена.";
+
+fn unsupported_mode(reason: &'static str) -> Response {
+    reply(StatusCode::SERVICE_UNAVAILABLE, json!({"ok": false, "error": reason}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AmbientVoskConfigReq {
+    endpoint: Option<String>,
+}
+
+async fn ambient_vosk_lan(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<AmbientVoskConfigReq>,
+) -> Response {
+    if !local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Настройка Vosk доступна только из домашней сети."}));
+    }
+    let endpoint = match body.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(endpoint) => match crate::ambient_vosk::endpoint(endpoint) {
+            Some(address) => address.to_string(),
+            None => return bad("Укажите домашний IPv4-адрес Vosk с портом 2700, без ws:// и пути."),
         },
-        now_ms,
-    );
-    match res {
-        Ok(()) => {
-            app.engine.ambient_audio.lock().unwrap().set_enabled(true);
-            let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
-            reply(StatusCode::OK, json!({"ok": true, "ambient": snap}))
+        None => String::new(),
+    };
+    if app.store.with(|s| s.ambient.vosk_lan_endpoint != endpoint) {
+        // Changing a destination always revokes consent for the previous one.
+        // No Vosk connection/probe here: only the later explicit enable may do that.
+        app.engine.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+        if app.store.update::<std::io::Error>(|s| {
+            s.ambient.vosk_lan_endpoint = endpoint.clone();
+            Ok(())
+        }).is_err() {
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"Не удалось сохранить адрес Vosk. Фоновый режим выключен."}));
         }
-        Err(err) => bad(format!("Не удалось включить фоновый режим: {err:?}")),
+    }
+    reply(StatusCode::OK, json!({
+        "ok": true,
+        "endpoint": if endpoint.is_empty() { None } else { Some(endpoint) },
+        "ambient": crate::ambient_pilot::snapshot(&app.engine),
+        "capability": crate::ambient_pilot::capability(&app.engine)
+    }))
+}
+
+async fn ambient_enable(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Json(body): Json<Value>) -> Response {
+    if !local_ip(peer.ip()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"Фоновый доступ можно разрешить только из домашней сети."}));
+    }
+    if body["silent_pilot"].as_bool() != Some(true) {
+        return unsupported_mode("Пока доступна только явно подтверждённая проверка без озвучки.");
+    }
+    let req = crate::ambient_policy::EnableGrantRequest {
+        ttl_minutes: body["ttl_minutes"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+        consent_ack: body["consent_ack"].as_bool() == Some(true),
+        stt_provider: body["stt_provider"].as_str().unwrap_or("").trim().to_owned(),
+    };
+    match crate::ambient_pilot::enable(&app.engine, req).await {
+        Ok(()) => reply(StatusCode::OK, json!({"ok":true, "ambient":crate::ambient_pilot::snapshot(&app.engine)})),
+        Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
     }
 }
 
 async fn ambient_stop(State(app): State<App>) -> Response {
     app.engine.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
-    app.engine.ambient_policy.lock().unwrap().stop_and_revoke();
-    app.engine.ambient_audio.lock().unwrap().stop();
-    let now_ms = crate::engine::Engine::now_ms();
-    let snap = app.engine.ambient_policy.lock().unwrap().status_snapshot(now_ms);
+    let snap = crate::ambient_pilot::snapshot(&app.engine);
     reply(StatusCode::OK, json!({
         "ok": true,
         "state": snap.state,
@@ -925,7 +965,9 @@ async fn ambient_stop(State(app): State<App>) -> Response {
 }
 
 async fn ambient_facts_list(State(app): State<App>) -> Response {
-    let snap = app.engine.ambient_policy.lock().unwrap().facts.snapshot();
+    let profile = app.store.with(|s| s.active_profile().id);
+    let mut snap = app.engine.ambient_policy.lock().unwrap().facts.snapshot();
+    snap.facts.retain(|f| f.profile == profile);
     reply(StatusCode::OK, json!(snap))
 }
 
@@ -934,19 +976,51 @@ async fn ambient_facts_upsert(State(app): State<App>, Json(body): Json<Value>) -
         Ok(f) => f,
         Err(e) => return bad(format!("Некорректный факт: {e}")),
     };
-    match app.engine.ambient_policy.lock().unwrap().facts.approve(fact) {
-        Ok(()) => ok(),
+    let profile = app.store.with(|s| s.active_profile().id);
+    let mut policy = app.engine.ambient_policy.lock().unwrap();
+    if fact.profile != profile || policy.facts.snapshot().facts.iter().any(|f| f.id == fact.id && f.profile != profile) {
+        return bad("Формулировка относится к другому профилю.");
+    }
+    match policy.facts.approve(fact) {
+        Ok(()) => {
+            policy.bump_generation();
+            policy.invalidate_continuation();
+            ok()
+        }
         Err(e) => bad(format!("Факт отклонён: {e:?}")),
     }
 }
 
+async fn ambient_facts_delete_id(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let clean = id.trim();
+    if clean.is_empty() {
+        return bad("Укажите id");
+    }
+    revoke_panel_fact(&app, clean)
+}
+
+fn revoke_panel_fact(app: &App, id: &str) -> Response {
+    let profile = app.store.with(|s| s.active_profile().id);
+    let mut policy = app.engine.ambient_policy.lock().unwrap();
+    let allowed = policy.facts.snapshot().facts.iter().any(|f| f.id == id && f.profile == profile);
+    let removed = allowed && policy.revoke_fact(id);
+    reply(StatusCode::OK, json!({"ok": true, "removed": removed}))
+}
+
 async fn ambient_facts_delete(State(app): State<App>, Json(body): Json<Value>) -> Response {
     if let Some(id) = body["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        let removed = app.engine.ambient_policy.lock().unwrap().revoke_fact(id);
-        return reply(StatusCode::OK, json!({"ok": true, "removed": removed}));
+        return revoke_panel_fact(&app, id);
     }
     if let Some(src) = body["source_ref"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        let ids = app.engine.ambient_policy.lock().unwrap().delete_fact_source(src);
+        let profile = app.store.with(|s| s.active_profile().id);
+        let mut policy = app.engine.ambient_policy.lock().unwrap();
+        let scoped_ids: Vec<_> = policy.facts.snapshot().facts.into_iter()
+            .filter(|f| f.source_ref == src && f.profile == profile)
+            .map(|f| f.id).collect();
+        let ids: Vec<_> = scoped_ids.into_iter().filter(|id| policy.revoke_fact(id)).collect();
         return reply(StatusCode::OK, json!({"ok": true, "removed_ids": ids}));
     }
     bad("Укажите id или source_ref")
@@ -964,54 +1038,31 @@ async fn ambient_feedback(State(app): State<App>, Json(body): Json<Value>) -> Re
     ok()
 }
 
+async fn commitments_list(State(app): State<App>) -> Response {
+    match crate::commitments::panel(&app.engine, json!({"action":"list"}), false).await {
+        Ok(result) => reply(StatusCode::OK, result),
+        Err(error) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":error})),
+    }
+}
+
+async fn commitments_mutation(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    match crate::commitments::panel(&app.engine, body, true).await {
+        Ok(result) => reply(StatusCode::OK, result),
+        Err(error) => bad(error),
+    }
+}
+
 async fn private_status(State(app): State<App>) -> Response {
     let st = app.engine.private_session.lock().unwrap().panel_status();
     reply(StatusCode::OK, json!(st))
 }
 
-async fn private_request(State(app): State<App>, Json(body): Json<Value>) -> Response {
-    let now_ms = crate::engine::Engine::now_ms();
-    let owner_id = app.store.with(|s| s.active_profile().id);
-    let token = crate::settings::rand_hex(16);
-    let ttl_ms = body["confirm_ttl_ms"].as_u64().unwrap_or(60_000).clamp(1_000, crate::private_session::MAX_CONFIRM_TOKEN_TTL_MS);
-    let mut mgr = app.engine.private_session.lock().unwrap();
-    let req = mgr.request_entry_from_voice(now_ms);
-    if let Err(e) = mgr.issue_panel_token(&owner_id, &token, ttl_ms, now_ms) {
-        return bad(format!("Не удалось подготовить подтверждение: {e:?}"));
-    }
-    reply(StatusCode::OK, json!({
-        "ok": true,
-        "owner_id": owner_id,
-        "confirm_token": token,
-        "prompt": req.prompt_text,
-    }))
+async fn private_request(State(_app): State<App>, Json(_body): Json<Value>) -> Response {
+    unsupported_mode(PRIVATE_UNAVAILABLE)
 }
 
-async fn private_confirm(State(app): State<App>, Json(body): Json<Value>) -> Response {
-    let token = body["confirm_token"].as_str().unwrap_or("");
-    let owner_id = app.store.with(|s| s.active_profile().id);
-    let route = crate::private_session::PrivateRouteConfig {
-        stt_provider: body["stt_provider"].as_str().unwrap_or("").trim().to_string(),
-        llm_provider: body["llm_provider"].as_str().unwrap_or("").trim().to_string(),
-        llm_model: body["llm_model"].as_str().unwrap_or("").trim().to_string(),
-        tts_provider: body["tts_provider"].as_str().unwrap_or("").trim().to_string(),
-        tts_voice: body["tts_voice"].as_str().unwrap_or("").trim().to_string(),
-    };
-    let ttl_ms = body["ttl_minutes"].as_u64().unwrap_or(30).saturating_mul(60_000);
-    let idle_ms = body["idle_minutes"].as_u64().unwrap_or(5).saturating_mul(60_000);
-    let now_ms = crate::engine::Engine::now_ms();
-    let status = {
-        let mut mgr = app.engine.private_session.lock().unwrap();
-        if let Err(e) = mgr.confirm_from_panel(token, &owner_id, route, ttl_ms, idle_ms, now_ms) {
-            return bad(format!("Вход в приватный режим отклонён: {e:?}"));
-        }
-        mgr.panel_status()
-    };
-    app.engine.journal.set_private_mode(true);
-    app.engine.ambient_policy.lock().unwrap().set_private_mode(true);
-    app.engine.cancel_ambient(crate::ambient_speech::CancelReason::AmbientDisabled);
-    app.engine.ambient_audio.lock().unwrap().stop();
-    reply(StatusCode::OK, json!({"ok": true, "private_mode": status}))
+async fn private_confirm(State(_app): State<App>, Json(_body): Json<Value>) -> Response {
+    unsupported_mode(PRIVATE_UNAVAILABLE)
 }
 
 async fn private_exit(State(app): State<App>) -> Response {
@@ -1029,6 +1080,69 @@ async fn private_exit(State(app): State<App>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn jarvis_next_protected_http_routes_use_real_panel_auth_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("jarvis-next-web-{}", crate::settings::rand_hex(8)));
+        let engine = crate::engine::tests::new_test_engine(&dir);
+        let app = Web::new(engine.store.clone(), engine.host.clone(), engine.proxy.clone(),
+            dir.clone(), engine.clone(), engine.timers.clone(), engine.bio.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(8)).build().unwrap();
+        let send = |method: reqwest::Method, path: &str| client.request(method, format!("{base}{path}"));
+        let setup = send(reqwest::Method::POST, "/api/setup").header("X-Jarvis", "1")
+            .json(&json!({"password":"synthetic-panel-qa"})).send().await.unwrap();
+        assert_eq!(setup.status(), StatusCode::OK);
+        let cookie = setup.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+
+        let path = "/api/ambient/vosk-lan";
+        let no_cookie = send(reqwest::Method::PUT, path).header("X-Jarvis", "1")
+            .json(&json!({"endpoint":"127.0.0.1:2700"})).send().await.unwrap();
+        assert_eq!(no_cookie.status(), StatusCode::UNAUTHORIZED);
+        let no_csrf = send(reqwest::Method::PUT, path).header(header::COOKIE, &cookie)
+            .json(&json!({"endpoint":"127.0.0.1:2700"})).send().await.unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        let request = |method, path| send(method, path).header(header::COOKIE, &cookie).header("X-Jarvis","1");
+        assert_eq!(request(reqwest::Method::PUT, path).json(&json!({"endpoint":"1.1.1.1:2700"}))
+            .send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let set = request(reqwest::Method::PUT, path).json(&json!({"endpoint":"127.0.0.1:2700"})).send().await.unwrap();
+        assert_eq!(set.status(), StatusCode::OK, "setup must not probe a Vosk process");
+        let body: Value = set.json().await.unwrap();
+        assert_eq!(body["endpoint"], "127.0.0.1:2700");
+        assert_eq!(body["capability"]["available"], false, "no local decision plugin");
+        assert_eq!(body["ambient"]["grant_active"], false);
+        assert_eq!(request(reqwest::Method::PUT, path).json(&json!({"endpoint":null})).send().await.unwrap().status(), StatusCode::OK);
+        assert!(engine.store.with(|s| s.ambient.vosk_lan_endpoint.is_empty()));
+
+        let enable = request(reqwest::Method::POST, "/api/ambient/enable")
+            .json(&json!({"silent_pilot":true,"ttl_minutes":10,"consent_ack":true,"stt_provider":"not_selected"}))
+            .send().await.unwrap();
+        assert_eq!(enable.status(), StatusCode::CONFLICT);
+        assert!(!engine.ambient_policy.lock().unwrap().grant.enabled);
+
+        let fact_delete = request(reqwest::Method::DELETE, "/api/ambient/facts/nonexistent")
+            .send().await.unwrap();
+        assert_eq!(fact_delete.status(), StatusCode::OK);
+        assert_eq!(fact_delete.json::<Value>().await.unwrap()["removed"], false);
+        for route in ["/api/private/request", "/api/private/confirm"] {
+            let response = request(reqwest::Method::POST, route)
+                .json(&json!({"confirm_token":"synthetic-canary-token"})).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let status: Value = request(reqwest::Method::GET, "/api/private/status").send().await.unwrap().json().await.unwrap();
+        assert_eq!(status["active"], false);
+        assert_eq!(status["pending_panel_confirm"], false);
+        assert!(!status.to_string().contains("synthetic-canary-token"));
+        let w8 = request(reqwest::Method::GET, "/api/commitments").send().await.unwrap();
+        assert_eq!(w8.status(), StatusCode::SERVICE_UNAVAILABLE);
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn bind_listener_waits_for_an_address_that_is_not_up_yet() {

@@ -215,6 +215,7 @@ pub trait FrameSource: Send {
 pub struct MicFrameSource {
     id: u64,
     rx: Receiver<Frame>,
+    losses: std::sync::Arc<AtomicU64>,
     start: Instant,
     muted: bool,
 }
@@ -238,6 +239,13 @@ impl MicFrameSource {
 
 impl FrameSource for MicFrameSource {
     fn try_next(&mut self) -> FrameEvent {
+        let dropped = self.losses.swap(0, Ordering::AcqRel);
+        if dropped != 0 {
+            // Discard any queued packets around an overflow; the exact gap
+            // position cannot be recovered from this receiver.
+            while self.rx.try_recv().is_ok() {}
+            return FrameEvent::Lagged { dropped };
+        }
         match self.rx.try_recv() {
             Ok(pcm) => FrameEvent::Frame {
                 pcm,
@@ -698,10 +706,11 @@ impl AmbientAudio {
     /// Не трогает `Player::take_render` и `crate::audio::multi().take(...)`.
     pub fn attach_mic(&self, mic: &Mic) -> MicFrameSource {
         let cap = self.inner.lock().unwrap().config.queue_capacity;
-        let (id, rx) = mic.subscribe(cap);
+        let (id, rx, losses) = mic.subscribe_tracked(cap);
         MicFrameSource {
             id,
             rx,
+            losses,
             start: Instant::now(),
             muted: mic.is_muted(),
         }
@@ -898,6 +907,23 @@ mod tests {
             ts += 10;
         }
         (emitted, ts)
+    }
+
+    #[test]
+    fn actual_mic_queue_loss_discards_pre_roll_and_never_emits_a_broken_segment() {
+        let mic = Mic::new(std::env::temp_dir().join("unused-mic-test.sock"), Box::new(|| 0));
+        let audio = AmbientAudio::new(AmbientAudioConfig { queue_capacity: 2, ..Default::default() });
+        audio.set_enabled(true);
+        let mut source = audio.attach_mic(&mic);
+        mic.publish(vec![1000; 160]);
+        audio.poll_mic(&mic, &mut source);
+        assert!(audio.counters().pre_roll_samples > 0);
+        for _ in 0..10 { mic.publish(vec![1000; 160]); }
+        assert_eq!(audio.poll_mic(&mic, &mut source), 0);
+        let counters = audio.counters();
+        assert_eq!(counters.frames_dropped, 8);
+        assert_eq!((counters.pre_roll_samples, counters.active_samples), (0, 0));
+        audio.detach_mic(&mic, source);
     }
 
     #[test]

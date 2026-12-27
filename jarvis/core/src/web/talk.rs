@@ -68,6 +68,9 @@ pub async fn wake_replies_clear(State(app): State<App>, query: ProfileQuery) -> 
     reply(StatusCode::OK, status)
 }
 pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::Value>)->Response {
+    if app.engine.is_private_mode() {
+        return reply(StatusCode::CONFLICT, json!({"error":"Обычный разговор не используется в приватном режиме."}));
+    }
     let Some(text)=value["text"].as_str().map(str::trim).filter(|t|!t.is_empty() && t.len()<=16000)else{return super::bad("Текст: от 1 до 16000 байт");};
     let text=text.to_string();let speak=value["speak"].as_bool().unwrap_or(true);let engine=app.engine.clone();
     engine.reset_last_profile();
@@ -82,6 +85,9 @@ pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::
 }
 
 pub async fn talk(State(app): State<App>) -> Response {
+    if app.engine.is_private_mode() {
+        return reply(StatusCode::CONFLICT, json!({"error":"Обычный разговор не используется в приватном режиме."}));
+    }
     app.engine.trigger("кнопка в настройках", 1.0);
     ok()
 }
@@ -141,7 +147,9 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
         StatusCode::OK,
         json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
-               "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version()}),
+               "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version(),
+               "ambient": crate::ambient_pilot::snapshot(e),
+               "private_mode": e.private_session.lock().unwrap().panel_status()}),
     )
 }
 

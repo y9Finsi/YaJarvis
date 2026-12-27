@@ -27,7 +27,7 @@ fn now_ms() -> u64 {
 /// Микрофон: датаграммы PCM s16le 16 кГц от vqe_tap.so, раздаются подписчикам.
 pub struct Mic {
     path: PathBuf,
-    subs: Mutex<HashMap<u64, SyncSender<Frame>>>,
+    subs: Mutex<HashMap<u64, (SyncSender<Frame>, Option<Arc<AtomicU64>>)>>,
     next: AtomicU64,
     seen: AtomicU64,
     frames: AtomicU64,
@@ -99,9 +99,20 @@ impl Mic {
 
     /// Подписаться: кадры по ~10 мс; медленный подписчик теряет кадры, а не тормозит остальных.
     pub fn subscribe(&self, buf: usize) -> (u64, Receiver<Frame>) {
+        self.subscribe_inner(buf, None)
+    }
+
+    /// The ambient subscriber discards any segment spanning a lossy queue.
+    pub(crate) fn subscribe_tracked(&self, buf: usize) -> (u64, Receiver<Frame>, Arc<AtomicU64>) {
+        let losses = Arc::new(AtomicU64::new(0));
+        let (id, rx) = self.subscribe_inner(buf, Some(losses.clone()));
+        (id, rx, losses)
+    }
+
+    fn subscribe_inner(&self, buf: usize, losses: Option<Arc<AtomicU64>>) -> (u64, Receiver<Frame>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = sync_channel(buf);
-        self.subs.lock().unwrap().insert(id, tx);
+        self.subs.lock().unwrap().insert(id, (tx, losses));
         (id, rx)
     }
 
@@ -211,7 +222,16 @@ impl Mic {
         self.seen.store(now_ms(), Ordering::Relaxed);
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();
-        subs.retain(|_, tx| !matches!(tx.try_send(f.clone()), Err(TrySendError::Disconnected(_))));
+        subs.retain(|_, (tx, losses)| match tx.try_send(f.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                if let Some(losses) = losses {
+                    losses.fetch_add(1, Ordering::Release);
+                }
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 
     /// Слушать сокет (в своём потоке): упал — повтор через 3 с.

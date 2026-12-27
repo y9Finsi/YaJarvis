@@ -370,10 +370,11 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "tts_plugins": app.plugins.tts_plugins(),
         "realtime_plugins": app.plugins.realtime_plugins(),
         "capabilities": {
-            "ambient": { "version": "1.0", "available": true, "mode": "phase_b" },
-            "private_mode": { "version": "1.0", "available": true }
+            "ambient": crate::ambient_pilot::capability(&app.engine),
+            "private_mode": { "version": "1.0", "available": false, "reason": super::PRIVATE_UNAVAILABLE },
+            "commitments": { "version": "1.0", "available": crate::commitments::available(&app.engine) }
         },
-        "ambient": app.engine.ambient_policy.lock().unwrap().status_snapshot(crate::engine::Engine::now_ms()),
+        "ambient": crate::ambient_pilot::snapshot(&app.engine),
         "private_mode": app.engine.private_session.lock().unwrap().panel_status(),
         "repo": crate::DEFAULT_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,

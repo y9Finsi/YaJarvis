@@ -1584,6 +1584,14 @@ impl Host {
         }
     }
 
+    /// One designated, running weather plugin; no command broadcast or model fallback.
+    pub async fn briefing_weather(&self) -> Option<String> {
+        let rt = self.inner.lock().unwrap().plugins.get("weather")
+            .and_then(Self::scenario_target).cloned()?;
+        rt.command("погода на сегодня").await
+            .map(|s| clip(s.trim(), 400)).filter(|s| !s.is_empty())
+    }
+
     pub fn wake_training(&self) -> bool {
         self.wake_training_cached.load(Ordering::Acquire)
     }

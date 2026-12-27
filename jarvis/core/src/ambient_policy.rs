@@ -398,6 +398,7 @@ pub struct AmbientBudget {
     pub cost_usd_today: f64,
     pub decision_calls_today: u64,
     pub comments_completed_today: u64,
+    pub would_comment_today: u64,
     pub skipped_today: u64,
     pub interrupted_today: u64,
     pub errors_today: u64,
@@ -461,6 +462,7 @@ impl AmbientBudget {
         self.cost_usd_today = 0.0;
         self.decision_calls_today = 0;
         self.comments_completed_today = 0;
+        self.would_comment_today = 0;
         self.skipped_today = 0;
         self.interrupted_today = 0;
         self.errors_today = 0;
@@ -474,7 +476,10 @@ impl AmbientBudget {
 pub struct AmbientSettings {
     pub enabled: bool,
     pub night_pause: bool,
+    pub night_pause_until_ms: Option<u64>,
     pub stt_provider: String,
+    /// A single manually configured private IPv4:2700. Not a grant.
+    pub vosk_lan_endpoint: String,
     pub window_seconds: u32,
     pub pause_trigger_ms: u64,
     pub candidate_ttl_ms: u64,
@@ -496,7 +501,9 @@ impl Default for AmbientSettings {
         Self {
             enabled: false,
             night_pause: false,
+            night_pause_until_ms: None,
             stt_provider: String::new(),
+            vosk_lan_endpoint: String::new(),
             window_seconds: limits.window_seconds,
             pause_trigger_ms: limits.pause_trigger_ms,
             candidate_ttl_ms: limits.candidate_ttl_ms,
@@ -514,6 +521,10 @@ impl Default for AmbientSettings {
 }
 
 impl AmbientSettings {
+    pub fn night_paused_at(&self, now_ms: u64) -> bool {
+        self.night_pause && self.night_pause_until_ms.is_none_or(|until| now_ms < until)
+    }
+
     pub fn limits(&self) -> AmbientLimits {
         AmbientLimits {
             window_seconds: self.window_seconds,
@@ -1056,6 +1067,7 @@ pub struct AmbientAggregatesSnapshot {
     pub stt_minutes_used_today: f64,
     pub decision_calls_today: u64,
     pub comments_completed_today: u64,
+    pub would_comment_today: u64,
     pub skipped_today: u64,
     pub interrupted_today: u64,
     pub errors_today: u64,
@@ -1526,12 +1538,16 @@ impl AmbientPolicy {
         self.enforce_budget_if_exhausted(now_ms)
     }
 
+    pub fn block_for_budget(&mut self) {
+        self.last_stop_reason = Some(PauseReason::BudgetExhausted);
+        self.grant.revoke();
+        self.invalidate_continuation();
+        self.bump_generation();
+    }
+
     pub fn enforce_budget_if_exhausted(&mut self, _now_ms: u64) -> bool {
         if self.budget.is_exhausted(&self.limits) {
-            self.last_stop_reason = Some(PauseReason::BudgetExhausted);
-            self.grant.revoke();
-            self.invalidate_continuation();
-            self.bump_generation();
+            self.block_for_budget();
             return true;
         }
         false
@@ -1569,6 +1585,7 @@ impl AmbientPolicy {
                 stt_minutes_used_today: self.budget.stt_minutes_used_today,
                 decision_calls_today: self.budget.decision_calls_today,
                 comments_completed_today: self.budget.comments_completed_today,
+                would_comment_today: self.budget.would_comment_today,
                 skipped_today: self.budget.skipped_today,
                 interrupted_today: self.budget.interrupted_today,
                 errors_today: self.budget.errors_today,

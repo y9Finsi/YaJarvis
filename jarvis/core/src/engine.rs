@@ -630,6 +630,8 @@ pub struct Engine {
     pub raw_mic: Arc<crate::audio::RawMicBuf>,
     pub ambient_audio: Mutex<crate::ambient_audio::AmbientAudio>,
     pub ambient_policy: Mutex<crate::ambient_policy::AmbientPolicy>,
+    pub(crate) ambient_pilot: Mutex<crate::ambient_pilot::Pilot>,
+    pub(crate) commitment_lock: tokio::sync::Mutex<()>,
     pub ambient_speech: Mutex<crate::ambient_speech::AmbientSpeechController>,
     pub private_session: Mutex<crate::private_session::PrivateSessionManager>,
     pub rt: tokio::runtime::Handle,
@@ -1283,6 +1285,8 @@ impl Engine {
             store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic,
             ambient_audio: Mutex::new(crate::ambient_audio::AmbientAudio::disabled()),
             ambient_policy: Mutex::new(ambient_policy),
+            ambient_pilot: Mutex::default(),
+            commitment_lock: tokio::sync::Mutex::default(),
             ambient_speech: Mutex::new(crate::ambient_speech::AmbientSpeechController::new()),
             private_session: Mutex::new(crate::private_session::PrivateSessionManager::new()),
             rt,
@@ -2467,6 +2471,10 @@ impl Engine {
             st.local_turn = LocalTurn::Deciding;
         }
         let cmd=fastcmd::command_for_phrase(&text,wake);
+        if !alarm && let Some(reply) = self.handle_ambient_voice_command(&cmd) {
+            self.speak_local(reply);
+            return true;
+        }
         if !alarm && crate::multiroom::house::matches(&cmd) {return false;}
         if !alarm && let Some(home) = crate::home::get()
             && let Some(scenario) = crate::home::scenarios::phrase_match(&home.scenarios(), &cmd)
@@ -2865,7 +2873,7 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
-        if self.mic.is_muted() {
+        if self.mic.is_muted() || self.is_private_mode() {
             return;
         }
         // Любая активация по имени немедленно отменяет фоновый кандидат (W4/W5).
@@ -3201,11 +3209,10 @@ impl Engine {
         let mut out = text + rules::SPEAKER_CONTENT_RULES + rules::SPEAKER_WAIT_RULES + &rules::identity(phrase);
         if !self.is_private_mode() {
             let now_ms = Self::now_ms();
-            let cont = self
-                .ambient_policy
-                .lock()
-                .unwrap()
-                .format_continuation_block(now_ms, self.current_audience());
+            let cont = {
+                let policy = self.ambient_policy.lock().unwrap();
+                policy.format_continuation_block(&p.id, policy.audience, now_ms)
+            };
             if let Some(block) = cont {
                 out.push_str(&block);
             }
@@ -3318,6 +3325,8 @@ impl Engine {
             );
         }
         if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
+            // A previous biometric match cannot authorize the next room.
+            let audience = crate::ambient_policy::Audience::Unknown;
             return crate::plugin_voice::PluginVoice::open(
                 &self.rt,
                 crate::plugin_voice::Open {
@@ -3325,12 +3334,14 @@ impl Engine {
                     plugin: p.engine.clone(),
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
-                    instructions: self.instructions_with_wake(s, p, phrase),
+                    instructions: format!(
+                        "Ты голосовой ассистент «{phrase}». Отвечай кратко. Не раскрывай личные данные или историю и не принимай идентификацию по голосу за разрешение."
+                    ),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
                     speaker,
-                    audience: self.current_audience(),
+                    audience,
                 },
             );
         }
@@ -4886,6 +4897,10 @@ impl Engine {
             if answer.is_empty() { x.dialog().finish_turn(""); }
             else { x.dialog().finish_for_readback(); }
         };
+        if let Some(answer) = self.handle_ambient_voice_command(&cmd) {
+            quiet();
+            return HandleResult::DoneSay(answer.into());
+        }
         if crate::hardware::has_battery() && crate::hardware::asks_battery(&cmd) {
             let reply = crate::hardware::battery_status();
             quiet();
@@ -5245,6 +5260,9 @@ impl Engine {
 
     /// Сказать вслух просьбу плагина. Пока идёт разговор — не перебиваем его.
     pub fn say_text(&self, text: &str) {
+        if self.is_private_mode() {
+            return;
+        }
         if self.talking() {
             log::info!("плагин просит сказать «{}» — идёт разговор, пропускаю", crate::plugins::clip(text, 120));
             return;
@@ -5587,8 +5605,8 @@ impl Engine {
         let mut pol = self.ambient_policy.lock().unwrap();
         match reason {
             crate::ambient_speech::CancelReason::Wakeword => pol.on_wakeword(),
-            crate::ambient_speech::CancelReason::VoiceStop
-            | crate::ambient_speech::CancelReason::UiStop => pol.on_voice_stop(),
+            crate::ambient_speech::CancelReason::VoiceStop => pol.on_voice_stop(),
+            crate::ambient_speech::CancelReason::UiStop => pol.stop_and_revoke(),
             crate::ambient_speech::CancelReason::MicMuted => pol.set_muted(true),
             crate::ambient_speech::CancelReason::AmbientDisabled => pol.stop_and_revoke(),
             _ => {
@@ -5596,15 +5614,19 @@ impl Engine {
             }
         }
         drop(pol);
-        if matches!(
-            reason,
-            crate::ambient_speech::CancelReason::MicMuted
-                | crate::ambient_speech::CancelReason::UiStop
-                | crate::ambient_speech::CancelReason::AmbientDisabled
-        ) {
-            self.ambient_audio.lock().unwrap().stop();
+        {
+            let mut pilot = self.ambient_pilot.lock().unwrap();
+            if matches!(reason, crate::ambient_speech::CancelReason::UiStop | crate::ambient_speech::CancelReason::AmbientDisabled) {
+                pilot.stop(self);
+            } else {
+                pilot.detach(self);
+            }
         }
-        let _ = self.ambient_speech.lock().unwrap().cancel(reason);
+        let mut speech = self.ambient_speech.lock().unwrap();
+        if speech.current().is_some_and(|candidate| candidate.first_frame_sent()) {
+            self.player.interrupt_now();
+        }
+        let _ = speech.cancel(reason);
     }
 
     pub(crate) fn on_speaker_audience_changed(&self, next: crate::ambient_policy::Audience) {
@@ -5639,35 +5661,29 @@ impl Engine {
         }
     }
 
-    /// Голосовые команды управления фоновым участием (W5).
-    /// Отзыв и отключение применяются сразу; расширение прав требует подтверждения в панели.
-    #[allow(dead_code)]
+    /// Exact commands catch explicit revocation without interpreting surrounding
+    /// conversation or immediately widening grants on a voice match.
     pub(crate) fn handle_ambient_voice_command(&self, text: &str) -> Option<&'static str> {
         let norm = fastcmd::norm_text(text);
-        if norm.contains("не вмешивайся") || norm.contains("хватит вмешиваться") {
-            self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
-            self.ambient_policy.lock().unwrap().stop_and_revoke();
-            self.ambient_audio.lock().unwrap().stop();
-            return Some("Понял, фоновое участие выключено.");
+        match norm.trim() {
+            "не вмешивайся" | "хватит вмешиваться" | "сегодня не отвлекай" => {
+                self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+                Some("Фоновый режим выключен.")
+            }
+            "об этом при других не говори" => {
+                // Voice is not a reliable selector for a private fact. Revoke
+                // the whole current grant rather than promise per-topic hiding.
+                self.cancel_ambient(crate::ambient_speech::CancelReason::UiStop);
+                Some("Фоновый режим выключен. Конкретную формулировку можно удалить в панели.")
+            }
+            "можешь участвовать" => {
+                Some("По голосу я не включаю фон. Проверьте доступность и подтвердите срок в панели.")
+            }
+            _ => None,
         }
-        if norm.contains("сегодня не отвлекай") {
-            self.cancel_ambient(crate::ambient_speech::CancelReason::AmbientDisabled);
-            self.ambient_policy.lock().unwrap().silencers.focus = true;
-            return Some("Хорошо, включил фокус и остановил фоновые реплики.");
-        }
-        if norm.contains("об этом при других не говори") {
-            let mut pol = self.ambient_policy.lock().unwrap();
-            pol.invalidate_continuation();
-            pol.bump_generation();
-            return Some("Понял, не буду упоминать эту тему при других.");
-        }
-        if norm.contains("можешь участвовать") {
-            return Some("Чтобы включить участие в разговоре, подтвердите согласие и срок в панели.");
-        }
-        None
     }
 
-    fn ambient_gate_input(&self, fact_id: &str, now_ms: u64) -> crate::ambient_speech::PlaybackGateInput {
+    fn ambient_gate_input(&self, fact_id: &str, now_ms: u64, owns_output: bool) -> crate::ambient_speech::PlaybackGateInput {
         use crate::ambient_policy::Audience as PolAud;
         use crate::ambient_speech::Audience as SpAud;
         let map_aud = |a: PolAud| match a {
@@ -5679,7 +5695,7 @@ impl Engine {
         let pol = self.ambient_policy.lock().unwrap();
         let fact_valid = pol.facts.memory_enabled()
             && !fact_id.is_empty()
-            && pol.facts.select_candidates(now_ms).iter().any(|c| c.id == fact_id);
+            && pol.select_candidates(now_ms).iter().any(|c| c.id == fact_id);
         let max_hr = pol.limits.max_comments_per_hour;
         let min_int = pol.limits.min_interval_seconds;
         let recent_1h = pol
@@ -5700,7 +5716,7 @@ impl Engine {
             grant_active: pol.grant.is_active(now_ms),
             grant_expires_at_ms: pol.grant.expires_at_ms,
             current_generation: pol.generation(),
-            current_speech_epoch: self.speech_epoch.load(Ordering::SeqCst),
+            current_speech_epoch: pol.speech_epoch(),
             current_profile: pol.active_profile.clone(),
             current_audience: map_aud(pol.audience),
             fact_valid,
@@ -5712,7 +5728,7 @@ impl Engine {
             private_mode: self.is_private_mode() || pol.silencers.private_mode,
             dialog_active: self.dialog_active() || pol.silencers.active_dialog,
             media_playing: self.music.playing() || pol.silencers.media_playing,
-            own_speech_playing: self.saying.load(Ordering::Acquire) || pol.silencers.own_speech_playing,
+            own_speech_playing: (!owns_output && self.saying.load(Ordering::Acquire)) || pol.silencers.own_speech_playing,
             alarm_ringing: self.timers.is_ringing() || pol.silencers.alarm_active,
             comments_last_hour: recent_1h,
             max_comments_per_hour: max_hr,
@@ -5738,14 +5754,24 @@ impl Engine {
         let utt_end_ms = candidate.utterance_end_ms;
         let aud = self.current_audience();
 
-        let (attempt_id, _replaced) = match self.ambient_speech.lock().unwrap().install_candidate(candidate, now_ms) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-        let gate_in = self.ambient_gate_input(&fact_id, now_ms);
-        let plan = match self.ambient_speech.lock().unwrap().begin_synthesis(attempt_id, &gate_in, now_ms) {
-            Ok(plan) => plan,
-            Err(res) => return Some(res),
+        if !self.ambient_policy.lock().unwrap().select_candidates(now_ms).iter()
+            .any(|c| c.id == fact_id && c.line == line && c.topic == topic)
+        {
+            return None;
+        }
+        let gate_in = self.ambient_gate_input(&fact_id, now_ms, false);
+        let (attempt_id, plan) = {
+            use crate::ambient_speech::InstallOutcome;
+            let mut speech = self.ambient_speech.lock().unwrap();
+            let attempt_id = match speech.install_candidate(candidate, &gate_in, now_ms) {
+                InstallOutcome::Installed { attempt_id, .. } => attempt_id,
+                InstallOutcome::Rejected { .. } => return None,
+            };
+            let plan = match speech.begin_synthesis(&gate_in, now_ms) {
+                Ok(plan) => plan,
+                Err(res) => return res,
+            };
+            (attempt_id, plan)
         };
         debug_assert!(plan.skip_say_cache && plan.skip_ha_phrase_cache && plan.skip_journal);
 
@@ -5781,7 +5807,7 @@ impl Engine {
             return self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, "no_audio");
         };
         let _ = self.ambient_speech.lock().unwrap().mark_synthesis_complete();
-        let mut first_frame_ok = || -> Result<(), String> {
+        let mut first_frame_check = || -> Result<(), String> {
             let now = Self::now_ms();
             if !self
                 .ambient_policy
@@ -5792,20 +5818,36 @@ impl Engine {
             {
                 return Err(INTERRUPTED.to_string());
             }
-            let gate = self.ambient_gate_input(&fact_id, now);
+            let gate = self.ambient_gate_input(&fact_id, now, true);
             self.ambient_speech
                 .lock()
                 .unwrap()
-                .try_emit_first_frame(&gate, now)
-                .map_err(|_| INTERRUPTED.to_string())?;
-            if !self
-                .ambient_policy
-                .lock()
-                .unwrap()
-                .on_first_audio_frame(cand_gen, cand_epoch, utt_end_ms, now)
+                .check_before_first_frame(&gate, now)
+                .map_err(|_| INTERRUPTED.to_string())
+        };
+        let mut write_first_frame = |pcm: &[i16]| -> Result<(), String> {
+            let now = Self::now_ms();
+            let gate = self.ambient_gate_input(&fact_id, now, true);
+            // Revalidate after starting the output device. Keep the final
+            // policy/slot check, nonblocking PCM enqueue and charge together so
+            // a revoked fact, cancelled slot or newer generation cannot slip
+            // into the device-open interval.
+            let mut policy = self.ambient_policy.lock().unwrap();
+            let mut speech = self.ambient_speech.lock().unwrap();
+            if policy.generation() != cand_gen
+                || policy.speech_epoch() != cand_epoch
+                || policy.is_candidate_expired(utt_end_ms, now)
+                || !policy.evaluate_gate(crate::ambient_policy::GateStage::Speak, now).allowed
+                || !speech.current().is_some_and(|c| c.attempt_id == attempt_id)
+                || self.speech_epoch.load(Ordering::Acquire) != epoch
             {
-                return Err(INTERRUPTED.to_string());
+                return Err(INTERRUPTED.into());
             }
+            speech.check_before_first_frame(&gate, now).map_err(|_| INTERRUPTED.to_string())?;
+            self.player.write(pcm).map_err(str::to_owned)?;
+            let _event = speech.on_first_audio_frame().map_err(|_| INTERRUPTED.to_string())?;
+            let charged = policy.on_first_audio_frame(cand_gen, cand_epoch, utt_end_ms, now);
+            debug_assert!(charged, "first-frame gate is held until charge");
             Ok(())
         };
         let rx_res = self.play_said_rx_guarded(
@@ -5818,12 +5860,13 @@ impl Engine {
                 limit: Duration::from_secs(8),
                 retry_after: Duration::from_secs(4),
                 silence_done: Duration::from_millis(900),
-                lead_silence_ms: 100,
+                lead_silence_ms: 0,
                 was_speaking: false,
                 saw_pre_loud: false,
                 max_record_secs: 1,
             },
-            Some(&mut first_frame_ok),
+            Some((&mut first_frame_check, &mut write_first_frame)),
+            true,
         );
         sess.close();
         let outcome = match rx_res {
@@ -5855,6 +5898,10 @@ impl Engine {
             );
         }
         outcome
+    }
+
+    pub(crate) fn scenario_output_allowed(&self) -> bool {
+        !self.note_busy() && !self.is_private_mode() && !crate::multiroom::house::on_call()
     }
 
     pub(crate) fn note_busy(&self) -> bool {
@@ -5918,6 +5965,17 @@ impl Engine {
         profile_ref: Option<&str>,
         use_ha_phrase_cache: bool,
     ) -> Result<bool, String> {
+        self.say_aloud_with_profile_inner(text, limit, profile_ref, use_ha_phrase_cache, false)
+    }
+
+    pub(crate) fn say_scenario_checked(&self, text: &str) -> Result<(), String> {
+        self.say_aloud_with_profile_inner(text, Duration::from_secs(18), None, false, true).map(|_| ())
+    }
+
+    fn say_aloud_with_profile_inner(
+        &self, text: &str, limit: Duration, profile_ref: Option<&str>, use_ha_phrase_cache: bool,
+        require_audible_completion: bool,
+    ) -> Result<bool, String> {
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
@@ -5936,11 +5994,14 @@ impl Engine {
                 self.play_cached_say(&sample, epoch)?;
                 return Ok(true);
             }
-        } else if let Some(sample) = self.cached_say_reply(&p, text) {
+        } else if !require_audible_completion && let Some(sample) = self.cached_say_reply(&p, text) {
             self.play_cached_say(&sample, epoch)?;
             return Ok(true);
         }
         if p.is_classic() && p.effective_tts_engine() == "none" {
+            if require_audible_completion {
+                return Err("Озвучка брифинга отключена в профиле.".into());
+            }
             let ok = !text.starts_with("Не ") && !text.starts_with("Локальный режим") && !text.starts_with("Ошибка");
             self.earcon(ok);
             return Ok(false);
@@ -5953,7 +6014,22 @@ impl Engine {
         const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         let max_record_secs = if use_ha_phrase_cache { 21 } else { 5 };
-        let res = self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6), max_record_secs);
+        let res = (|| {
+            if !require_audible_completion {
+                return self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6), max_record_secs);
+            }
+            sess.ready(limit.min(Duration::from_secs(10)))?;
+            let out = sess.take_audio().ok_or("нет звука брифинга")?;
+            self.play_said_rx_guarded(
+                &*sess, &out, text, epoch, t0,
+                SayRxOpts {
+                    limit, retry_after: limit, silence_done: Duration::from_millis(900),
+                    lead_silence_ms: 100, was_speaking: false, saw_pre_loud: false,
+                    max_record_secs,
+                },
+                None, true,
+            )
+        })();
         sess.close();
         let recorded = res?;
         if !recorded.is_empty() && !self.is_private_mode() {
@@ -6154,7 +6230,7 @@ impl Engine {
         t0: Instant,
         opts: SayRxOpts,
     ) -> Result<Vec<i16>, String> {
-        self.play_said_rx_guarded(sess, out, prompt, epoch, t0, opts, None)
+        self.play_said_rx_guarded(sess, out, prompt, epoch, t0, opts, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6166,7 +6242,8 @@ impl Engine {
         epoch: u64,
         t0: Instant,
         opts: SayRxOpts,
-        mut on_first_frame: Option<&mut dyn FnMut() -> Result<(), String>>,
+        mut on_first_frame: Option<(&mut dyn FnMut() -> Result<(), String>, &mut dyn FnMut(&[i16]) -> Result<(), String>)>,
+        require_audible_completion: bool,
     ) -> Result<Vec<i16>, String> {
         let mut led_guard = SayLedGuard { engine: self, active: false };
         if self.speech_epoch.load(Ordering::SeqCst) != epoch {
@@ -6226,8 +6303,8 @@ impl Engine {
                         if !is_loud {
                             continue;
                         }
-                        if let Some(cb) = on_first_frame.as_mut() {
-                            cb()?;
+                        if let Some((check, _)) = on_first_frame.as_mut() {
+                            check()?;
                         }
                         self.start_voice(sess)?;
                         self.leds.set(Mode::Speaking);
@@ -6246,7 +6323,15 @@ impl Engine {
                             record_overflow = true;
                         }
                     }
-                    if self.player.write(&pcm).is_err() && !self.player.playing() {
+                    if let Some((_, write_first_frame)) = on_first_frame.take() {
+                        if let Err(error) = write_first_frame(&pcm) {
+                            self.player.stop(true);
+                            return Err(error);
+                        }
+                    } else if self.player.write(&pcm).is_err()
+                        && (!self.player.playing() || require_audible_completion)
+                    {
+                        self.player.stop(true);
                         return Err(INTERRUPTED.into());
                     }
                     self.leds.level(peak(&pcm) / 9000.0);
@@ -6257,7 +6342,12 @@ impl Engine {
                 }
             }
         }
-        self.player.finish(Duration::from_secs(3));
+        if require_audible_completion {
+            self.player.finish_checked(Duration::from_secs(3))
+                .map_err(|error| error.to_string())?;
+        } else {
+            self.player.finish(Duration::from_secs(3));
+        }
         Ok(recorded)
     }
 
@@ -6586,6 +6676,7 @@ impl Engine {
     pub fn set_mic_muted(&self, muted: bool) {
         self.mic.set_muted(muted);
         if muted {
+            self.cancel_ambient(crate::ambient_speech::CancelReason::MicMuted);
             let active = {
                 let mut st = self.st.lock().unwrap();
                 st.pending_wake = None;
@@ -6982,7 +7073,7 @@ fn scale_pcm_into(chunk: &[i16], gain: f64, out: &mut Vec<i16>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn waits_for_the_duration_after_a_transcript_pause() {
         use super::{Duration, command_settled, fastcmd::AliceSchedule::{None as SchedNone, Pending, Ready}};
@@ -8071,7 +8162,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn new_test_engine(dir: &std::path::Path) -> std::sync::Arc<super::Engine> {
+    pub(crate) fn new_test_engine(dir: &std::path::Path) -> std::sync::Arc<super::Engine> {
         let store = super::Store::open(dir.join("settings.json")).unwrap();
         let host = super::Host::new(dir.to_path_buf(), crate::plugins::Hooks::default());
         let proxy = crate::vpn::Proxy::new(store.clone());

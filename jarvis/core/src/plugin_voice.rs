@@ -47,16 +47,9 @@ pub fn set_audience_callback(cb: AudienceCb) {
 fn parse_speaker_changed_audience(v: &Value) -> Option<crate::ambient_policy::Audience> {
     use crate::ambient_policy::Audience;
     match v["audience"].as_str()? {
-        "owner" => Some(Audience::OwnerOnly),
+        // An identity is not proof of room occupancy or panel consent.
+        "owner" | "known_speaker" | "unknown" => Some(Audience::Unknown),
         "guest" => Some(Audience::Guest),
-        "known_speaker" => {
-            if v["is_owner"].as_bool() == Some(true) {
-                Some(Audience::OwnerOnly)
-            } else {
-                Some(Audience::Household)
-            }
-        }
-        "unknown" => Some(Audience::Unknown),
         _ => None,
     }
 }
@@ -157,7 +150,9 @@ impl PluginVoice {
             .await;
         let mut instructions =
             crate::ambient_policy::filter_instructions_for_audience(&o.instructions, &context, o.audience);
-        instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+        if o.audience == crate::ambient_policy::Audience::OwnerOnly {
+            instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+        }
         let open = n.request(
             "realtime.open",
             json!({
@@ -303,6 +298,9 @@ pub fn on_event(plugin: &str, p: Value) {
                 }
                 if crate::ambient_policy::should_close_live_on_audience_change(prev, next) {
                     log::info!("{plugin}: смена аудитории ({prev:?} → {next:?}) — закрываю личную сессию");
+                    s.dialog.mute();
+                    s.pending.lock().unwrap().clear();
+                    s.interrupted.store(true, Ordering::Release);
                     s.cancel();
                 }
             }
@@ -315,6 +313,9 @@ pub fn on_event(plugin: &str, p: Value) {
 pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let s = session(plugin, &p).ok_or("Разговор уже закрыт")?;
     let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?.to_string();
+    if !crate::ambient_policy::is_tool_allowed_for_audience(&name, *s.audience.lock().unwrap()) {
+        return Err("Инструмент недоступен для этой аудитории".into());
+    }
     let arguments = match &p["arguments"] {
         Value::String(raw) => raw.clone(),
         Value::Null => "{}".into(),

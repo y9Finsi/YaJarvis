@@ -231,6 +231,13 @@ impl Timers {
         }
     }
 
+    /// Background morning summary must not read out or consume private messages.
+    pub fn missed_count(&self, now_s: i64) -> usize {
+        self.missed.lock().unwrap().iter().filter(|m| {
+            m.at <= now_s && now_s.saturating_sub(m.at) < MISSED_FOR_S
+        }).count()
+    }
+
     /// Ответ на «что я пропустил»; отданное забывается. `None` — спрашивают не об этом.
     pub fn missed_reply(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
         if !asks_missed(text) {
@@ -303,8 +310,30 @@ impl Timers {
         Ok(())
     }
 
+    /// Reconcile one owner's opaque timer plans atomically with the native
+    /// scheduler. Replaying a snapshot never duplicates a native timer.
+    pub(crate) fn sync_commitment_timers(
+        &self, reserved_prefix: &str, profile_prefix: &str, plans: &[(String, i64)],
+    ) -> Result<(), String> {
+        let mut st = self.st.lock().unwrap();
+        let mut items: Vec<_> = st.items.iter().filter(|i| !i.id.starts_with(profile_prefix)).cloned().collect();
+        for (id, fire_at) in plans {
+            if !id.starts_with(reserved_prefix) || !id.starts_with(profile_prefix) {
+                return Err("Недопустимый идентификатор договорённости.".into());
+            }
+            items.push(Item { id: id.clone(), kind: Kind::Reminder, fire_at: *fire_at, ..Item::default() });
+        }
+        items.sort_by_key(Item::deadline);
+        if items != st.items {
+            self.commit(&mut st, items)?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<Item> {
-        self.st.lock().unwrap().items.clone()
+        self.st.lock().unwrap().items.iter()
+            .filter(|item| !crate::commitments::is_managed(&item.id))
+            .cloned().collect()
     }
 
     /// Список и начало сигнала берём под одной блокировкой. При срабатывании
@@ -314,7 +343,7 @@ impl Timers {
         let elapsed = st.ringing.as_ref()
             .filter(|(item, _)| item.kind == Kind::Timer)
             .map(|(_, since)| since.elapsed());
-        (st.items.clone(), elapsed)
+        (st.items.iter().filter(|item| !crate::commitments::is_managed(&item.id)).cloned().collect(), elapsed)
     }
 
     pub fn is_ringing(&self) -> bool {
@@ -342,6 +371,7 @@ impl Timers {
     }
 
     pub fn get(&self, id: &str) -> Option<Item> {
+        if crate::commitments::is_managed(id) { return None; }
         self.st.lock().unwrap().items.iter().find(|i| i.id == id).cloned()
     }
 
@@ -466,6 +496,7 @@ impl Timers {
     }
 
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Item) -> Result<(), String>) -> Result<Item, String> {
+        if crate::commitments::is_managed(id) { return Err("Элемент не найден.".into()); }
         let mut st = self.st.lock().unwrap();
         let Some(idx) = st.items.iter().position(|i| i.id == id) else {
             return Err("Элемент не найден.".into());
@@ -483,6 +514,7 @@ impl Timers {
     }
 
     pub fn remove(&self, id: &str) -> Result<bool, String> {
+        if crate::commitments::is_managed(id) { return Ok(false); }
         let mut st = self.st.lock().unwrap();
         let mut items = st.items.clone();
         items.retain(|i| i.id != id);
@@ -519,6 +551,14 @@ impl Timers {
             let idx = st.items.iter().enumerate()
                 .filter(|(_, i)| i.active() && i.deadline() <= now_unix)
                 .min_by_key(|(_, i)| i.deadline())?.0;
+            if crate::commitments::is_managed(&st.items[idx].id) {
+                let mut next = st.items.clone();
+                let due = next.remove(idx);
+                // Unlike a regular alarm, a commitment never falls through to
+                // ringing/audio without after-due authorization from the owner store.
+                if self.commit(&mut st, next).is_ok() { return Some(due); }
+                return None;
+            }
             let item = &mut st.items[idx];
             let fired = item.clone();
             let late = repeats && item.kind == Kind::Alarm && now_unix - item.deadline() > ALARM_MISSED_AFTER_S;
@@ -1039,7 +1079,8 @@ impl Timers {
                     st.ringing = None;
                     return "Сигнал выключен.".into();
                 }
-                let mut candidates = st.items.iter().filter(|i| id.map_or_else(
+                let mut candidates = st.items.iter()
+                    .filter(|i| !crate::commitments::is_managed(&i.id)).filter(|i| id.map_or_else(
                     || i.active() || i.paused_s.is_some(), |v| v == i.id)
                     && kind.is_none_or(|k| i.kind == k) && (label.is_empty() || norm(&i.label) == norm(&label)));
                 let Some(first) = candidates.next() else { return "Ничего не найдено.".into() };

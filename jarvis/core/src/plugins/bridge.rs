@@ -241,56 +241,73 @@ impl Host {
         reply(&request_id, started, result)
     }
 
-    /// Адресный вызов `ambient.decide` в один назначенный плагин решения (без broadcast).
-    /// Любой сбой, таймаут, невалидный JSON или чужой ID приводят к `Silence` (fail-closed).
-    pub async fn call_ambient_decide(
+    pub(crate) fn commitments_available(&self, plugin_id: &str) -> bool {
+        self.owner_brain_runtime(plugin_id, "commitments_enabled").is_some()
+    }
+
+    pub(crate) async fn commitments_rpc(&self, plugin_id: &str, profile: &str, mut params: Value) -> Result<Value, String> {
+        let rt = self.owner_brain_runtime(plugin_id, "commitments_enabled")
+            .ok_or("commitments_disabled")?;
+        let body = params.as_object_mut().ok_or("invalid_commitment_request")?;
+        // Never forward caller authority arguments.
+        body.insert("audience".into(), json!("owner_only"));
+        body.insert("profile".into(), json!(profile));
+        let timeout = Duration::from_secs(2);
+        let value = tokio::time::timeout(timeout, rt.request("commitments.lifecycle", params, timeout))
+            .await.map_err(|_| "commitment_timeout")??;
+        if serde_json::to_vec(&value).map_or(true, |v| v.len() > 128 * 1024) {
+            return Err("invalid_commitment_response".into());
+        }
+        Ok(value)
+    }
+
+    /// The pilot permits only a named API-2 decision process with an empty
+    /// manifest permission set and an explicit enabled flag.
+    pub(crate) fn local_ambient_decision_available(&self, plugin_id: &str) -> bool {
+        self.owner_brain_runtime(plugin_id, "enabled").is_some()
+    }
+
+    fn owner_brain_runtime(&self, plugin_id: &str, enabled_key: &str) -> Option<Runtime> {
+        let g = self.inner.lock().unwrap();
+        let p = g.plugins.get(plugin_id)?;
+        if p.manifest.api != 2 || !p.manifest.permissions.is_empty() || !p.manifest.provides.is_empty() {
+            return None;
+        }
+        let enabled = g.state.get(plugin_id).and_then(|state| state.settings.get(enabled_key))
+            .and_then(Value::as_bool) == Some(true);
+        p.rt.as_ref().filter(|rt| enabled && rt.running()).cloned()
+    }
+
+    /// The explicit `.local` method forces the offline rule regardless of races
+    /// with the plugin's independently configurable network strategy.
+    pub(crate) async fn call_local_ambient_decide(
         &self,
         plugin_id: &str,
         req: &crate::ambient_policy::DecisionRequest,
-        current_generation: u64,
         now_ms: u64,
     ) -> crate::ambient_policy::ValidatedDecision {
-        use crate::ambient_policy::{
-            ReasonCode, ValidatedDecision, validate_decision_response,
-        };
-        if req.candidates.is_empty() {
+        use crate::ambient_policy::{ReasonCode, ValidatedDecision, validate_decision_response};
+        if req.candidates.is_empty() || req.remaining_ms == 0 {
             return ValidatedDecision::reject(ReasonCode::NoRelevantCandidate);
         }
-        let rt = {
-            let g = self.inner.lock().unwrap();
-            g.plugins.get(plugin_id).and_then(|p| p.rt.clone()).filter(|rt| rt.running())
-        };
-        let Some(rt) = rt else {
+        let Some(rt) = self.owner_brain_runtime(plugin_id, "enabled") else {
             return ValidatedDecision::reject(ReasonCode::PluginUnavailable);
         };
-        let timeout_ms = req.remaining_ms.clamp(1, 4_000);
+        let timeout_ms = req.remaining_ms.min(4_000);
         let deadline_ms = now_ms.saturating_add(timeout_ms);
-        let params = match serde_json::to_value(req) {
-            Ok(v) => v,
-            Err(_) => return ValidatedDecision::reject(ReasonCode::MalformedReply),
+        let timeout = Duration::from_millis(timeout_ms);
+        let Ok(params) = serde_json::to_value(req) else {
+            return ValidatedDecision::reject(ReasonCode::MalformedReply);
         };
-        let call = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            rt.request("ambient.decide", params, Duration::from_millis(timeout_ms)),
-        )
-        .await;
-        let raw = match call {
-            Err(_) => {
-                return validate_decision_response(
-                    req,
-                    None,
-                    current_generation,
-                    deadline_ms.saturating_add(1),
-                    deadline_ms,
-                );
-            }
+        let raw = match tokio::time::timeout(timeout, rt.request("ambient.decide.local", params, timeout)).await {
+            Err(_) => return ValidatedDecision::reject(ReasonCode::PluginTimeout),
             Ok(Err(_)) => return ValidatedDecision::reject(ReasonCode::PluginUnavailable),
             Ok(Ok(value)) => match serde_json::to_string(&value) {
-                Ok(s) => s,
-                Err(_) => return ValidatedDecision::reject(ReasonCode::MalformedReply),
+                Ok(s) if s.len() <= 4_096 => s,
+                _ => return ValidatedDecision::reject(ReasonCode::MalformedReply),
             },
         };
-        validate_decision_response(req, Some(&raw), current_generation, now_ms, deadline_ms)
+        validate_decision_response(req, Some(&raw), req.generation, crate::engine::Engine::now_ms(), deadline_ms)
     }
 }
 

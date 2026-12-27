@@ -6,6 +6,8 @@ mod alice;
 mod alice_music;
 mod ambient_audio;
 mod ambient_policy;
+mod ambient_pilot;
+mod ambient_vosk;
 mod ambient_speech;
 mod phrasespot;
 mod launchpatch;
@@ -19,6 +21,7 @@ mod live_stats;
 mod buttons;
 mod sounds;
 mod speakervol;
+mod commitments;
 mod cmdspot;
 mod counter;
 mod delayed;
@@ -844,52 +847,87 @@ async fn run(f: Flags, store: settings::Store) {
         let e_np = Arc::downgrade(&engine);
         let e_br = Arc::downgrade(&engine);
         let e_say_out = Arc::downgrade(&engine);
-        let st_dnd = store.clone();
+        let e_after = Arc::downgrade(&engine);
         let _ = home::scenarios::set_ext_hooks(home::scenarios::ScenarioExtHooks {
-            night_pause: Arc::new(move |enabled, respect_dnd| {
-                let Some(e) = e_np.upgrade() else {
-                    return Err("движок недоступен".into());
+            night_pause: Arc::new(move |enabled, respect_dnd, until| {
+                let e = e_np.upgrade().ok_or("движок недоступен")?;
+                let deadline = if enabled {
+                    until.as_deref().map(|t| {
+                        home::scenarios::next_local_occurrence(&e.store.now(), t)
+                            .ok_or("не удалось определить конец ночной паузы")
+                    }).transpose()?
+                } else {
+                    None
                 };
-                if respect_dnd && !enabled && st_dnd.with(|s| s.dnd()) {
-                    // В DND снимаем собственную ночную паузу, но озвучка/музыка остаются тихими.
-                    log::info!("сценарий: DND активен при снятии night_pause");
-                }
-                let mut pol = e.ambient_policy.lock().unwrap();
-                pol.silencers.night_pause = enabled;
                 if enabled {
-                    pol.bump_generation();
-                }
-                drop(pol);
-                if enabled {
+                    // Stop any background path now, even if persistence fails.
                     e.cancel_ambient(ambient_speech::CancelReason::AmbientDisabled);
+                    e.ambient_policy.lock().unwrap().silencers.night_pause = true;
+                }
+                e.store.update::<std::io::Error>(|s| {
+                    s.ambient.night_pause = enabled;
+                    s.ambient.night_pause_until_ms = deadline;
+                    Ok(())
+                }).map_err(|e| format!("ночная пауза не сохранена: {e}"))?;
+                e.ambient_policy.lock().unwrap().silencers.night_pause = enabled;
+                if respect_dnd && !enabled && e.store.with(|s| s.dnd()) {
+                    log::info!("сценарий: DND остаётся активным после ночной паузы");
                 }
                 Ok(())
             }),
             briefing: Arc::new(move |sources, _async_mode| {
-                let Some(e) = e_br.upgrade() else {
-                    return Err("движок недоступен".into());
-                };
-                if e.store.with(|s| s.dnd()) {
-                    return Err("DND активен — брифинг отложен".into());
+                let e = e_br.upgrade().ok_or("движок недоступен")?;
+                if !e.scenario_output_allowed() {
+                    return Err("Брифинг пропущен: сейчас тихий режим или занят звук.".into());
                 }
-                // Асинхронный многоисточниковый сборщик подключается с jarvis-brain-ext в фазе C.
-                Ok(home::scenarios::BriefingReport {
-                    status: vec!["Система работает штатно.".into()],
-                    changes: vec![],
-                    risk: vec![],
-                    needs_confirm: vec![],
-                    failed_sources: sources,
-                })
+                // run() already uses a scenario worker; bound the single asynchronous
+                // source call here so a lost provider cannot block other scenarios.
+                let mut report = home::scenarios::BriefingReport::default();
+                let sources = if sources.is_empty() {
+                    vec!["weather".into(), "missed".into()]
+                } else {
+                    sources
+                };
+                for source in sources {
+                    match source.as_str() {
+                        "weather" => {
+                            let weather = e.rt.block_on(async {
+                                tokio::time::timeout(std::time::Duration::from_secs(3), e.host.briefing_weather())
+                                    .await.ok().flatten()
+                            });
+                            if let Some(weather) = weather {
+                                report.status.push(weather);
+                            } else {
+                                report.failed_sources.push("погода".into());
+                            }
+                        }
+                        "missed" => {
+                            let n = e.timers.missed_count(e.store.now().timestamp().as_second());
+                            report.changes.push(if n == 0 {
+                                "Новых пропущенных объявлений и напоминаний нет.".into()
+                            } else {
+                                format!("Пропущенных объявлений и напоминаний: {n}.")
+                            });
+                        }
+                        "news" => report.failed_sources.push("новости".into()),
+                        "mac" => report.failed_sources.push("статус Mac".into()),
+                        _ => {
+                            if !report.failed_sources.iter().any(|s| s == "неизвестный источник") {
+                                report.failed_sources.push("неизвестный источник".into());
+                            }
+                        }
+                    }
+                }
+                Ok(report)
             }),
             say_with_outcome: Arc::new(move |text| {
-                let Some(e) = e_say_out.upgrade() else {
-                    return Err("движок недоступен".into());
-                };
-                if e.store.with(|s| s.dnd()) {
-                    return Err("DND активен — озвучка пропущена".into());
+                let e = e_say_out.upgrade().ok_or("движок недоступен")?;
+                if !e.scenario_output_allowed() {
+                    return Err("Озвучка пропущена: сейчас тихий режим или занят звук.".into());
                 }
-                e.say_aloud(&text, std::time::Duration::from_secs(18))
+                e.say_scenario_checked(&text)
             }),
+            may_play_after_briefing: Arc::new(move || e_after.upgrade().is_some_and(|e| e.scenario_output_allowed())),
         });
     }
     {
@@ -970,9 +1008,18 @@ async fn run(f: Flags, store: settings::Store) {
         }));
         let repeat_store = store.clone();
         timers.set_repeat_alarms(move || repeat_store.with(|s| s.alarm_repeat));
+        commitments::start(&engine);
         timers.start(
             move || st.with(|s| s.now()),
             move |item| {
+                if commitments::is_managed(&item.id) {
+                    if let Some(e) = e_weak.upgrade()
+                        && e.rt.block_on(commitments::on_due(&e, &item))
+                    {
+                        commitments::deliver_neutral(&e);
+                    }
+                    return;
+                }
                 log::info!("таймер/будильник сработал: {:?} «{}»", item.kind, item.label);
                 let Some(e) = e_weak.upgrade() else { return };
                 if item.kind == timers::Kind::Reminder {

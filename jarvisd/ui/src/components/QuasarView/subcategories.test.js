@@ -16,7 +16,9 @@ test("home overview retains configured order and diagnostics contains native met
   assert.deepEqual(widgetsForSection("chat", widgets), ["chat","events"]);
   assert.deepEqual(widgetsForSection("diagnostics", widgets), ["logs","metrics","updates"]);
   assert.equal(homeSection(url("/?section=chat#alarms")), "schedule");
-  assert.equal(homeSection(url("/#alarms")), "overview");
+  assert.equal(homeSection(url("/#alarms")), "schedule");
+  assert.equal(homeSection(url("/#timers")), "schedule");
+  assert.equal(homeSection(url("/#reminders")), "schedule");
 });
 test("installed, catalog and updates categories use the existing inventory filter semantics", () => {
   assert.equal(catalogFilter("installed", "all"), "installed");

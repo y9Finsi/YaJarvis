@@ -36,9 +36,8 @@ export function sectionTabs(path, sections) {
 }
 
 export function homeSection(url) {
-  const section = selectedSection(url, HOME_SECTIONS);
-  if (["#alarms", "#timers", "#reminders"].includes(url.hash) && section !== "overview") return "schedule";
-  return section;
+  if (["#alarms", "#timers", "#reminders"].includes(url.hash)) return "schedule";
+  return selectedSection(url, HOME_SECTIONS);
 }
 
 const homeWidgets = {

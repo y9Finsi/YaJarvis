@@ -27,7 +27,15 @@
   let sp = $derived(state?.speaker || {});
   let ambientCap = $derived(state?.capabilities?.ambient);
   let ambientContract = $derived(ambientCap?.version === "1.0");
+  let ambientAvailable = $derived(hasCapability(state, "ambient"));
   let ambientReported = $derived(ambientContract && !!state?.ambient?.aggregates);
+  let ambientAggBadge = $derived.by(() => {
+    if (!ambientContract) return { text: "не поддерживается", cls: "" };
+    if (ambientAvailable && ambientReported) return { text: "доступно", cls: "ok" };
+    if (!ambientAvailable && ambientReported) return { text: "данные сохранены", cls: "warn" };
+    if (!ambientAvailable) return { text: "не подключено", cls: "" };
+    return { text: "нет данных", cls: "" };
+  });
   let quietCap = $derived(state?.capabilities?.quiet_hours);
   let quietSupported = $derived(hasCapability(state, "quiet_hours"));
   let agg = $derived(summarizeAggregates(state?.ambient));
@@ -112,8 +120,6 @@
   <QuasarSubnav {tabs} active={category} vertical label="Настройки: разделы" />
   <div class="q-inner-content">
   {#if category === "general"}
-  <QuasarPinned mode="manage" training={sidebar?.training} />
-
   <section class="q-section" aria-label="Оформление панели">
     <div class="q-section-head">
       <h2 class="q-section-title">Оформление панели</h2>
@@ -132,6 +138,8 @@
       </p>
     </div>
   </section>
+
+  <QuasarPinned mode="manage" training={sidebar?.training} />
 
   <section class="q-section" aria-label="3D-модель">
     <div class="q-section-head">
@@ -172,6 +180,30 @@
         <button type="button" class="q-btn" onclick={requestModelReset}>Сбросить ракурс</button>
       </div>
       <p class="q-muted">Цвет, вращение и режим отображения сохраняются только в этом браузере.</p>
+    </div>
+  </section>
+
+  <section class="q-section" aria-label="Управление панелью">
+    <div class="q-section-head">
+      <h2 class="q-section-title">Управление панелью</h2>
+    </div>
+    <div class="q-panel q-pref-card">
+      <div class="preferences">
+        <button type="button" class="q-card-link" onclick={openQuickFind}>
+          <span class="q-card-link-ic">{@html icon("search")}</span>
+          <span class="q-card-link-body">
+            <b>Поиск по настройкам</b>
+            <small>Ctrl/Cmd + K</small>
+          </span>
+        </button>
+        <button type="button" class="q-card-link" onclick={logout}>
+          <span class="q-card-link-ic">{@html icon("x")}</span>
+          <span class="q-card-link-body">
+            <b>Выйти</b>
+            <small>Завершить сеанс панели</small>
+          </span>
+        </button>
+      </div>
     </div>
   </section>
 
@@ -219,40 +251,46 @@
   <section class="q-section" aria-label="Агрегаты фона">
     <div class="q-section-head">
       <h2 class="q-section-title">Фоновое участие — статистика</h2>
-      <span class="q-badge" class:ok={ambientReported}>
-        {ambientReported ? "доступно" : !ambientContract ? "не поддерживается" : !hasCapability(state, "ambient") ? "не подключено" : "нет данных"}
+      <span class="q-badge" class:ok={ambientAggBadge.cls === "ok"} class:warn={ambientAggBadge.cls === "warn"}>
+        {ambientAggBadge.text}
       </span>
     </div>
     <div class="q-panel">
       {#if !ambientContract}
         <p class="q-muted">Статистика фонового режима не поддерживается в этой версии ядра.</p>
-      {:else if !hasCapability(state, "ambient")}
-        <p class="q-muted">
-          {capabilityReason(state, "ambient", "Статистика фонового режима пока не подключена.")}
-        </p>
-      {:else if !ambientReported}
-        <p class="q-muted">Данных статистики пока нет.</p>
       {:else}
-        <div class="q-spec-grid">
-          <div class="q-spec-card">
-            <div class="lbl">STT сегодня</div>
-            <div class="val">{agg.sttUsed?.toFixed(1) ?? "—"} / {agg.sttCap?.toFixed(1) ?? "—"} мин</div>
+        {#if !ambientAvailable}
+          <p class="q-muted">
+            {capabilityReason(state, "ambient", "Фоновый провайдер сейчас не подключён.")}
+            {#if ambientReported} Ниже показаны уже накопленные счётчики.{/if}
+          </p>
+        {/if}
+        {#if !ambientReported}
+          {#if ambientAvailable}
+            <p class="q-muted">Данных статистики пока нет.</p>
+          {/if}
+        {:else}
+          <div class="q-spec-grid">
+            <div class="q-spec-card">
+              <div class="lbl">STT сегодня</div>
+              <div class="val">{agg.sttUsed?.toFixed(1) ?? "—"} / {agg.sttCap?.toFixed(1) ?? "—"} мин</div>
+            </div>
+            <div class="q-spec-card">
+              <div class="lbl">Расход сегодня</div>
+              <div class="val">${agg.costUsed?.toFixed(4) ?? "—"} / ${agg.costCap?.toFixed(2) ?? "—"}</div>
+            </div>
+            <div class="q-spec-card">
+              <div class="lbl">Задержка p50 / p95</div>
+              <div class="val">{agg.latencyP50Ms ?? "—"} / {agg.latencyP95Ms ?? "—"} мс</div>
+            </div>
+            <div class="q-spec-card">
+              <div class="lbl">Решения / исходы</div>
+              <div class="val">{agg.decisionCalls ?? "—"} · {agg.completed ?? "—"}/{agg.skipped ?? "—"}/{agg.interrupted ?? "—"}/{agg.errors ?? "—"}</div>
+              <div class="sub">завершено / пропуск / перебито / ошибок</div>
+            </div>
           </div>
-          <div class="q-spec-card">
-            <div class="lbl">Расход сегодня</div>
-            <div class="val">${agg.costUsed?.toFixed(4) ?? "—"} / ${agg.costCap?.toFixed(2) ?? "—"}</div>
-          </div>
-          <div class="q-spec-card">
-            <div class="lbl">Задержка p50 / p95</div>
-            <div class="val">{agg.latencyP50Ms ?? "—"} / {agg.latencyP95Ms ?? "—"} мс</div>
-          </div>
-          <div class="q-spec-card">
-            <div class="lbl">Решения / исходы</div>
-            <div class="val">{agg.decisionCalls ?? "—"} · {agg.completed ?? "—"}/{agg.skipped ?? "—"}/{agg.interrupted ?? "—"}/{agg.errors ?? "—"}</div>
-            <div class="sub">завершено / пропуск / перебито / ошибок</div>
-          </div>
-        </div>
-        <p class="q-muted">Только числовые счётчики, без текстов и аудиозаписей.</p>
+          <p class="q-muted">Только числовые счётчики, без текстов и аудиозаписей.</p>
+        {/if}
       {/if}
     </div>
   </section>

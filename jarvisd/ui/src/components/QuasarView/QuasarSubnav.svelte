@@ -3,9 +3,17 @@
   import { icon } from "#helpers/core.js";
   let { tabs, active, label, vertical = false } = $props();
   let navEl = $state();
+  let fadeLeft = $state(false);
+  let fadeRight = $state(false);
 
   function hasBadge(badge) {
     return badge !== undefined && badge !== null && badge !== "" && badge !== 0 && badge !== false;
+  }
+
+  function updateFades() {
+    if (!navEl || vertical) { fadeLeft = false; fadeRight = false; return; }
+    fadeLeft = navEl.scrollLeft > 4;
+    fadeRight = navEl.scrollLeft + navEl.clientWidth < navEl.scrollWidth - 4;
   }
 
   $effect(() => {
@@ -14,11 +22,11 @@
     if (!nav) return;
     function reveal() {
       const item = nav.querySelector('[aria-current="page"]');
-      if (!item || item.dataset.section !== current) return;
-      const visible = nav.getBoundingClientRect();
-      const bounds = item.getBoundingClientRect();
-      if (bounds.left < visible.left) nav.scrollLeft += bounds.left - visible.left;
-      if (bounds.right > visible.right) nav.scrollLeft += bounds.right - visible.right;
+      if (item && item.dataset.section === current && !vertical && nav.scrollWidth > nav.clientWidth + 1) {
+        const targetLeft = item.offsetLeft - (nav.clientWidth - item.offsetWidth) / 2;
+        nav.scrollLeft = Math.max(0, Math.min(targetLeft, nav.scrollWidth - nav.clientWidth));
+      }
+      updateFades();
     }
     void tick().then(reveal);
     const observer = new ResizeObserver(reveal);
@@ -27,7 +35,8 @@
   });
 </script>
 
-<nav class="q-subnav" class:q-side={vertical} aria-label={label} bind:this={navEl}>
+<div class="q-subnav-wrap" class:q-side-wrap={vertical} class:fade-left={fadeLeft} class:fade-right={fadeRight}>
+<nav class="q-subnav" class:q-side={vertical} aria-label={label} bind:this={navEl} onscroll={updateFades}>
   {#each tabs as tab (tab.id)}
     <a class="q-nav-pill q-subnav-item" class:active={active === tab.id} href={tab.href} data-section={tab.id} data-q-focus
       aria-current={active === tab.id ? "page" : undefined}>
@@ -39,8 +48,30 @@
     </a>
   {/each}
 </nav>
+</div>
 
 <style>
+  .q-subnav-wrap {
+    position: relative;
+    min-width: 0;
+    width: 100%;
+  }
+  .q-subnav-wrap::before,
+  .q-subnav-wrap::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 1px;
+    width: 28px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 160ms var(--q-ease);
+    z-index: 2;
+  }
+  .q-subnav-wrap::before { left: 0; background: linear-gradient(to right, var(--q-bg), transparent); }
+  .q-subnav-wrap::after { right: 0; background: linear-gradient(to left, var(--q-bg), transparent); }
+  .q-subnav-wrap.fade-left::before,
+  .q-subnav-wrap.fade-right::after { opacity: 1; }
   /* Horizontal subnav uses a clean underline indicator; vertical desktop
      sidebar uses 44px rows with 12px radius and soft blue active fill. */
   .q-subnav {
@@ -52,11 +83,12 @@
     min-width: 0;
     width: 100%;
     overflow-x: auto;
-    scrollbar-width: thin;
+    scrollbar-width: none;
     overscroll-behavior-x: contain;
     border-bottom: 1px solid var(--q-border);
     scroll-margin-top: calc(var(--q-sticky-h, 58px) + 12px);
   }
+  .q-subnav::-webkit-scrollbar { display: none; }
   .q-subnav :global(.q-subnav-item) {
     position: relative;
     flex: none;
@@ -110,6 +142,7 @@
   }
   .side-icon { display: none; }
   @media (min-width: 1101px) {
+    .q-side-wrap::before, .q-side-wrap::after { display: none; }
     .q-side {
       flex-direction: column;
       justify-content: flex-start;

@@ -1,6 +1,11 @@
 <script module>
-  const stockFilters = $state({ query: "", status: "all", source: "all", category: "", sort: "popular" });
-  const quasarFilters = $state({ query: "", status: "installed", source: "all", category: "", sort: "popular" });
+  const makeFilters = (status) => ({ query: "", status, source: "all", category: "", sort: "popular" });
+  const stockFilters = $state(makeFilters("all"));
+  const quasarFiltersBySection = $state({
+    installed: makeFilters("installed"),
+    catalog: makeFilters("available"),
+    updates: makeFilters("updates"),
+  });
 </script>
 
 <script>
@@ -24,8 +29,8 @@
   const sorts = [["popular", "Сначала популярные"], ["installed", "Сначала установленные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
 
   let { catalog } = $props();
-  let filters = $derived($uiView === "quasar" ? quasarFilters : stockFilters);
   let extensionSection = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
+  let filters = $derived($uiView === "quasar" ? (quasarFiltersBySection[extensionSection] || quasarFiltersBySection.installed) : stockFilters);
   let selectedStatus = $derived($uiView === "quasar" ? catalogFilter(extensionSection, filters.status) : filters.status);
   let statusOptions = $derived($uiView === "quasar"
     ? (extensionSection === "catalog" ? statuses.filter(([id]) => id === "all" || id === "available") : [])
@@ -72,6 +77,13 @@
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
+  let updateTotal = $derived(catalog?.updates?.length || (catalog?.plugins || []).filter((p) => p.hasUpdate).length);
+  let updateNames = $derived((catalog?.updates || []).map((u) => u.name).filter(Boolean).join(", "));
+  let updateFilteredHint = $derived(
+    extensionSection === "updates" && hasAnyFilter && updateTotal > items.length
+      ? `Фильтр скрывает часть обновлений: показано ${items.length} из ${updateTotal}. «Обновить все» обновит все ${updateTotal}.`
+      : ""
+  );
   let loadingCatalog = $derived.by(() => {
     if (!catalog) return true;
     if (filters.source === "community") return !catalog.communityEmpty && !catalog.communityError && !items.length;
@@ -144,12 +156,17 @@
     <div class="row cat-context">
       <button id="cat-refresh" class="btn" type="button" disabled={!!busy} onclick={() => run("refresh", refreshConnectionCatalog)}>{busy === "refresh" ? "Обновляю…" : "Обновить список"}</button>
       {#if extensionSection === "updates" && catalog?.canUpdate}
-        <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
+        <button id="cat-update" class="btn primary" type="button" disabled={!!busy}
+          title={updateNames ? `Обновятся: ${updateNames}` : undefined}
+          onclick={() => run("update", updateConnectionPlugins)}>
+          {busy === "update" ? "Обновляю…" : updateTotal ? `Обновить все (${updateTotal})` : "Обновить все"}
+        </button>
       {:else if extensionSection === "catalog"}
         <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
         <button id="cat-file" class="btn" type="button" disabled={!!busy} onclick={() => filePicker.click()}>{busy === "file" ? "Устанавливаю…" : "Выбрать .zip"}</button>
       {/if}
     </div>
+    {#if updateFilteredHint}<small class="muted cat-third-party" role="status">{updateFilteredHint}</small>{/if}
     {#if extensionSection === "catalog"}<small class="muted cat-third-party">Сторонние плагины автор YaJarvis не проверяет — ставьте то, чему доверяете. <a href="https://docs.neewfpv.com/yajarvis/dev/plugins-manifest/" target="_blank" rel="noopener">Как сделать свой</a>{#if catalog?.freeSpace} · Свободно {catalog.freeSpace} МБ.{/if}</small>{/if}
   {:else}
     <div class="cat-tools">

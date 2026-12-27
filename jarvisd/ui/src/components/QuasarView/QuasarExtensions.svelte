@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import QuasarSubnav from "./QuasarSubnav.svelte";
-  import { EXTENSION_SECTIONS, sectionTabs, selectedSection } from "./subcategories.js";
+  import { EXTENSION_SECTIONS, selectedSection } from "./subcategories.js";
+  import { extensionSectionTabs } from "./navigation.js";
   import { api, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
   import { pluginUpdates } from "#state/plugins.js";
@@ -11,11 +12,7 @@
 
   let { children } = $props();
   let updateCount = $derived($pluginUpdates.length);
-  let tabs = $derived(
-    sectionTabs("/plugins", EXTENSION_SECTIONS).map((tab) =>
-      tab.id === "updates" && updateCount > 0 ? { ...tab, badge: updateCount } : tab
-    )
-  );
+  let tabs = $derived(extensionSectionTabs(updateCount));
   let category = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
   let macCap = $derived($speaker?.capabilities?.mac);
   let hasMac = $derived(hasCapability($speaker, "mac"));

@@ -59,10 +59,25 @@ test("QuasarSettings removes duplicate QuasarStats, reuses QuasarPinned and sepa
 test("QuasarExtensions passes updates badge to QuasarSubnav and Catalog removes duplicate nav links", () => {
   const extensions = read("components/QuasarView/QuasarExtensions.svelte");
   const catalog = read("routes/plugins/components/Catalog.svelte");
-  assert.match(extensions, /tab\.id === "updates" && updateCount > 0 \? \{ \.\.\.tab, badge: updateCount \} : tab/);
+  assert.match(extensions, /extensionSectionTabs\(updateCount\)/);
   assert.match(extensions, /<QuasarSubnav \{tabs\}/);
   assert.doesNotMatch(catalog, /href="\/plugins\?section=catalog"/);
   assert.doesNotMatch(catalog, /href="\/plugins\?section=updates"/);
+});
+
+test("Quasar review regressions: isolated filters, update links, ambient aggregates and collapsed pins", () => {
+  const catalog = read("routes/plugins/components/Catalog.svelte");
+  const home = read("components/QuasarView/QuasarHome.svelte");
+  const settings = read("components/QuasarView/QuasarSettings.svelte");
+  const pinned = read("components/QuasarView/QuasarPinned.svelte");
+  assert.match(catalog, /quasarFiltersBySection/);
+  assert.match(catalog, /Обновить все \(\$\{updateTotal\}\)/);
+  assert.match(home, /href="\/plugins\?section=updates"/);
+  assert.doesNotMatch(home, /href="\/plugins"/);
+  assert.match(settings, /данные сохранены/);
+  assert.match(settings, /Ниже показаны уже накопленные счётчики/);
+  assert.match(pinned, /<dialog/);
+  assert.match(pinned, /!\\?\$pinnedSections\.some\(\(saved\) => samePinUrl\(saved, entry\[2\]\)\)/);
 });
 
 test("Catalog preserves Stock controls, handles partial errors, and exposes mobile filter toggle in Quasar", () => {

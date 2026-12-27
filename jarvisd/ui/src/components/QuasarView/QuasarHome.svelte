@@ -201,12 +201,12 @@
         <a class="q-btn" href="/security#updates">Ядро {updates.core.version}</a>
       {/if}
       {#if updates.official.length}
-        <a class="q-btn" href="/plugins" title={names(updates.official)}>
+        <a class="q-btn" href="/plugins?section=updates" title={names(updates.official)}>
           {updates.official.length === 1 ? updates.official[0].name : "Плагины: " + names(updates.official)}
         </a>
       {/if}
       {#if updates.community.length}
-        <a class="q-btn" href="/plugins" title={names(updates.community)}>
+        <a class="q-btn" href="/plugins?section=updates" title={names(updates.community)}>
           Сообщество: {names(updates.community)}
         </a>
       {/if}
@@ -220,8 +220,16 @@
       <QuasarSubnav tabs={homeTabs} active={category} label="Главная: разделы" />
     </div>
     {#if category === "overview"}
-      <button type="button" class="q-btn q-edit-toggle" aria-expanded={editing} onclick={() => editing = !editing}>
-        {editing ? "Готово" : "Настроить сетку"}
+      <button
+        type="button"
+        class="q-btn q-edit-toggle"
+        aria-expanded={editing}
+        aria-label={editing ? "Готово" : "Настроить сетку"}
+        title={editing ? "Готово" : "Настроить сетку"}
+        onclick={() => editing = !editing}
+      >
+        <span class="q-edit-icon" aria-hidden="true">{@html icon(editing ? "check" : "tune")}</span>
+        <span class="q-edit-label">{editing ? "Готово" : "Настроить сетку"}</span>
       </button>
     {/if}
   </div>
@@ -305,17 +313,29 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    gap: 8px;
+    flex-wrap: nowrap;
     min-width: 0;
   }
   .q-home-subnav-wrap {
-    flex: 1 1 260px;
+    flex: 1 1 auto;
     min-width: 0;
   }
   .q-edit-toggle {
     flex: none;
     margin-left: auto;
+    gap: 6px;
+  }
+  .q-edit-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+  }
+  .q-edit-icon :global(.ic) {
+    width: 16px;
+    height: 16px;
   }
   .q-home-editor,
   .q-surface-card,
@@ -411,6 +431,19 @@
     .q-chat-full :global(.tg) {
       height: min(560px, calc(100dvh - 120px));
       min-height: 180px;
+    }
+  }
+  @media (max-width: 600px) {
+    .q-edit-toggle {
+      width: 44px;
+      min-width: 44px;
+      height: 44px;
+      min-height: 44px;
+      padding: 0;
+      border-radius: 10px;
+    }
+    .q-edit-label {
+      display: none;
     }
   }
 </style>

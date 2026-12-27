@@ -131,7 +131,7 @@
                     <span class="q-badge">{item.statusText}</span>
                   </div>
                 {:else}
-                  <a class="q-pin-link" href={item.href} title={item.label} onclick={closeDialog}>
+                  <a class="q-pin-link" href={pinnedStockHref(item.href)} title={item.label} onclick={closeDialog}>
                     <span class="q-pin-ic">{@html icon(item.glyph)}</span>
                     <span class="q-pin-text">{item.label}</span>
                   </a>
@@ -384,8 +384,8 @@
   .q-pin-ic :global(.ic) { width: 15px; height: 15px; }
   .is-unavailable { opacity: 0.55; cursor: default; }
 
-  .q-pin-summary { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; background: var(--q-card); border-radius: 16px; color: var(--q-text); font: inherit; font-size: 14px; cursor: pointer; text-align: left; }
-  .q-pin-summary:hover { background: var(--q-hover); border-color: var(--q-border-strong); }
+  .q-pin-summary { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; background: transparent; border-radius: 16px; color: var(--q-text); font: inherit; font-size: 14px; cursor: pointer; text-align: left; }
+  .q-pin-summary:hover { background: rgba(255, 255, 255, 0.04); border-color: var(--q-border-strong); }
   .q-pin-summary-count { color: var(--q-text); font-weight: 500; }
   .q-pin-summary-action { display: inline-flex; align-items: center; gap: 4px; color: var(--q-accent); font-size: 13px; font-weight: 500; flex: none; }
   .q-pin-summary-action :global(.ic) { width: 14px; height: 14px; }
@@ -396,9 +396,9 @@
   .q-pin-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--q-border); }
   .q-pin-sheet-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
   .q-pin-sheet-body { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; overflow-y: auto; }
-  .q-pin-undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: var(--q-elevated); font-size: 13px; }
+  .q-pin-undo { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: transparent; font-size: 13px; }
   .q-pin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-  .q-pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 4px 6px 4px 12px; border: 1px solid var(--q-border); border-radius: 12px; background: rgba(255, 255, 255, 0.02); }
+  .q-pin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 4px 6px 4px 12px; border: 1px solid var(--q-border); border-radius: 12px; background: transparent; }
   .q-pin-link { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 36px; color: var(--q-text); text-decoration: none; font-size: 13px; line-height: 1.3; }
   a.q-pin-link:hover { color: var(--q-accent); }
   .q-pin-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
@@ -408,7 +408,7 @@
   .q-pin-toggle:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.05); }
   .q-pin-toggle[aria-pressed="true"] { color: var(--q-accent); background: var(--q-accent-soft); border-color: rgba(106, 169, 255, 0.32); }
   .q-pin-browser { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--q-border); }
-  .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: var(--q-input); color: var(--q-text-2); }
+  .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: transparent; color: var(--q-text-2); }
   .q-pin-search:focus-within { border-color: var(--q-accent); }
   .q-pin-search :global(.ic) { width: 16px; height: 16px; flex: none; }
   .q-pin-search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; background: none; color: var(--q-text); font: inherit; font-size: 14px; }

@@ -35,7 +35,7 @@
 
 <style>
   .q-ambient-link {
-    background: var(--q-card);
+    background: transparent;
     border-radius: 16px;
     flex-direction: row;
     align-items: center;

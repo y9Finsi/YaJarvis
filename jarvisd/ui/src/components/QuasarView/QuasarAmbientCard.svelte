@@ -429,7 +429,7 @@
 
 <style>
   .q-section-title { font-size: 16px; line-height: 22px; font-weight: 600; }
-  .q-panel { background: var(--q-card); border-radius: 16px; }
+  .q-panel { background: transparent; border-radius: 16px; }
   .q-vosk-details { gap: 12px; }
   .q-vosk-summary { cursor: pointer; font-size: 14px; font-weight: 500; color: var(--q-text); min-height: 28px; display: flex; align-items: center; }
   .q-vosk-form { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; border-top: 1px solid var(--q-border); }

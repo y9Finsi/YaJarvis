@@ -437,14 +437,14 @@
   .q-settings-search { min-height: 36px; gap: 6px; padding-inline: 12px; }
   .q-settings-search :global(.ic) { width: 15px; height: 15px; }
   .q-section-title { font-size: 16px; line-height: 22px; font-weight: 600; }
-  .q-panel { background: var(--q-card); border-radius: 16px; }
+  .q-panel { background: transparent; border-radius: 16px; }
   .q-pref-card { padding: 8px 12px; gap: 0; }
   .q-pref-card .preferences { display: grid; gap: 2px; }
   .q-muted, .q-small { font-size: 13px; line-height: 19px; overflow-wrap: anywhere; }
   .q-mono { font-family: var(--q-mono); font-size: 12px; }
   .q-btn { min-height: 36px; border-radius: 10px; }
-  .q-spec-card { background: var(--q-card); border-radius: 16px; padding: 14px 16px; }
-  .q-card-link { min-height: 48px; margin-top: 4px; border-radius: 10px; background: var(--q-elevated); border-color: var(--q-border); }
+  .q-spec-card { background: transparent; border-radius: 16px; padding: 14px 16px; }
+  .q-card-link { min-height: 48px; margin-top: 4px; border-radius: 10px; background: transparent; border-color: var(--q-border); }
   .q-card-link-body b { white-space: normal; overflow-wrap: anywhere; }
   .q-card-link-body small { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
   .pref-row .pref-t { white-space: normal; display: grid; gap: 2px; overflow-wrap: anywhere; }

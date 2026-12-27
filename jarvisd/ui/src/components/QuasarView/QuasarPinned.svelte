@@ -403,10 +403,10 @@
   a.q-pin-link:hover { color: var(--q-accent); }
   .q-pin-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }
   .q-pin-actions { display: flex; align-items: center; gap: 4px; flex: none; }
-  .q-pin-move { min-width: 32px; min-height: 32px; padding: 0; border-radius: 999px; background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); }
-  .q-pin-toggle { flex: none; min-height: 32px; padding: 0 12px; border-radius: 999px; background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); font-size: 12px; }
-  .q-pin-toggle:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.05); }
-  .q-pin-toggle[aria-pressed="true"] { color: var(--q-accent); background: var(--q-accent-soft); border-color: rgba(106, 169, 255, 0.32); }
+  .q-pin-move { min-width: 32px; min-height: 32px; padding: 0; border-radius: var(--q-radius-ctl); background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); }
+  .q-pin-toggle { flex: none; min-height: 32px; padding: 0 12px; border-radius: var(--q-radius-ctl); background: transparent; border-color: var(--q-border-strong); color: var(--q-text-2); font-size: 12px; }
+  .q-pin-toggle:hover { color: var(--q-text); background: rgba(255, 255, 255, 0.04); }
+  .q-pin-toggle[aria-pressed="true"] { color: var(--q-accent); background: transparent; border-color: rgba(106, 169, 255, 0.58); }
   .q-pin-browser { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--q-border); }
   .q-pin-search { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 12px; border: 1px solid var(--q-border-strong); border-radius: 12px; background: transparent; color: var(--q-text-2); }
   .q-pin-search:focus-within { border-color: var(--q-accent); }

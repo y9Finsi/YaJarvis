@@ -30,4 +30,8 @@
   button {min-width:42px;min-height:32px;padding:0 8px;border:1px solid #e5484d55;border-radius:7px;background:#e5484d18;color:#ff8c90;cursor:pointer;font:inherit;font-size:12px;font-weight:500;line-height:1.2}
   button:hover:not(:disabled) {background:#a4222b;color:#fff}
   button:disabled {opacity:.55;cursor:wait}
+  :global(.qview) .ambient-control button,
+  :global(.q-settings-overlay) .ambient-control button {min-height:36px;padding:0 12px;border:1px solid rgba(229,72,77,0.50);border-radius:var(--q-radius-ctl,12px);background:transparent;color:#ff8c90;font-weight:500}
+  :global(.qview) .ambient-control button:hover:not(:disabled),
+  :global(.q-settings-overlay) .ambient-control button:hover:not(:disabled) {background:rgba(229,72,77,0.14);border-color:#ff6b70;color:#fff}
 </style>

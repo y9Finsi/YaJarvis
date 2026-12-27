@@ -60,6 +60,11 @@
 
   let routeInfo = $derived(resolveQuasarRoute(route.url, activeProfileId));
   let isPinnedRoute = $derived(route.url.searchParams.has("pin"));
+  let isAiSiblingLanding = $derived(
+    route.url.pathname === "/connections" ||
+    route.url.pathname === "/characters" ||
+    route.url.pathname === "/memory"
+  );
   let activeTab = $derived(routeInfo.tab);
   let isTabHome = $derived(routeInfo.tab === "home" && routeInfo.isLanding);
   let isTabExtLanding = $derived(routeInfo.tab === "ext" && routeInfo.isLanding);
@@ -78,7 +83,7 @@
     { id: "ext", label: "Расширения", href: "/plugins", dot: hasPluginUpdates },
   ]);
 
-  let showBackBar = $derived(!isPinnedRoute && routeInfo.showBackBar);
+  let showBackBar = $derived(!isPinnedRoute && !isAiSiblingLanding && routeInfo.showBackBar);
   let backTarget = $derived(resolveBackTarget(returns, href, routeInfo));
 
   async function returnBack(event) {

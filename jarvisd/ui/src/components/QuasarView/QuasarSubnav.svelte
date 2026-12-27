@@ -99,7 +99,7 @@
     gap: 8px;
     border: 0;
     border-bottom: 2px solid transparent;
-    border-radius: 8px 8px 0 0;
+    border-radius: 0;
     background: transparent;
     color: var(--q-text-2);
     font-size: 13px;
@@ -111,7 +111,8 @@
   }
   .q-subnav :global(.q-subnav-item:hover) {
     color: var(--q-text);
-    background: rgba(255, 255, 255, 0.03);
+    background: transparent;
+    border-bottom-color: var(--q-border-strong);
   }
   .q-subnav :global(.q-subnav-item.active) {
     color: var(--q-accent);
@@ -126,8 +127,9 @@
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
-    border-radius: 999px;
-    background: var(--q-accent-soft);
+    border: 1px solid rgba(106, 169, 255, 0.45);
+    border-radius: var(--q-radius-pill);
+    background: transparent;
     color: var(--q-accent);
     font-family: var(--q-mono);
     font-size: 11px;

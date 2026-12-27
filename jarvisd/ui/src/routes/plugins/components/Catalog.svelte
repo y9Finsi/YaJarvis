@@ -290,15 +290,19 @@
   .cat-filter-reset {flex:none}
   .cat-third-party {line-height:1.45;overflow-wrap:anywhere}
   :global(.qview) .ph h1 {font-size:22px;line-height:28px;font-weight:600}
-  :global(.qview) .cat-ic.installed {color:var(--acc-ink);background:var(--acc-soft)}
-  :global(.qview) .cat-t b {min-width:0;overflow-wrap:anywhere}
+  :global(.qview) .cat-ic {background:transparent;border:1px solid var(--q-border-strong);border-radius:var(--q-radius-inner);color:var(--q-text-2)}
+  :global(.qview) .cat-ic.installed {color:var(--q-accent);background:transparent;border-color:rgba(106,169,255,0.45)}
+  :global(.qview) .cat-t b {min-width:0;font-weight:500;overflow-wrap:anywhere}
   :global(.qview) .cat-t b a {min-width:0;overflow-wrap:anywhere}
-  :global(.qview) .cat-badge {max-width:100%;overflow-wrap:anywhere}
-  :global(.qview) .cat-list {background:var(--q-card);border-radius:16px}
-  :global(.qview) .cat-row .btn {border-radius:10px;min-height:36px}
-  :global(.qview) .cat-context .btn {border-radius:10px;min-height:36px}
-  :global(.qview) .cat-search {min-height:40px;border-radius:10px}
-  :global(.qview) .cat-filter-fields select {min-height:40px;border-radius:10px}
+  :global(.qview) .cat-badge {max-width:100%;overflow-wrap:anywhere;background:transparent;border-color:var(--q-border-strong);color:var(--q-text-2);font-weight:500;font-family:var(--q-mono)}
+  :global(.qview) .cat-upd {background:transparent;border-color:rgba(106,169,255,0.55);color:var(--q-accent)}
+  :global(.qview) .cat-filter-count {background:transparent;border:1px solid rgba(106,169,255,0.45);color:var(--q-accent);font-weight:500}
+  :global(.qview) .cat-list {background:transparent;border:1px solid var(--q-border);border-radius:var(--q-radius-card);padding:0 16px}
+  :global(.qview) .cat-row .btn {border-radius:var(--q-radius-ctl);min-height:40px}
+  :global(.qview) .cat-context .btn {border-radius:var(--q-radius-ctl);min-height:40px}
+  :global(.qview) .cat-search {background:transparent;border-color:var(--q-border-strong);height:40px;min-height:40px;border-radius:var(--q-radius-ctl)}
+  :global(.qview) .cat-filter-fields select {height:40px;min-height:40px;border-radius:var(--q-radius-ctl)}
+  :global(.qview) .cat-sources button {height:32px;border-radius:var(--q-radius-inner)}
   .cat-bar {display:grid;gap:10px;margin:0 0 22px}
   .cat-tools {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:8px}
   .cat-search {display:flex;align-items:center;gap:8px;min-width:0;padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;background:var(--raise);color:var(--fg2)}

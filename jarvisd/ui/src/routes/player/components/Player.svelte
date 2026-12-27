@@ -750,6 +750,49 @@
   .dj-item.on small {
     color: color-mix(in srgb, var(--acc-ink) 78%, transparent);
   }
+  :global(.qview) .dj-tree,
+  :global(.qview) .dj-detail,
+  :global(.qview) .dj-qbar {
+    background: transparent;
+    border: 1px solid var(--q-border);
+    border-radius: var(--q-radius-card);
+    box-shadow: none;
+  }
+  :global(.qview) .dj-filter {
+    background: transparent;
+    border: 1px solid var(--q-border-strong);
+    border-radius: var(--q-radius-ctl);
+    height: 40px;
+  }
+  :global(.qview) .dj-filter:focus-within {
+    border-color: var(--q-accent);
+  }
+  :global(.qview) .dj-lbl {
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+    color: var(--q-muted);
+  }
+  :global(.qview) .dj-item {
+    border: 1px solid transparent;
+    border-radius: var(--q-radius-ctl);
+    font-weight: 500;
+    min-height: 36px;
+  }
+  :global(.qview) .dj-item:hover {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: var(--q-border-strong);
+  }
+  :global(.qview) .dj-item.on,
+  :global(.qview) .dj-find-btn {
+    background: transparent;
+    border-color: rgba(106, 169, 255, 0.58);
+    color: var(--q-accent);
+  }
+  :global(.qview) .sources button {
+    font-weight: 500;
+  }
   .dj-find-btn {
     color: var(--acc-ink);
     background: color-mix(in srgb, var(--acc) 10%, transparent);

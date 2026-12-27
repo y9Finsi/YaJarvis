@@ -57,32 +57,30 @@
   </a>
 
   <div class="q-stats-rows">
-    <div class="q-stats-group" aria-label="Ассистент">
-      <div class="q-stats-cell">
-        <span class="q-stat-value">{providerLabel}</span>
-        <span class="q-stat-label">Провайдер</span>
-      </div>
-      {#if modelLabel}
-        <button
-          type="button"
-          class="q-stats-cell q-stats-btn"
-          aria-expanded={showFullModel}
-          onclick={() => showFullModel = !showFullModel}
-        >
-          <span class="q-stat-value" class:is-expanded={showFullModel}>{modelLabel}</span>
-          <span class="q-stat-label">Модель</span>
-        </button>
-      {/if}
-      <div class="q-stats-cell">
-        <span class="q-stat-value">{ttsLabel}</span>
-        <span class="q-stat-label">Голос</span>
-      </div>
-      <div class="q-stats-cell">
-        <span class="q-stat-value">{fallbackLabel}</span>
-        <span class="q-stat-label">Резерв</span>
-      </div>
+    <div class="q-stats-cell">
+      <span class="q-stat-value">{providerLabel}</span>
+      <span class="q-stat-label">Провайдер</span>
     </div>
-    <div class="q-stats-cell q-stats-device">
+    {#if modelLabel}
+      <button
+        type="button"
+        class="q-stats-cell q-stats-btn"
+        aria-expanded={showFullModel}
+        onclick={() => showFullModel = !showFullModel}
+      >
+        <span class="q-stat-value" class:is-expanded={showFullModel}>{modelLabel}</span>
+        <span class="q-stat-label">Модель</span>
+      </button>
+    {/if}
+    <div class="q-stats-cell">
+      <span class="q-stat-value">{ttsLabel}</span>
+      <span class="q-stat-label">Голос</span>
+    </div>
+    <div class="q-stats-cell">
+      <span class="q-stat-value">{fallbackLabel}</span>
+      <span class="q-stat-label">Резерв</span>
+    </div>
+    <div class="q-stats-cell">
       <span class="q-stat-value">{deviceLabel}</span>
       <span class="q-stat-label">{deviceCaption}</span>
     </div>
@@ -118,23 +116,17 @@
   .q-stats-link :global(.ic) { width: 14px; height: 14px; }
   .q-stats-rows {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
     gap: 8px;
     align-items: stretch;
-  }
-  .q-stats-group {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-    gap: 8px;
-    min-width: 0;
   }
   .q-stats-cell {
     display: flex;
     flex-direction: column;
     gap: 2px;
     min-width: 0;
-    padding: 10px 12px;
-    border-radius: 12px;
+    padding: 12px;
+    border-radius: var(--q-radius-ctl);
     background: transparent;
     border: 1px solid var(--q-border);
     text-align: left;
@@ -156,10 +148,8 @@
   }
   .q-stat-value.is-expanded { white-space: normal; overflow-wrap: anywhere; }
   .q-stat-label { font-size: 13px; line-height: 18px; color: var(--q-muted); }
-  .q-stats-device { min-width: 118px; }
   @media (max-width: 600px) {
-    .q-stats-rows { grid-template-columns: 1fr; }
-    .q-stats-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .q-stats-device { min-width: 0; }
+    .q-stats-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .q-stats-rows > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   }
 </style>

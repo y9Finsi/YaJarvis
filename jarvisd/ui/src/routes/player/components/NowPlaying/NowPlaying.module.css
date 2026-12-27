@@ -715,6 +715,62 @@
   color: #fff;
 }
 
+/* Unified Quasar Outline theme for /player NowPlaying card (Stock untouched). */
+:global(.qview) .card:global(#plh) {
+  background: transparent;
+  border: 1px solid var(--q-border);
+  border-radius: var(--q-radius-card);
+  box-shadow: none;
+}
+:global(.qview) .card .cover {
+  background: transparent;
+  border: 1px solid var(--q-border-strong);
+  border-radius: var(--q-radius-ctl);
+  box-shadow: none;
+  color: var(--q-text-2);
+}
+:global(.qview) .card .title {
+  font-weight: 600;
+}
+:global(.qview) .controls :global(#pl-toggle),
+:global(.qview) .card:is([data-state="idle"], [data-state="loading"]) .controls :global(#pl-toggle),
+:global(.qview) .card:is([data-state="idle"], [data-state="loading"]) .bottom :global(#pl-toggle) {
+  background: transparent;
+  border: 1px solid rgba(106, 169, 255, 0.6);
+  color: var(--q-accent);
+  box-shadow: none;
+  border-radius: 999px;
+}
+:global(.qview) .controls :global(#pl-toggle:hover:not(:disabled)),
+:global(.qview) .card:is([data-state="idle"], [data-state="loading"]) .controls :global(#pl-toggle:hover:not(:disabled)),
+:global(.qview) .card:is([data-state="idle"], [data-state="loading"]) .bottom :global(#pl-toggle:hover:not(:disabled)) {
+  background: rgba(106, 169, 255, 0.1);
+  border-color: var(--q-accent);
+  color: #fff;
+  filter: none;
+}
+:global(.qview) .card .actions :global(.cbtn) {
+  background: transparent;
+  border: 1px solid var(--q-border-strong);
+  border-radius: var(--q-radius-inner);
+  font-weight: 500;
+}
+:global(.qview) .card .actions :global(.cbtn.liked),
+:global(.qview) .card .actions :global(.cbtn.on),
+:global(.qview) .controls :global(.cbtn.on) {
+  background: transparent;
+  border-color: rgba(106, 169, 255, 0.58);
+  color: var(--q-accent);
+}
+:global(.qview) .card :global(.j-track) {
+  background: rgba(238, 240, 245, 0.16);
+}
+:global(.qview) .card :global(.j-fill),
+:global(.qview) .card :global(.j-thumb) {
+  background: var(--q-accent);
+  box-shadow: none;
+}
+
 .repeatOne {
   position: absolute;
   inset: 50% auto auto 50%;

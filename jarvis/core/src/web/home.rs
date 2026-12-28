@@ -95,7 +95,7 @@ pub async fn delete_scenario(State(_app): State<App>, Path(id): Path<String>) ->
 
 pub async fn run_scenario(State(_app): State<App>, Path(id): Path<String>) -> Response {
     match home().map(|h| h.run_scenario(&id, "из панели")) {
-        Ok(Ok(name)) => reply(StatusCode::OK, json!({"ok": true, "name": name})),
+        Ok(Ok(name)) => reply(StatusCode::OK, json!({"ok": true, "name": name, "status": "queued"})),
         Ok(Err(e)) => bad(e),
         Err(r) => r,
     }

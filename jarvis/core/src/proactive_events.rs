@@ -118,6 +118,22 @@ struct Event {
     sequence: u64,
     kind: Kind,
     at_ms: u64,
+    audio_delivery: AudioDelivery,
+}
+
+/// Redacted result of the fixed local route. Opting in is not proof of sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AudioDelivery {
+    NotApproved,
+    Pending,
+    RateLimited,
+    Expired,
+    Cancelled,
+    LocalOutputCompleted,
+    Skipped,
+    Interrupted,
+    OutputError,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,6 +200,13 @@ pub(crate) enum PlaybackOutcome {
     Skipped,
     Interrupted,
     OutputError,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AudioAdmission {
+    Ready,
+    ForegroundBusy,
+    Paused,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +293,10 @@ impl Events {
 
     pub fn enabled(&self) -> bool { self.grant.is_some() }
 
+    pub fn has_audio_grant(&self) -> bool {
+        self.grant.as_ref().is_some_and(|g| g.approved != 0)
+    }
+
     pub fn revoke_audible(&mut self) {
         if self.grant.as_ref().is_some_and(|g| g.approved != 0) { self.clear(); }
     }
@@ -300,7 +327,8 @@ impl Events {
     fn record(g: &mut Grant, kind: Kind, now: Instant, wall_ms: u64) {
         g.sequence = g.sequence.saturating_add(1);
         // Latest-only replacement: bounded memory, no notifications queue/flood.
-        g.last_event = Some(Event { sequence: g.sequence, kind, at_ms: wall_ms });
+        let audio_delivery = if g.approved & kind.bit() == 0 { AudioDelivery::NotApproved } else { AudioDelivery::Pending };
+        g.last_event = Some(Event { sequence: g.sequence, kind, at_ms: wall_ms, audio_delivery });
         g.last_event_monotonic = Some(now);
     }
 
@@ -308,6 +336,9 @@ impl Events {
     pub fn cancel_audio(&mut self) {
         if let Some(g) = self.grant.as_mut() {
             g.attempted = g.sequence;
+            if let Some(event) = g.last_event.as_mut().filter(|e| e.audio_delivery == AudioDelivery::Pending) {
+                event.audio_delivery = AudioDelivery::Cancelled;
+            }
             g.playing_sequence = None;
             g.test_slot = None;
         }
@@ -353,15 +384,43 @@ impl Events {
 
     /// Single-slot, one attempt per event, no stale speech replay after pauses.
     /// Rate history survives re-grants during this process; charge only first PCM.
-    pub fn take_audio(&mut self, now: Instant) -> Option<AudioTicket> {
+    #[cfg(test)]
+    fn take_audio(&mut self, now: Instant) -> Option<AudioTicket> {
+        self.take_audio_when(now, AudioAdmission::Ready)
+    }
+
+    pub fn take_audio_when(&mut self, now: Instant, admission: AudioAdmission) -> Option<AudioTicket> {
         let rate_available = self.rate_available(now);
         let g = self.grant.as_mut()?;
-        let event = g.last_event?;
-        if now >= g.expires || g.attempted >= event.sequence || g.test_slot.is_some() || g.playing_sequence.is_some() { return None; }
+        let event = g.last_event.as_mut()?;
+        if now >= g.expires || g.attempted >= event.sequence { return None; }
+        if g.approved & event.kind.bit() == 0 {
+            g.attempted = event.sequence;
+            return None;
+        }
+        if g.last_event_monotonic.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(15)) {
+            g.attempted = event.sequence;
+            event.audio_delivery = AudioDelivery::Expired;
+            return None;
+        }
+        // A real response can consume the output when its recovery event is
+        // observed. Wait only for that transient foreground contention and
+        // only within this event's existing single-slot freshness deadline.
+        // Quiet/policy pauses are never deferred or replayed after they end.
+        if matches!(admission, AudioAdmission::Paused) {
+            g.attempted = event.sequence;
+            event.audio_delivery = AudioDelivery::Skipped;
+            return None;
+        }
+        if !rate_available {
+            g.attempted = event.sequence;
+            event.audio_delivery = AudioDelivery::RateLimited;
+            return None;
+        }
+        if matches!(admission, AudioAdmission::ForegroundBusy) || g.test_slot.is_some() || g.playing_sequence.is_some() {
+            return None;
+        }
         g.attempted = event.sequence;
-        if g.approved & event.kind.bit() == 0 || !rate_available
-            || g.last_event_monotonic.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(15))
-        { return None; }
         g.playing_sequence = Some(event.sequence);
         g.audio_charged = false;
         Some(AudioTicket { purpose: TicketPurpose::Event, grant: g.serial, sequence: event.sequence, kind: event.kind })
@@ -386,11 +445,19 @@ impl Events {
         }
     }
 
-    pub fn finish_audio(&mut self, ticket: AudioTicket) {
+    pub fn finish_audio(&mut self, ticket: AudioTicket, outcome: PlaybackOutcome) {
         if let Some(g) = self.grant.as_mut() && g.serial == ticket.grant {
             match ticket.purpose {
                 TicketPurpose::Event if g.playing_sequence == Some(ticket.sequence) => {
                     g.playing_sequence = None;
+                    if let Some(event) = g.last_event.as_mut().filter(|e| e.sequence == ticket.sequence) {
+                        event.audio_delivery = match outcome {
+                            PlaybackOutcome::LocalOutputCompleted => AudioDelivery::LocalOutputCompleted,
+                            PlaybackOutcome::Skipped => AudioDelivery::Skipped,
+                            PlaybackOutcome::Interrupted => AudioDelivery::Interrupted,
+                            PlaybackOutcome::OutputError => AudioDelivery::OutputError,
+                        };
+                    }
                 },
                 TicketPurpose::Test if g.test_slot.is_some_and(|test| test.id == ticket.sequence) => {
                     g.test_slot = None;
@@ -503,12 +570,12 @@ mod tests {
         assert!(events.snapshot().last_event.is_none());
         assert_eq!(events.snapshot().local_runtime_ready, Some(true));
         assert!(events.take_test_audio(&req, now).is_err(), "single slot, no queue");
-        events.finish_audio(ticket);
+        events.finish_audio(ticket, PlaybackOutcome::LocalOutputCompleted);
         assert!(!events.audio_current(ticket, now));
         assert!(events.take_test_audio(&req, now + Duration::from_secs(29)).is_err());
         let next = events.take_test_audio(&req, now + Duration::from_secs(30)).unwrap();
         assert!(!events.audio_current(next, now + Duration::from_secs(35)), "preview expires before late playback");
-        events.finish_audio(next);
+        events.finish_audio(next, PlaybackOutcome::LocalOutputCompleted);
         assert!(events.snapshot().last_event.is_none());
         assert!(events.spoken.is_empty(), "reservation is not proof of actual sound");
     }
@@ -526,7 +593,7 @@ mod tests {
         events.charge_audio(test, now);
         events.charge_audio(test, now);
         assert_eq!(events.spoken.len(), 1);
-        events.finish_audio(test);
+        events.finish_audio(test, PlaybackOutcome::LocalOutputCompleted);
         assert!(events.take_audio(now).is_none(), "diagnostic cannot bypass the actual notification limiter");
         assert!(events.take_test_audio(&req, now + Duration::from_secs(599)).is_err());
         let test2 = events.take_test_audio(&req, now + Duration::from_secs(600)).unwrap();
@@ -554,7 +621,7 @@ mod tests {
         let later = now + Duration::from_secs(30);
         let fresh = events.take_test_audio(&test_request(kind,1),later).unwrap();
         assert_ne!(old, fresh);
-        events.finish_audio(old);
+        events.finish_audio(old, PlaybackOutcome::LocalOutputCompleted);
         events.charge_audio(old,later);
         assert!(events.audio_current(fresh,later));
         assert!(events.spoken.is_empty());
@@ -562,11 +629,11 @@ mod tests {
         events.enable("p1","engine",0,0,true,120,later,0,Some(approval(vec![kind]))).unwrap();
         let later = later + Duration::from_secs(30);
         let fresh_grant = events.take_test_audio(&test_request(kind,2),later).unwrap();
-        events.finish_audio(fresh);
+        events.finish_audio(fresh, PlaybackOutcome::LocalOutputCompleted);
         events.charge_audio(fresh,later);
         assert!(events.audio_current(fresh_grant,later));
         assert!(events.spoken.is_empty());
-        events.finish_audio(fresh_grant);
+        events.finish_audio(fresh_grant, PlaybackOutcome::LocalOutputCompleted);
         assert!(!events.audio_current(fresh_grant,later));
     }
 
@@ -581,14 +648,14 @@ mod tests {
             let at = now + Duration::from_secs(elapsed);
             let ticket = events.take_test_audio(&req,at).unwrap();
             events.charge_audio(ticket,at);
-            events.finish_audio(ticket);
+            events.finish_audio(ticket, PlaybackOutcome::LocalOutputCompleted);
         }
         assert_eq!(events.spoken.len(), 2);
         // Full hour is measured from the first accepted sample, not the click.
         assert!(events.take_test_audio(&req,now+Duration::from_secs(3599)).is_err());
         let boundary = now+Duration::from_secs(3600);
         let third = events.take_test_audio(&req,boundary).unwrap();
-        events.finish_audio(third);
+        events.finish_audio(third, PlaybackOutcome::LocalOutputCompleted);
         assert_eq!(events.spoken.len(), 1);
         // A ticket started near grant expiry cannot survive even if its own
         // independent 5-second diagnostic slot is still within its lifetime.
@@ -599,7 +666,7 @@ mod tests {
         assert!(!events.audio_current(last,expires));
         events.charge_audio(last,expires);
         assert!(events.take_test_audio(&req,expires).is_err());
-        events.finish_audio(last);
+        events.finish_audio(last, PlaybackOutcome::LocalOutputCompleted);
         assert!(events.spoken.is_empty());
     }
 
@@ -660,6 +727,36 @@ mod tests {
         assert!(wire["last_event"].get("text").is_none());
         assert!(!serde_json::to_string(&wire).unwrap().contains("p1"));
     }
+
+    #[test]
+    fn foreground_deferral_is_fresh_only_and_never_replays_past_pause_or_new_turn() {
+        let now = Instant::now();
+        let mut events = Events::default();
+        events.enable("p1", "engine", 0, 0, true, 30, now, 0, Some(approval(KINDS.to_vec()))).unwrap();
+        let voice = |events: &mut Events, success, sec| events.voice("p1", "engine", success, now + Duration::from_secs(sec), sec);
+        voice(&mut events, false, 0);
+        assert!(events.take_audio_when(now, AudioAdmission::ForegroundBusy).is_none());
+        assert_eq!(events.snapshot().last_event.unwrap().audio_delivery, AudioDelivery::Pending);
+        let ticket = events.take_audio(now + Duration::from_secs(8)).unwrap();
+        assert!(ticket.samples().is_some());
+        events.finish_audio(ticket, PlaybackOutcome::LocalOutputCompleted);
+        assert_eq!(events.snapshot().last_event.unwrap().audio_delivery, AudioDelivery::LocalOutputCompleted);
+
+        voice(&mut events, true, 20);
+        assert!(events.take_audio_when(now + Duration::from_secs(22), AudioAdmission::ForegroundBusy).is_none());
+        assert!(events.take_audio(now + Duration::from_secs(36)).is_none());
+        assert_eq!(events.snapshot().last_event.unwrap().audio_delivery, AudioDelivery::Expired);
+        voice(&mut events, false, 40);
+        assert!(events.take_audio_when(now + Duration::from_secs(42), AudioAdmission::Paused).is_none());
+        assert!(events.take_audio(now + Duration::from_secs(44)).is_none());
+        assert_eq!(events.snapshot().last_event.unwrap().audio_delivery, AudioDelivery::Skipped);
+
+        voice(&mut events, true, 50);
+        assert!(events.take_audio_when(now + Duration::from_secs(52), AudioAdmission::ForegroundBusy).is_none());
+        events.cancel_audio();
+        assert!(events.take_audio(now + Duration::from_secs(54)).is_none());
+        assert_eq!(events.snapshot().last_event.unwrap().audio_delivery, AudioDelivery::Cancelled);
+    }
     #[test]
     fn audio_requires_separate_opt_in_and_is_single_slot_rate_limited() {
         let mut events = Events::default();
@@ -682,7 +779,7 @@ mod tests {
         events.charge_audio(second, now);
         events.charge_audio(second, now);
         assert_eq!(events.spoken.len(), 1);
-        events.finish_audio(second);
+        events.finish_audio(second, PlaybackOutcome::LocalOutputCompleted);
         events.voice("p1", "engine", false, now, 4);
         assert!(events.take_audio(now).is_none(), "minimum interval charged only on PCM");
         events.clear();

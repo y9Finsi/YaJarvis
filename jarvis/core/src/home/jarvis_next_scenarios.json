@@ -27,6 +27,7 @@
       {
         "type": "device",
         "devices": [],
+        "optional": true,
         "command": {
           "on": true,
           "brightness": 65,
@@ -35,6 +36,7 @@
       },
       {
         "type": "briefing",
+        "cue_volume": 35,
         "sources": [
           "weather",
           "missed",
@@ -81,11 +83,12 @@
       },
       {
         "type": "music_control",
-        "command": "стоп"
+        "command": "выключи музыку"
       },
       {
         "type": "device",
         "devices": [],
+        "optional": true,
         "command": {
           "on": false
         }
@@ -96,7 +99,8 @@
       },
       {
         "type": "say",
-        "text": "Спокойной ночи."
+        "text": "Спокойной ночи.",
+        "check_alarm": true
       }
     ],
     "reply": "",
@@ -123,6 +127,7 @@
       {
         "type": "device",
         "devices": [],
+        "optional": true,
         "command": {
           "on": true,
           "brightness": 30,
@@ -131,9 +136,9 @@
       },
       {
         "type": "music",
-        "query": "lofi hip hop radio beats to relax chill"
+        "query": "спокойная музыка"
       }
     ],
-    "reply": "Включаю спокойную музыку для отдыха."
+    "reply": "Время отдыха."
   }
 ]

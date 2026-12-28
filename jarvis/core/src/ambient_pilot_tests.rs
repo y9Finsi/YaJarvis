@@ -483,15 +483,15 @@ fn decision_is_dry_run_only_and_one_request_can_resolve_once() {
         &request.0, Some(&response.to_string()), turn.generation, START_MS + 120, START_MS + 1000,
     );
     assert_eq!(bad.reason_code, ReasonCode::MalformedReply);
-    pilot.finish_decision(&mut policy, turn, &request.0, bad, now(at, 120));
-    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 130));
+    pilot.finish_decision(&mut policy, turn, &request.0, bad, now(at, 120), SegmentTiming { started_at: at, utterance_end: at });
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 130), SegmentTiming { started_at: at, utterance_end: at });
     assert_eq!(policy.budget.would_comment_today, 0, "a malformed first resolution cannot be replaced");
     assert_eq!(policy.budget.skipped_today, 1);
 
     let request = recognized(&mut pilot, &mut policy, turn, now(at, 200), "Велосипед ещё готов?", false).unwrap();
     let accepted = accepted_reply(&request, START_MS + 210);
-    pilot.finish_decision(&mut policy, turn, &request.0, accepted.clone(), now(at, 210));
-    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 220));
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted.clone(), now(at, 210), SegmentTiming { started_at: at, utterance_end: at });
+    pilot.finish_decision(&mut policy, turn, &request.0, accepted, now(at, 220), SegmentTiming { started_at: at, utterance_end: at });
     assert_eq!(policy.budget.decision_calls_today, 2);
     assert_eq!(policy.budget.would_comment_today, 1);
     assert_eq!(policy.budget.skipped_today, 1);
@@ -529,12 +529,12 @@ fn accepted_reply_cannot_mutate_stats_after_new_speech_fact_expiry_or_grant_revo
             "stale_generation" => policy.on_voice_stop(),
             _ => unreachable!(),
         }
-        pilot.finish_decision(&mut policy, turn, &first.0, old_reply, finish_at);
+        pilot.finish_decision(&mut policy, turn, &first.0, old_reply, finish_at, SegmentTiming { started_at: at, utterance_end: at });
         assert_eq!(policy.budget.would_comment_today, 0, "{case}");
         assert_eq!(policy.budget.comments_completed_today, 0, "{case}");
         if let Some(second) = second {
             let accepted = accepted_reply(&second, START_MS + 310);
-            pilot.finish_decision(&mut policy, turn, &second.0, accepted, now(at, 310));
+            pilot.finish_decision(&mut policy, turn, &second.0, accepted, now(at, 310), SegmentTiming { started_at: at, utterance_end: at });
             assert_eq!(policy.budget.would_comment_today, 1, "stale reply did not consume the new slot");
         }
     }
@@ -808,8 +808,8 @@ fn pending_decision_rejects_replaced_public_manifest_even_if_each_fact_is_approv
     let substitute = PilotRequest(substitute);
     let forged = accepted_reply(&substitute, START_MS + 110);
     // Both facts are valid, but the second was never part of this pending request.
-    pilot.finish_decision(&mut policy, turn, &substitute.0, forged, now(at, 120));
-    pilot.finish_decision(&mut policy, turn, &original.0, response, now(at, 130));
+    pilot.finish_decision(&mut policy, turn, &substitute.0, forged, now(at, 120), SegmentTiming { started_at: at, utterance_end: at });
+    pilot.finish_decision(&mut policy, turn, &original.0, response, now(at, 130), SegmentTiming { started_at: at, utterance_end: at });
     assert_eq!(policy.budget.skipped_today, 1);
     assert_eq!(policy.budget.would_comment_today, 0);
     assert_eq!(policy.budget.comments_completed_today, 0);

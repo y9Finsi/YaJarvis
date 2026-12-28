@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 use zigbee::{Coordinator, Endpoint, Event};
@@ -122,21 +122,21 @@ pub struct Hooks {
     pub rt: tokio::runtime::Handle,
     pub now: Arc<dyn Fn() -> jiff::Zoned + Send + Sync>,
     pub say: Arc<dyn Fn(String) + Send + Sync>,
-    pub music: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
-    pub music_ctl: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    pub music: Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
+    pub music_ctl: Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
     /// Любая команда умного дома голосом через другие источники (HA, Яндекс, Xiaomi…).
-    pub command: Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>,
+    pub command: Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
     pub plugin: Arc<dyn Fn(String, String) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
     /// Действие над устройством Home Assistant: {entity_id, action, brightness_pct, …}.
     pub ha: Arc<dyn Fn(Value) -> crate::plugins::BoxFut<Result<(), String>> + Send + Sync>,
-    pub volume: Arc<dyn Fn(i64) + Send + Sync>,
+    pub volume: Arc<dyn Fn(i64) -> Result<(), String> + Send + Sync>,
     pub room: Arc<dyn Fn() -> String + Send + Sync>,
 }
 
 pub(crate) enum Signal {
     Changed { device: String, property: String, value: Value },
     Button { device: String, action: String },
-    Run { id: String, reason: String, briefing: Option<scenarios::BriefingTicket> },
+    Run { id: String, reason: String, briefing: Option<scenarios::BriefingTicket>, voice_config: Option<Scenario> },
 }
 
 pub struct Home {
@@ -144,6 +144,8 @@ pub struct Home {
     library: Arc<library::Library>,
     devices: Mutex<BTreeMap<String, Device>>,
     scenarios: Mutex<Vec<Scenario>>,
+    scenario_runs: Mutex<BTreeMap<String, scenarios::RunStatus>>,
+    scenario_run_seq: AtomicU64,
     zigbee: Mutex<Option<Arc<Coordinator>>>,
     zigbee_note: Mutex<String>,
     log: Mutex<VecDeque<(i64, String)>>,
@@ -179,6 +181,8 @@ impl Home {
             library,
             devices: Mutex::new(store.devices),
             scenarios: Mutex::new(scenarios),
+            scenario_runs: Mutex::new(BTreeMap::new()),
+            scenario_run_seq: AtomicU64::new(1),
             zigbee: Mutex::new(None),
             zigbee_note: Mutex::new(String::new()),
             log: Mutex::new(VecDeque::new()),
@@ -316,6 +320,20 @@ impl Home {
         self.scenarios.lock().unwrap().clone()
     }
 
+    pub(crate) fn begin_scenario_run(&self, id: &str, state: scenarios::RunState) -> u64 {
+        let mut runs = self.scenario_runs.lock().unwrap();
+        let seq = self.scenario_run_seq.fetch_add(1, Ordering::Relaxed);
+        runs.insert(id.into(), scenarios::RunStatus { seq, state, failed_steps: 0 });
+        seq
+    }
+
+    pub(crate) fn finish_scenario_run(&self, id: &str, seq: u64, state: scenarios::RunState, failed_steps: usize) {
+        if let Some(run) = self.scenario_runs.lock().unwrap().get_mut(id).filter(|run| run.seq == seq) {
+            run.state = state;
+            run.failed_steps = failed_steps;
+        }
+    }
+
     pub fn snapshot(&self) -> Value {
         let z = self.zigbee.lock().unwrap().clone();
         let zigbee = match &z {
@@ -327,7 +345,13 @@ impl Home {
             None => json!({"available": zigbee::hardware_present(), "running": false, "permit_left": 0, "note": self.zigbee_note.lock().unwrap().clone()}),
         };
         let log: Vec<Value> = self.log.lock().unwrap().iter().rev().take(30).map(|(t, s)| json!({"at": t, "text": s})).collect();
-        json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": self.scenarios(), "log": log})
+        let scenarios = self.scenarios();
+        let scenario_runs = {
+            let runs = self.scenario_runs.lock().unwrap();
+            scenarios.iter().filter_map(|s| runs.get(&s.id).map(|run| (s.id.as_str(), run.clone())))
+                .collect::<BTreeMap<_, _>>()
+        };
+        json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": scenarios, "scenario_runs": scenario_runs, "log": log})
     }
 
     pub fn permit(&self, seconds: u16) -> Result<(), String> {
@@ -458,21 +482,49 @@ impl Home {
         if l.len() == n {
             return Err("сценарий не найден".into());
         }
+        self.scenario_runs.lock().unwrap().remove(id);
         drop(l);
         self.save_scenarios();
         Ok(())
     }
 
     pub fn run_scenario(&self, id: &str, reason: &str) -> Result<String, String> {
+        self.queue_scenario(id, reason, None).map(|(name, _)| name)
+    }
+
+    pub(crate) fn matches_voice_scenario(&self, text: &str) -> bool {
+        scenarios::phrase_match(&self.scenarios.lock().unwrap(), text).is_some()
+    }
+
+    /// Only the actual foreground command path can request the scoped handoff.
+    /// A matching current, enabled saved trigger, not a model-selected ID.
+    pub(crate) fn run_voice_scenario(&self, text: &str) -> Option<voice::Reply> {
+        let list = self.scenarios();
+        let scenario = scenarios::phrase_match(&list, text)?;
+        let result = self.queue_scenario(&scenario.id, "по голосовой фразе", Some(scenario));
+        Some(match result {
+            Ok((_, deferred)) => match (!deferred).then(|| scenarios::queued_voice_reply(scenario, true)).flatten() {
+                Some(answer) => voice::Reply { answer: answer.into(), ok: true, silent: false },
+                None => voice::Reply { answer: "Запуск запрошен.".into(), ok: true, silent: true },
+            },
+            Err(answer) => voice::Reply { answer, ok: false, silent: false },
+        })
+    }
+
+    fn queue_scenario(&self, id: &str, reason: &str, voice_config: Option<&Scenario>) -> Result<(String, bool), String> {
         let s = self.scenarios.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or("сценарий не найден")?;
+        if voice_config.is_some_and(|expected| expected != &s) {
+            return Err("Сценарий изменился; повторите запрос".into());
+        }
         let hooks = self.hooks.get().ok_or("Сценарии ещё не готовы")?;
         scenarios::can_request_run(&s, &(hooks.now)())?;
-        let briefing = scenarios::prepare_briefing_run(&s, reason)?;
+        let briefing = scenarios::prepare_briefing_run(&s, voice_config.is_some(), self)?;
+        let deferred = briefing.is_some();
         let signals = self.signals.lock().unwrap();
         signals.as_ref().ok_or("Сценарии ещё не готовы")?
-            .send(Signal::Run { id: id.into(), reason: reason.into(), briefing })
+            .send(Signal::Run { id: id.into(), reason: reason.into(), briefing, voice_config: voice_config.cloned() })
             .map_err(|_| "Не удалось поставить сценарий в очередь")?;
-        Ok(s.name)
+        Ok((s.name, deferred))
     }
 
     /// Фразы голосовых сценариев (для быстрого пути и подсказок распознаванию).

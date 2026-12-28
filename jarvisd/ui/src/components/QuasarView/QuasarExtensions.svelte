@@ -26,32 +26,44 @@
   });
   let scenarios = $state.raw([]);
   let scenariosError = $state("");
+  let scenarioRuns = $state.raw({});
+  let refreshTimer;
+  const scenarioRunLabels = {
+    running: "Выполняется",
+    finished: "Шаги обработаны",
+    partial: "Часть шагов не выполнена",
+    failed: "Не выполнен",
+    skipped: "Пропущен: колонка занята или в тихом режиме",
+  };
   let scenariosLoading = $state(true);
-  async function loadScenarios() {
-    scenariosLoading = true;
+  async function loadScenarios({ quiet = false } = {}) {
+    if (!quiet) scenariosLoading = true;
     scenariosError = "";
     try {
       const data = await api("GET", "/api/home");
       scenarios = Array.isArray(data?.scenarios) ? data.scenarios : [];
+      scenarioRuns = data?.scenario_runs || {};
     } catch (err) {
-      scenariosError = err.message || "Не удалось загрузить сценарии";
+      if (!quiet) scenariosError = err.message || "Не удалось загрузить сценарии";
     } finally {
       scenariosLoading = false;
     }
   }
 
-  let scenariosRequested = false;
   $effect(() => {
-    if (category === "scenarios" && !scenariosRequested) {
-      scenariosRequested = true;
-      void loadScenarios();
-    }
+    if (category !== "scenarios") return;
+    void loadScenarios();
+    return () => clearTimeout(refreshTimer);
   });
 
   async function runScenario(sc) {
     try {
       await api("POST", `/api/home/scenarios/${encodeURIComponent(sc.id)}/run`);
-      toast(`«${sc.name}» запущен`);
+      toast(`Запуск «${sc.name}» запрошен`);
+      if (category === "scenarios") {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => void loadScenarios({ quiet: true }), 700);
+      }
     } catch (err) {
       toast(err.message, true);
     }
@@ -76,7 +88,8 @@
     <div class="q-section-head">
       <h1 class="q-route-title">Сценарии</h1>
       <div class="q-section-actions">
-        <a class="q-btn" href="/home-assistant#scenarios">Редактор сценариев</a>
+        <button class="q-btn" type="button" onclick={() => loadScenarios()} disabled={scenariosLoading}>Обновить статус</button>
+        <a class="q-btn" href="/home-assistant#scenarios">Редактор и шаблоны</a>
         <a class="q-btn primary" href="/home-assistant?scenario=new#scenarios">
           {@html icon("plus")} Новый сценарий
         </a>
@@ -88,16 +101,17 @@
     {:else if scenariosError}
       <div class="q-panel">
         <p class="q-small q-err-text" role="alert">Ошибка загрузки: {scenariosError}</p>
-        <div class="q-section-actions"><button class="q-btn" type="button" onclick={loadScenarios}>Повторить</button></div>
+        <div class="q-section-actions"><button class="q-btn" type="button" onclick={() => loadScenarios()}>Повторить</button></div>
       </div>
     {:else if !scenarios.length}
       <div class="q-panel">
-        <p class="q-muted">Сценариев пока нет. Создайте их в штатном редакторе сценариев и умного дома.</p>
+        <p class="q-muted">Сценариев пока нет. В редакторе можно сохранить шаблоны «Доброе утро», «Спокойной ночи» и «Время отдыха». Они не включаются сами.</p>
         <div class="q-section-actions"><a class="q-btn" href="/home-assistant">Открыть умный дом и сценарии</a></div>
       </div>
     {:else}
       <div class="q-scenario-grid">
         {#each scenarios as sc (sc.id)}
+          {@const run = Object.hasOwn(scenarioRuns, sc.id) ? scenarioRuns[sc.id] : null}
           <article class="q-scenario-card">
             <div class="q-scenario-head">
               <h3><a href={`/home-assistant?scenario=${encodeURIComponent(sc.id)}#scenarios`}>{sc.name || "Сценарий"}</a></h3>
@@ -107,11 +121,14 @@
               {sc.triggers?.length ? `Триггеров: ${sc.triggers.length}` : "Запуск вручную"}
               {sc.actions?.length ? ` · шагов: ${sc.actions.length}` : ""}
             </p>
+            {#if run && Object.hasOwn(scenarioRunLabels, run.state)}
+              <p class="q-small" aria-live="polite">Последний запуск: {scenarioRunLabels[run.state]}{run.failed_steps ? ` · ошибок: ${run.failed_steps}` : ""}</p>
+            {/if}
             <div class="q-scenario-foot">
               <button class="q-btn" type="button" onclick={() => toggleScenario(sc)}>
                 {sc.enabled ? "Выкл." : "Вкл."}
               </button>
-              <button class="q-btn primary" type="button" onclick={() => runScenario(sc)}>Запустить</button>
+              <button class="q-btn primary" type="button" onclick={() => runScenario(sc)} disabled={!sc.enabled}>Запустить</button>
             </div>
           </article>
         {/each}

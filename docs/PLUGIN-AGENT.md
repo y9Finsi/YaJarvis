@@ -340,6 +340,27 @@ strip = true
 | `"volume"` | `{ v: 0.0..=1.0 }` (приглушение при речи) | `Ok(Value::Null)` (опционально) | **3 с** |
 | `"shutdown"` | вызывает `Plugin::stop(&self)` | выход из процесса | **1 с** |
 
+### Optional Realtime-owned voice commands
+
+A realtime API-2 plugin may advertise `realtime_voice_claim` alongside `realtime`.
+The selected foreground provider may add `voice_claims` to the `realtime.open`
+reply: up to 192 exact command phrases, no longer than 96 bytes and eight words
+apiece. Core matches finalized voice text without sending a second request or
+letting unselected providers intercept it. No arbitrary patterns, authority,
+network, or persistence are added by the claim. Native selected scenario
+triggers remain authoritative; older manifests ignore the optional field.
+
+### Optional public briefing section
+
+A separately configured Rust API-2 source may declare `briefing_source:<name>`
+and boolean `briefing_public_enabled` (default false). A saved scenario can name
+that slot. Exactly one running enabled source can receive
+`briefing.section({source, scope:"public", max_chars:160})`. No audience,
+voice, identities, paths, or private task data are passed. Its result is exactly
+`{visibility:"public", section:"status"|"changes"|"risk"|"needs_confirm", text:"…"}`.
+Only neutral information intended for the whole room belongs here. Missing,
+ambiguous, opted-out, failed, or invalid results leave an explicit partial briefing.
+
 ### Супервизор и вывод аудио (`0.11.0+`)
 - Рабочая директория (`std::env::current_dir()`): `/data/opt/jarvisd/plugins/<id>/data`. Всё в `./` сохраняется при обновлениях.
 - Остальные файлы из ZIP лежат в родительской директории (`current_dir().parent()`) с правами `0644`.

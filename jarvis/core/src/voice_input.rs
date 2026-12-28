@@ -1,7 +1,7 @@
 //! Полнодуплексная диагностика речи и детекция перебивания поверх WebRTC AEC3 + NS.
 //! Модели активации остаются на своих исходных каналах.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, time::{Duration, Instant}};
 
 use jarvis_dsp::echo::CaptureStats;
 
@@ -14,6 +14,8 @@ pub(super) struct EchoSummary {
     pub avg_out_rms: f64,
     pub delay_ms: i32,
     pub triggers: u32,
+    pub echo_vetos: u32,
+    pub spectral_vetos: u32,
 }
 
 pub(super) fn rms(pcm: &[i16]) -> f64 {
@@ -64,6 +66,7 @@ pub(super) struct PlaybackInputGate {
     held: Vec<i16>,
     open: bool,
     recovery_left: usize,
+    reply_started_at: Option<Instant>,
 }
 
 pub(super) enum GatedInput<'a> {
@@ -72,6 +75,18 @@ pub(super) enum GatedInput<'a> {
 }
 
 impl PlaybackInputGate {
+    pub(super) fn observe_reply(&mut self, started_at: Option<Instant>, detector: &mut DoubleTalkDetector) {
+        // An interrupt clears the player's current reply, but its acoustic tail can
+        // overlap the rest of the user's utterance. Do not close the gate for None.
+        // A new audible reply does require independent double-talk evidence, even
+        // when there was no echo-free frame between the two replies.
+        if let Some(started_at) = started_at && self.reply_started_at != Some(started_at) {
+            self.reply_started_at = Some(started_at);
+            self.reset();
+            detector.rearm();
+        }
+    }
+
     pub(super) fn should_track(&mut self, echo: bool, candidate: bool, samples: usize) -> bool {
         if echo {
             self.recovery_left = RATE / 10;
@@ -122,6 +137,8 @@ pub(super) struct DoubleTalkDetector {
     triggered: bool,
     frames_seen: u32,
     triggers: u32,
+    echo_vetos: u32,
+    spectral_vetos: u32,
     in_rms_sum: f64,
     out_rms_sum: f64,
     erle_sum: f64,
@@ -138,6 +155,8 @@ impl Default for DoubleTalkDetector {
             triggered: false,
             frames_seen: 0,
             triggers: 0,
+            echo_vetos: 0,
+            spectral_vetos: 0,
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
             erle_sum: 0.0,
@@ -186,6 +205,13 @@ impl DoubleTalkDetector {
             return false;
         }
 
+        // AEC convergence only says the filter found a path, not that playback
+        // energy is adequately removed. When ERLE is weak, both the periodicity
+        // test and the human VAD may respond to voiced far-end residuals. Require
+        // a clearer, sustained onset before exposing microphone PCM or cutting
+        // a reply. This does not affect non-playback listening or legacy paths.
+        let weak_echo = guard_echo && stats.echo_active
+            && (!stats.converged || !stats.erle_db.is_finite() || stats.erle_db < 10.0);
         for chunk in clean.chunks(RATE / 100) {
             let n = chunk.len();
             let expired = (self.recent.len() + n).saturating_sub(RATE / 50);
@@ -198,6 +224,9 @@ impl DoubleTalkDetector {
             } else {
                 (self.floor * 3.2).max(115.0)
             };
+            if weak_echo {
+                threshold = threshold.max(if human { 220.0 } else { 280.0 });
+            }
             if stats.echo_active && !stats.converged {
                 threshold = threshold.max(280.0);
             }
@@ -231,7 +260,16 @@ impl DoubleTalkDetector {
         let strong_unvoiced = (!stats.echo_active || (stats.converged && stats.erle_db >= 10.0))
             && sound >= 100 * ms
             && clean_rms >= (self.floor * 7.0).max(450.0);
-        let confirmed = if human {
+        let confirmed = if weak_echo {
+            // Low ERLE is also possible during actual double-talk. Do not
+            // blanket-disable interruption: allow sustained clear near-end
+            // evidence, with the guarded prefix still bounded at 240 ms.
+            if human {
+                voice >= 70 * ms && sound >= 100 * ms
+            } else {
+                voice >= 90 * ms && sound >= 120 * ms
+            }
+        } else if human {
             (voice >= 40 * ms && sound >= 60 * ms)
                 || (voice >= 30 * ms && sound >= 80 * ms)
                 || strong_unvoiced
@@ -253,10 +291,19 @@ impl DoubleTalkDetector {
     /// A locally detected pulse was convincingly correlated with playback.
     /// Re-arm for fresh evidence instead of letting stale voiced frames
     /// immediately retry; keep the noise floor and per-session metrics.
-    pub(super) fn reject_coherent_echo(&mut self) {
+    pub(super) fn reject_coherent_echo(&mut self, spectral: bool) -> u32 {
         if self.triggered {
             self.triggers = self.triggers.saturating_sub(1);
+            self.echo_vetos = self.echo_vetos.saturating_add(1);
+            if spectral {
+                self.spectral_vetos = self.spectral_vetos.saturating_add(1);
+            }
         }
+        self.rearm();
+        self.echo_vetos
+    }
+
+    fn rearm(&mut self) {
         self.triggered = false;
         self.recent.clear();
         self.frames.clear();
@@ -272,6 +319,8 @@ impl DoubleTalkDetector {
                 avg_out_rms: self.out_rms_sum / n,
                 delay_ms: self.last_delay_ms,
                 triggers: self.triggers,
+                echo_vetos: self.echo_vetos,
+                spectral_vetos: self.spectral_vetos,
             }
         });
         self.frames.clear();
@@ -280,6 +329,8 @@ impl DoubleTalkDetector {
         self.triggered = false;
         self.frames_seen = 0;
         self.triggers = 0;
+        self.echo_vetos = 0;
+        self.spectral_vetos = 0;
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
         self.erle_sum = 0.0;
@@ -415,6 +466,120 @@ mod tests {
     }
 
     #[test]
+    fn weak_echo_suppression_rejects_voiced_residual_then_accepts_clear_near_end() {
+        // Live report: ERLE 4.2 dB and a residual RMS of 133, with no
+        // independent human-VAD assertion. A voiced far-end residual is not
+        // proof of a new near-end speaker even after AEC reports convergence.
+        for human in [false, true] {
+            let mut d=DoubleTalkDetector::default();
+            let mut gate=PlaybackInputGate::default();
+            let mut quiet_cut=false;
+            for i in 0..80 {
+                let residual=(i*160..(i+1)*160).map(|k|speech(k,290.)).collect::<Vec<_>>();
+                let metrics=CaptureStats { erle_db: 4.2, delay_ms:144, ..converged_stats(262.,rms(&residual) as f32) };
+                let confirmed=d.observe_playback(&residual,human,metrics);
+                quiet_cut |= confirmed;
+                assert!(gate.should_track(true,d.has_candidate(),residual.len()));
+                assert!(matches!(gate.feed(&residual,confirmed), GatedInput::Silence(160)));
+            }
+            assert!(!quiet_cut,"voiced residual at poor ERLE triggered with human={human}");
+            // Loud near-end speech can cause ERLE to stay low as well;
+            // preserve that intentional interruption with bounded confirmation.
+            let mut trigger_ms=None;
+            for i in 0..24 {
+                let speech=(i*160..(i+1)*160).map(|k|speech(k,1050.)).collect::<Vec<_>>();
+                let metrics=CaptureStats { erle_db:4.2,delay_ms:144,..converged_stats(800.,rms(&speech) as f32) };
+                let confirmed=d.observe_playback(&speech,human,metrics);
+                assert!(gate.should_track(true,d.has_candidate(),speech.len()));
+                if matches!(gate.feed(&speech,confirmed),GatedInput::Voice(_)) {
+                    trigger_ms=Some((i+1)*10);
+                    break;
+                }
+            }
+            assert!(trigger_ms.is_some_and(|ms|ms<=160),"clear near-end voice was lost: human={human}, trigger={trigger_ms:?}");
+        }
+    }
+
+    #[test]
+    fn guarded_playback_matrix_preserves_intended_speech_under_distinct_echo_conditions() {
+        let measure = |amp:f32, quality:f32, converged:bool, echo:bool, human:bool| {
+            let mut d=DoubleTalkDetector::default();
+            (0..30).find_map(|i| {
+                let frame=(i*160..(i+1)*160).map(|k|speech(k,amp)).collect::<Vec<_>>();
+                let stats=CaptureStats{erle_db:quality,converged,echo_active:echo,delay_ms:144,..converged_stats(900.,rms(&frame) as f32)};
+                d.observe_playback(&frame,human,stats).then_some((i+1)*10)
+            })
+        };
+        for quality in [0.,4.2,9.9] {
+            for amp in [50.,180.,290.,400.] {
+                for human in [true,false] {
+                    assert_eq!(measure(amp,quality,true,true,human),None,"weak-ERLE residual amp={amp}, quality={quality}, human={human}");
+                }
+            }
+            // Deliberate, independent near-end sound can reduce ERLE. A quiet
+            // (relative to 900 RMS render) but clearly voiced utterance remains
+            // eligible, not a blanket 10 dB gate.
+            assert!(measure(600.,quality,true,true,true).is_some_and(|ms|ms<=160));
+            assert!(measure(800.,quality,true,true,false).is_some_and(|ms|ms<=160));
+            for human in [true,false] {
+                assert!(measure(1100.,quality,false,true,human).is_some_and(|ms|ms<=160));
+            }
+        }
+        // Quiet normal conversation: no active echo OR good current suppression
+        // must retain the existing fast onset path.
+        for (echo,quality) in [(false,0.),(true,10.),(true,22.)] {
+            assert!(measure(320.,quality,true,echo,true).is_some_and(|ms|ms<=120));
+            assert!(measure(480.,quality,true,echo,false).is_some_and(|ms|ms<=120));
+        }
+    }
+
+    #[test]
+    fn observed_loud_low_erle_candidate_is_vetoed_without_disabling_real_near_end() {
+        let mut d=DoubleTalkDetector::default();
+        let mut gate=PlaybackInputGate::default();
+        // Reproduces .18 numeric candidate (ERLE 0.5dB, delay 164ms,
+        // microphone 562 RMS; postfilter ~322 RMS) with generated samples.
+        // Its magnitude is indistinguishable from deliberate speech, so the
+        // gate must rely on the DSP's positive echo match, not raise a threshold.
+        for i in 0..110 {
+            let mut residual=(i*160..(i+1)*160).map(|k|speech(k,730.)).collect::<Vec<_>>();
+            let scale=322./rms(&residual);
+            for x in &mut residual {*x=(f64::from(*x)*scale).round() as i16;}
+            assert!(gate.should_track(true,d.has_candidate(),residual.len()));
+            let stats=CaptureStats{erle_db:0.5,delay_ms:164,..converged_stats(562.,rms(&residual) as f32)};
+            if d.observe_playback(&residual,false,stats) {
+                // The separate DSP test establishes positive spectral
+                // evidence for varying, phase-distorted, delayed render.
+                d.reject_coherent_echo(true);
+                gate.reset();
+            } else {
+                assert!(matches!(gate.feed(&residual,false),GatedInput::Silence(160)));
+            }
+        }
+        let summary=d.reset().unwrap();
+        assert_eq!(summary.triggers,0);
+        assert!(summary.spectral_vetos>=5&&summary.echo_vetos==summary.spectral_vetos,
+                "expected .18-style candidate(s), not blanket RMS suppression");
+        gate.reset();
+        // A quieter independent human utterance during poor ERLE, noisy
+        // frames, and positive local VAD is still accepted promptly if the
+        // reference classifier finds no echo match. Also retain unassisted
+        // deliberate voice detection and ordinary clean listening elsewhere.
+        for (human,amp) in [(true,600.),(false,800.)] {
+            let mut got=None;
+            for i in 0..24 {
+                let frame=(i*160..(i+1)*160).map(|k|speech(k,amp)+((k*17%27) as i16-13)).collect::<Vec<_>>();
+                let stats=CaptureStats{erle_db:0.5,delay_ms:164,..converged_stats(562.,rms(&frame) as f32)};
+                assert!(gate.should_track(true,d.has_candidate(),frame.len()));
+                let confirmed=d.observe_playback(&frame,human,stats);
+                if matches!(gate.feed(&frame,confirmed),GatedInput::Voice(_)) {got=Some((i+1)*10);break;}
+            }
+            assert!(got.is_some_and(|ms|ms<=160),"human={human} independent utterance not accepted");
+            d.reset();gate.reset();
+        }
+    }
+
+    #[test]
     fn guarded_input_replays_quiet_prefix_on_confirmation_exactly_once() {
         let mut detector = DoubleTalkDetector::default();
         let mut gate = PlaybackInputGate::default();
@@ -451,6 +616,48 @@ mod tests {
     }
 
     #[test]
+    fn new_reply_rearms_gate_even_when_the_previous_echo_tail_overlaps() {
+        let mut detector = DoubleTalkDetector::default();
+        let mut gate = PlaybackInputGate::default();
+        let first = Instant::now();
+        gate.observe_reply(Some(first), &mut detector);
+        let voice = (0..160).map(|k| speech(k, 550.0)).collect::<Vec<_>>();
+        let stats = converged_stats(900.0, rms(&voice) as f32);
+        for _ in 0..15 {
+            gate.observe_reply(Some(first), &mut detector);
+            assert!(gate.should_track(true, detector.has_candidate(), voice.len()));
+            let confirmed = detector.observe_playback(&voice, true, stats);
+            if matches!(gate.feed(&voice, confirmed), GatedInput::Voice(_)) {
+                break;
+            }
+        }
+        assert!(detector.is_triggered(), "real speech must still interrupt");
+
+        // Local output is cut, not the user. The remaining speech still gets through.
+        gate.observe_reply(None, &mut detector);
+        assert!(gate.should_track(true, detector.has_candidate(), voice.len()));
+        assert!(matches!(gate.feed(&voice, false), GatedInput::Voice(pcm) if pcm == voice));
+
+        // The next audible reply starts before echo ever became false. Its first
+        // residual voiced frames must not inherit the previous open gate.
+        let second = first + Duration::from_millis(100);
+        gate.observe_reply(Some(second), &mut detector);
+        let echo = (0..160).map(|k| speech(k, 180.0)).collect::<Vec<_>>();
+        for _ in 0..10 {
+            assert!(gate.should_track(true, detector.has_candidate(), echo.len()));
+            let confirmed = detector.observe_playback(&echo, true, converged_stats(900.0, rms(&echo) as f32));
+            assert!(matches!(gate.feed(&echo, confirmed), GatedInput::Silence(160)));
+        }
+        assert!(!detector.is_triggered());
+        assert!((0..15).any(|_| {
+            gate.observe_reply(Some(second), &mut detector);
+            assert!(gate.should_track(true, detector.has_candidate(), voice.len()));
+            let confirmed = detector.observe_playback(&voice, true, stats);
+            matches!(gate.feed(&voice, confirmed), GatedInput::Voice(_))
+        }), "a fresh speaker must still interrupt the replacement reply");
+    }
+
+    #[test]
     fn playback_gate_caps_lookback_and_discards_it_on_new_session_or_mute() {
         let mut gate = PlaybackInputGate::default();
         let long = (0..4000).map(|i| i as i16).collect::<Vec<_>>();
@@ -481,7 +688,7 @@ mod tests {
             if d.observe_playback(&frame,true,stats) {break;}
         }
         assert!(d.is_triggered());
-        d.reject_coherent_echo();
+        d.reject_coherent_echo(false);
         assert!(!d.is_triggered());
         assert!(!d.observe_playback(&frame,true,stats),"old coherent evidence was reused");
         assert!((0..15).any(|_|d.observe_playback(&frame,true,stats)), "fresh voice should rearm");

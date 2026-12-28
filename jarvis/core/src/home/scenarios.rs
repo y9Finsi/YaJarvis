@@ -65,10 +65,21 @@ pub enum Condition {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
     /// {on, brightness, color, temperature_k, toggle}
-    Device { devices: Vec<String>, command: Value },
+    Device {
+        devices: Vec<String>,
+        command: Value,
+        /// An intentionally unbound light step doesn't fail a routine.
+        #[serde(default, skip_serializing_if = "is_false")]
+        optional: bool,
+    },
     /// Устройства Home Assistant (или совместимого сервера): та же команда, что и своим.
     Ha { entities: Vec<String>, command: Value },
-    Say { text: String },
+    Say {
+        text: String,
+        /// Read native alarm metadata instead of the fallback text. Never change an alarm.
+        #[serde(default, skip_serializing_if = "is_false")]
+        check_alarm: bool,
+    },
     Music { query: String },
     MusicControl { command: String },
     Delay { seconds: f64 },
@@ -91,6 +102,9 @@ pub enum Action {
         async_mode: bool,
         #[serde(default)]
         sources: Vec<String>,
+        /// Play the existing notification cue before the briefing (no media provider).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_volume: Option<u8>,
     },
 }
 
@@ -102,6 +116,37 @@ pub struct BriefingReport {
     pub risk: Vec<String>,
     pub needs_confirm: Vec<String>,
     pub failed_sources: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BriefingLine {
+    visibility: String,
+    section: PublicBriefingSection,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PublicBriefingSection { Status, Changes, Risk, NeedsConfirm }
+
+impl BriefingLine {
+    pub(crate) fn from_public_provider(value: Value) -> Option<Self> {
+        let reply: Self = serde_json::from_value(value).ok()?;
+        (reply.visibility == "public" && !reply.text.trim().is_empty()
+            && reply.text.chars().count() <= 160 && !reply.text.chars().any(char::is_control))
+            .then_some(reply)
+    }
+
+    pub(crate) fn append(self, report: &mut BriefingReport) {
+        let out = match self.section {
+            PublicBriefingSection::Status => &mut report.status,
+            PublicBriefingSection::Changes => &mut report.changes,
+            PublicBriefingSection::Risk => &mut report.risk,
+            PublicBriefingSection::NeedsConfirm => &mut report.needs_confirm,
+        };
+        out.push(self.text);
+    }
 }
 
 impl BriefingReport {
@@ -127,7 +172,7 @@ impl BriefingReport {
     }
 }
 
-/// Only an originating foreground voice turn may wait briefly to run a local briefing.
+/// An originating foreground voice turn may hand off a saved routine after dialogue closes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BriefingOrigin {
     pub speech_epoch: u64,
@@ -152,6 +197,8 @@ pub struct ScenarioExtHooks {
     pub night_pause: Arc<dyn Fn(bool, bool, Option<String>) -> Result<(), String> + Send + Sync>,
     pub briefing: Arc<dyn Fn(Vec<String>, bool) -> Result<BriefingReport, String> + Send + Sync>,
     pub say_with_outcome: Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>,
+    pub cue: Arc<dyn Fn(u8) -> Result<(), String> + Send + Sync>,
+    pub alarm_check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub may_play_after_briefing: Arc<dyn Fn() -> bool + Send + Sync>,
     pub briefing_origin: Arc<dyn Fn() -> Option<BriefingOrigin> + Send + Sync>,
     pub briefing_gate: Arc<dyn Fn(Option<&BriefingOrigin>) -> BriefingGate + Send + Sync>,
@@ -274,7 +321,8 @@ impl Scenario {
                 let (h, m) = parse_hm(until).ok_or("Окончание ночной паузы — в формате ЧЧ:ММ.")?;
                 *until = format!("{h:02}:{m:02}");
             }
-            if let Action::Briefing { sources, .. } = a {
+            if let Action::Briefing { sources, cue_volume, .. } = a {
+                *cue_volume = cue_volume.map(|volume| volume.min(100)).filter(|&volume| volume != 0);
                 sources.iter_mut().for_each(|s| *s = s.trim().to_ascii_lowercase());
                 sources.retain(|s| !s.is_empty());
                 sources.dedup();
@@ -282,6 +330,18 @@ impl Scenario {
             }
         }
         Ok(())
+    }
+}
+
+/// Only check native alarm metadata. Never expose labels, URLs or modify a timer.
+pub(crate) fn night_alarm_reply(now: &jiff::Zoned, items: &[crate::timers::Item]) -> &'static str {
+    let since = now.timestamp().as_second();
+    let until = since.saturating_add(24 * 3600);
+    if items.iter().any(|item| item.kind == crate::timers::Kind::Alarm && item.active()
+        && (since..=until).contains(&item.deadline())) {
+        "Спокойной ночи. На ближайшие сутки будильник уже есть."
+    } else {
+        "Спокойной ночи. На ближайшие сутки будильника нет. Нужен будильник? Назовите время после обращения к Джарвису."
     }
 }
 
@@ -404,32 +464,38 @@ fn has_briefing(s: &Scenario) -> bool {
     s.actions.iter().any(|a| matches!(a, Action::Briefing { .. }))
 }
 
-/// Only the trusted local wake recognizer can queue a single neutral briefing.
-/// No device/home action, night-pause write, music or volume is delayed.
-fn can_defer(s: &Scenario, reason: &str) -> bool {
-    reason == "локальная фраза"
-        && s.actions.len() == 1 && matches!(&s.actions[0], Action::Briefing { .. })
+/// These native actions are intentionally bounded. A delayed handoff never
+/// gives a model, text client or arbitrary plugin a method to defer commands.
+fn is_voice_handoff_shape(s: &Scenario, light: impl Fn(&str) -> bool) -> bool {
+    !s.actions.is_empty() && s.actions.iter().all(|a| match a {
+        Action::Device { devices, .. } => devices.iter().all(|d| light(d)),
+        Action::Ha { entities, .. } => entities.iter().all(|d| d.starts_with("light.")),
+        Action::NightPause { .. } | Action::Briefing { .. } | Action::Say { .. }
+        | Action::Volume { .. } | Action::Music { .. } | Action::MusicControl { .. } => true,
+        Action::Delay { .. } | Action::Command { .. } | Action::Plugin { .. } | Action::Scenario { .. } => false,
+    })
 }
 
-pub(crate) fn prepare_briefing_run(s: &Scenario, reason: &str) -> Result<Option<BriefingTicket>, &'static str> {
-    if !has_briefing(s) { return Ok(None); }
+pub(crate) fn prepare_briefing_run(s: &Scenario, from_voice: bool, home: &Home) -> Result<Option<BriefingTicket>, &'static str> {
+    let handoff = from_voice && is_voice_handoff_shape(s, |id| home.device(id).is_some_and(|d| d.kind == "light"));
+    if !has_briefing(s) && !handoff { return Ok(None); }
     let hooks = ext_hooks().ok_or("Брифинг ещё не подключён")?;
-    prepare_briefing_with(s, reason, hooks, std::time::Instant::now())
+    prepare_briefing_with(s, handoff, hooks, std::time::Instant::now())
 }
 
-fn prepare_briefing_with(s: &Scenario, reason: &str, hooks: &ScenarioExtHooks, now: std::time::Instant)
+fn prepare_briefing_with(s: &Scenario, handoff: bool, hooks: &ScenarioExtHooks, now: std::time::Instant)
     -> Result<Option<BriefingTicket>, &'static str>
 {
     match (hooks.briefing_gate)(None) {
         BriefingGate::Ready => Ok(None),
-        BriefingGate::WaitingForVoice if can_defer(s, reason) => {
+        BriefingGate::WaitingForVoice if handoff => {
             let origin = (hooks.briefing_origin)().ok_or("Разговор уже изменился; повторите запрос")?;
             if (hooks.briefing_gate)(Some(&origin)) == BriefingGate::Blocked {
-                return Err("Брифинг сейчас недоступен");
+                return Err("Сценарий сейчас недоступен");
             }
             Ok(Some(BriefingTicket { origin, expires: now + BRIEFING_WAIT_TTL, scenario: s.clone() }))
         }
-        _ => Err("Брифинг сейчас недоступен: дождитесь свободной колонки"),
+        _ => Err("Сценарий сейчас недоступен: дождитесь свободной колонки"),
     }
 }
 
@@ -509,11 +575,12 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                         }
                     }
                 }
-                Ok(Signal::Run { id, reason, briefing }) => {
+                Ok(Signal::Run { id, reason, briefing, voice_config }) => {
                     if let Some(ticket) = briefing {
                         // One request per scenario; repeats must not extend consent TTL.
                         if deferred.len() < 8 { deferred.entry(id).or_insert((ticket, reason)); }
-                    } else if let Some(s) = list.iter().find(|s| s.id == id) {
+                    } else if let Some(s) = list.iter().find(|s| s.id == id
+                        && voice_config.as_ref().is_none_or(|expected| expected == *s)) {
                         // ручной запуск и голос — без условий
                         run(&h, s.clone(), reason, false, None);
                     }
@@ -550,7 +617,7 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                     match deferred_gate(ticket, current.iter().find(|s| s.id == *id), std::time::Instant::now(), ext) {
                         BriefingGate::Ready => { ready.push((ticket.clone(), reason.clone())); false }
                         BriefingGate::WaitingForVoice => true,
-                        BriefingGate::Blocked => { h.push_log("Отложенный голосовой брифинг отменён"); false }
+                        BriefingGate::Blocked => { h.push_log("Отложенный голосовой сценарий отменён"); false }
                     }
                 });
                 for (ticket, reason) in ready {
@@ -561,6 +628,18 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
     });
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunState { Running, Finished, Partial, Failed, Skipped }
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RunStatus {
+    #[serde(skip)]
+    pub(crate) seq: u64,
+    pub(crate) state: RunState,
+    pub(crate) failed_steps: usize,
+}
+
 fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool, origin: Option<&BriefingOrigin>) {
     let Some(hooks) = h.hooks.get() else { return };
     let now = (hooks.now)();
@@ -569,11 +648,9 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool, origin: Option<&
         return;
     }
     // A skipped briefing must not consume the daily claim or perform any actions.
-    if has_briefing(&s) && !ext_hooks().is_some_and(|ext| (ext.briefing_gate)(origin) == BriefingGate::Ready) {
-        h.push_log("Брифинг пропущен: колонка занята или включён тихий режим");
-        return;
-    }
-    {
+    let briefing_blocked = (has_briefing(&s) || origin.is_some())
+        && !ext_hooks().is_some_and(|ext| (ext.briefing_gate)(origin) == BriefingGate::Ready);
+    let run_seq = {
         let mut l = h.scenarios.lock().unwrap();
         let Some(x) = l.iter_mut().find(|x| x.id == s.id && x.enabled) else { return };
         if *x != s { return; }
@@ -582,17 +659,43 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool, origin: Option<&
         {
             return;
         }
+        if briefing_blocked {
+            h.begin_scenario_run(&s.id, RunState::Skipped);
+            h.push_log("Брифинг пропущен: колонка занята или включён тихий режим");
+            return;
+        }
         x.last_run = Some(now.timestamp().as_second());
-    }
+        h.begin_scenario_run(&s.id, RunState::Running)
+    };
     h.save_scenarios();
     h.push_log(&format!("Сценарий «{}» запущен {reason}", s.name));
     log::info!("сценарий «{}» запущен {reason}", s.name);
     let origin = origin.cloned();
     let w = Arc::downgrade(h);
-    let _ = std::thread::Builder::new().name("home-scenario".into()).stack_size(256 * 1024).spawn(move || {
-        for a in &s.actions {
-            let Some(h) = w.upgrade() else { return };
-            if let Err(e) = act_with_opts(&h, a, 0, s.wait_for_speech_end, ext_hooks(), origin.as_ref()) {
+    let id = s.id.clone();
+    if let Err(err) = std::thread::Builder::new().name("home-scenario".into()).stack_size(256 * 1024).spawn(move || {
+        let Some(h) = w.upgrade() else { return };
+        let (state, failed_steps) = execute_run(&h, &s, ext_hooks(), origin.as_ref());
+        h.finish_scenario_run(&s.id, run_seq, state, failed_steps);
+    }) {
+        log::warn!("не удалось начать выполнение сценария: {err}");
+        h.finish_scenario_run(&id, run_seq, RunState::Failed, 0);
+    }
+}
+
+fn execute_run(h: &Arc<Home>, s: &Scenario, ext: Option<&ScenarioExtHooks>, origin: Option<&BriefingOrigin>) -> (RunState, usize) {
+    let (mut handled, mut failed) = (0, 0);
+    for a in &s.actions {
+        // A later wake/profile switch/stop may arrive after the queue handed
+        // off or during briefing synthesis. Do not start any subsequent step.
+        if origin.is_some() && !ext.is_some_and(|ext| (ext.briefing_gate)(origin) == BriefingGate::Ready) {
+            failed += 1;
+            break;
+        }
+        match act_with_opts(h, a, 0, s.wait_for_speech_end, ext, origin) {
+            Ok(()) => handled += 1,
+            Err(e) => {
+                failed += 1;
                 log::warn!("сценарий «{}»: {e}", s.name);
                 h.push_log(&format!("«{}»: {e}", s.name));
                 // A failed briefing or awaited speech must not be followed by music.
@@ -603,7 +706,21 @@ fn run(h: &Arc<Home>, s: Scenario, reason: String, check: bool, origin: Option<&
                 }
             }
         }
-    });
+    }
+    if origin.is_some() && failed == 0 && !s.reply.trim().is_empty()
+        && !s.actions.iter().any(|a| matches!(a, Action::Say { .. } | Action::Briefing { .. }))
+        && let Some(ext) = ext.filter(|ext| (ext.briefing_gate)(origin) == BriefingGate::Ready)
+    {
+        // Unlike the enqueue-time message, this response only follows a real
+        // confirmed outcome. Do not retry an interrupted or failed output.
+        if (ext.say_with_outcome)(s.reply.clone()).is_err() { failed += 1; }
+    }
+    let state = match (handled, failed) {
+        (_, 0) => RunState::Finished,
+        (0, _) => RunState::Failed,
+        _ => RunState::Partial,
+    };
+    (state, failed)
 }
 
 /// Команда сценария («вкл», яркость, цвет) → действие Home Assistant для конкретного устройства.
@@ -660,7 +777,11 @@ fn act_with_opts(
 ) -> Result<(), String> {
     let hooks = h.hooks.get().ok_or("дом ещё не готов")?;
     match a {
-        Action::Device { devices, command } => {
+        Action::Device { devices, command, optional } => {
+            if devices.is_empty() && *optional { return Ok(()); }
+            if devices.is_empty() {
+                return Err("Свет не менялся: устройства не выбраны.".into());
+            }
             let mut errs = vec![];
             for d in devices {
                 if let Err(e) = h.control(d, command) {
@@ -678,7 +799,11 @@ fn act_with_opts(
             }
             if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
         }
-        Action::Say { text } => {
+        Action::Say { text, check_alarm } => {
+            if *check_alarm {
+                let ext = ext.ok_or("проверка будильника недоступна")?;
+                return (ext.alarm_check)();
+            }
             if wait_for_speech_end {
                 let ext = ext.ok_or("подтверждение озвучки недоступно")?;
                 (ext.say_with_outcome)(text.clone())
@@ -693,14 +818,12 @@ fn act_with_opts(
             {
                 return Err("воспроизведение после брифинга отложено".into());
             }
-            let r = hooks.rt.block_on((hooks.music)(query.clone()));
-            log::info!("сценарий: музыка «{query}»: {r}");
+            hooks.rt.block_on((hooks.music)(query.clone()))?;
+            h.push_log("Плеер подтвердил запуск музыки сценария");
+            log::info!("сценарий: плеер подтвердил запуск");
             Ok(())
         }
-        Action::MusicControl { command } => {
-            hooks.rt.block_on((hooks.music_ctl)(command.clone()));
-            Ok(())
-        }
+        Action::MusicControl { command } => hooks.rt.block_on((hooks.music_ctl)(command.clone())),
         Action::Delay { seconds } => {
             std::thread::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0)));
             Ok(())
@@ -712,9 +835,7 @@ fn act_with_opts(
             if phrase_match(&h.scenarios(), text).is_some() {
                 return Err(format!("команда «{text}» запускает сценарий — так нельзя, будет петля"));
             }
-            let r = hooks.rt.block_on((hooks.command)(text.clone()));
-            log::info!("сценарий: команда «{text}»: {r}");
-            Ok(())
+            hooks.rt.block_on((hooks.command)(text.clone()))
         }
         Action::Scenario { id } => {
             if depth > 3 {
@@ -732,17 +853,22 @@ fn act_with_opts(
             {
                 return Err("громкость не менялась в тихом режиме".into());
             }
-            (hooks.volume)((*level).clamp(0, 10));
-            Ok(())
+            (hooks.volume)((*level).clamp(0, 10))
         }
         Action::NightPause { enabled, respect_dnd, until } => {
             let ext = ext.ok_or("ночная пауза ещё не подключена")?;
             (ext.night_pause)(*enabled, *respect_dnd, until.clone())
         }
-        Action::Briefing { async_mode, sources } => {
+        Action::Briefing { async_mode, sources, cue_volume } => {
             let ext = ext.ok_or("брифинг ещё не подключён")?;
             if origin.is_some() && (ext.briefing_gate)(origin) != BriefingGate::Ready {
                 return Err("Исходный голосовой запрос отменён".into());
+            }
+            if let Some(volume) = cue_volume.filter(|&volume| volume != 0) {
+                // Sound is optional; the briefing hook still checks the current output gate.
+                if let Err(e) = (ext.cue)(volume.min(100)) {
+                    h.push_log(&format!("Сигнал перед брифингом не воспроизведён: {e}"));
+                }
             }
             let report = (ext.briefing)(sources.clone(), *async_mode)?;
             if origin.is_some() && (ext.briefing_gate)(origin) != BriefingGate::Ready {
@@ -766,9 +892,16 @@ pub fn templates() -> Value {
 /// A queued scenario may have one short voice acknowledgement; scenarios with
 /// their own speech/briefing own that response instead. A failed enqueue never speaks success.
 pub(crate) fn queued_voice_reply(scenario: &Scenario, accepted: bool) -> Option<&str> {
-    (accepted && !scenario.reply.trim().is_empty()
-        && !scenario.actions.iter().any(|a| matches!(a, Action::Say { .. } | Action::Briefing { .. })))
-        .then_some(scenario.reply.as_str())
+    if !accepted || scenario.reply.trim().is_empty()
+        || scenario.actions.iter().any(|a| matches!(a, Action::Say { .. } | Action::Briefing { .. })) {
+        return None;
+    }
+    if scenario.actions.iter().any(|a| matches!(a, Action::Music { .. } | Action::MusicControl { .. } | Action::Scenario { .. })) {
+        // The worker has not executed the music (including nested actions) at
+        // enqueue time, so never speak a configured playback-success message.
+        return Some("Запуск сценария запрошен.");
+    }
+    Some(scenario.reply.as_str())
 }
 
 #[cfg(test)]
@@ -784,6 +917,8 @@ mod tests {
             night_pause: Arc::new(|_,_,_| panic!("no real actions")),
             briefing: Arc::new(|_,_| panic!("no real sources")),
             say_with_outcome: Arc::new(|_| panic!("no speech")),
+            cue: Arc::new(|_| panic!("no real cue")),
+            alarm_check: Arc::new(|| panic!("no alarm read")),
             may_play_after_briefing: Arc::new(|| false),
             briefing_origin: Arc::new(|| Some(BriefingOrigin { speech_epoch: 7, active_route: ("p1".into(), "fixture-voice".into(), 5) })),
             briefing_gate: Arc::new(move |origin| {
@@ -792,15 +927,10 @@ mod tests {
             }),
         };
         let now = std::time::Instant::now();
-        let morning: Scenario = serde_json::from_value(templates()[0].clone()).unwrap();
-        assert!(prepare_briefing_with(&morning, "локальная фраза", &ext, now).is_err());
-        let mut s = morning;
-        s.actions.retain(|a| matches!(a, Action::Briefing { .. }));
-        assert!(prepare_briefing_with(&s, "по просьбе", &ext, now).is_err());
-        assert!(prepare_briefing_with(&s, "голосом", &ext, now).is_err());
-        assert!(prepare_briefing_with(&s, "из панели", &ext, now).is_err());
-        assert!(prepare_briefing_with(&s, "по времени", &ext, now).is_err());
-        let ticket = prepare_briefing_with(&s, "локальная фраза", &ext, now).unwrap().unwrap();
+        let s: Scenario = serde_json::from_value(templates()[0].clone()).unwrap();
+        assert!(is_voice_handoff_shape(&s, |_| false));
+        assert!(prepare_briefing_with(&s, false, &ext, now).is_err());
+        let ticket = prepare_briefing_with(&s, true, &ext, now).unwrap().unwrap();
         assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::WaitingForVoice);
         g.store(0, Ordering::SeqCst);
         assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::Ready);
@@ -808,13 +938,17 @@ mod tests {
         let mut edited = s.clone(); edited.name.push('!');
         assert_eq!(deferred_gate(&ticket, Some(&edited), now, &ext), BriefingGate::Blocked);
         assert_eq!(deferred_gate(&ticket, None, now, &ext), BriefingGate::Blocked);
-        assert!(prepare_briefing_with(&s, "из панели", &ext, now).unwrap().is_none());
+        assert!(prepare_briefing_with(&s, false, &ext, now).unwrap().is_none());
         g.store(2, Ordering::SeqCst);
         assert_eq!(deferred_gate(&ticket, Some(&s), now, &ext), BriefingGate::Blocked);
         g.store(1, Ordering::SeqCst);
         let mut lights = s;
-        lights.actions.push(Action::Device { devices: vec!["fixture-light".into()], command: json!({"on":true}) });
-        assert!(prepare_briefing_with(&lights, "локальная фраза", &ext, now).is_err());
+        lights.actions.push(Action::Device { devices: vec!["fixture-light".into()], command: json!({"on":true}), optional: false });
+        assert!(!is_voice_handoff_shape(&lights, |_| false));
+        assert!(is_voice_handoff_shape(&lights, |id| id == "fixture-light"));
+        let mut arbitrary = lights;
+        arbitrary.actions.push(Action::Plugin { id: "fixture".into(), text: "anything".into() });
+        assert!(!is_voice_handoff_shape(&arbitrary, |_| true));
     }
 
     #[test]
@@ -947,12 +1081,17 @@ mod tests {
                     assert!(matches!(s.actions.first(), Some(Action::NightPause {
                         enabled: true, until: Some(until), ..
                     }) if until == "08:15"));
+                    assert!(matches!(s.actions.get(1), Some(Action::MusicControl { command }) if crate::music::command(command).is_some_and(|(op, _, _)| op == "stop")));
+                    assert!(matches!(s.actions.last(), Some(Action::Say { check_alarm: true, .. })));
                 }
-                "jarvis-next-rest" => assert!(!has_say && has_reply),
+                "jarvis-next-rest" => {
+                    assert!(!has_say && has_reply);
+                    assert_eq!(queued_voice_reply(s, true), Some("Запуск сценария запрошен."));
+                }
                 "jarvis-next-morning" => {
                     assert!(!has_say && !has_reply && s.wait_for_speech_end && s.once_per_day);
                     assert!(matches!(s.actions.first(), Some(Action::NightPause { enabled: false, .. })));
-                    assert!(matches!(&s.actions[2..], [Action::Briefing { .. }, Action::Volume { level: 6 }, Action::Music { .. }]));
+                    assert!(matches!(&s.actions[2..], [Action::Briefing { cue_volume: Some(35), .. }, Action::Volume { level: 6 }, Action::Music { .. }]));
                 }
                 _ => panic!("unexpected embedded scenario"),
             }
@@ -1009,7 +1148,7 @@ mod tests {
         .unwrap();
         s.normalize().unwrap();
         assert!(s.wait_for_speech_end);
-        assert_eq!(s.actions[1], Action::Briefing { async_mode: true, sources: vec!["weather".into(), "news".into()] });
+        assert_eq!(s.actions[1], Action::Briefing { async_mode: true, sources: vec!["weather".into(), "news".into()], cue_volume: None });
         let report = BriefingReport {
             status: vec!["Система в норме.".into()],
             changes: vec!["Обновлений нет.".into()],
@@ -1036,19 +1175,20 @@ mod tests {
             rt: rt.handle().clone(),
             now: Arc::new(|| jiff::Zoned::now()),
             say: Arc::new(|_| {}),
-            music: Arc::new(move |_| {
+            music: Arc::new(move |query| {
                 ev_mus.lock().unwrap().push("music".into());
-                Box::pin(async { "ok".into() })
+                Box::pin(async move { if query == "unconfirmed" { Err("player did not acknowledge".into()) } else { Ok(()) } })
             }),
-            music_ctl: Arc::new(|_| Box::pin(async { "ok".into() })),
-            command: Arc::new(|_| Box::pin(async { "ok".into() })),
+            music_ctl: Arc::new(|_| Box::pin(async { Err("player rejected control".into()) })),
+            command: Arc::new(|_| Box::pin(async { Err("controller rejected command".into()) })),
             plugin: Arc::new(|_, _| Box::pin(async { Ok(()) })),
             ha: Arc::new(|_| Box::pin(async { Err("lamp offline".into()) })),
-            volume: Arc::new(move |v| ev_vol.lock().unwrap().push(format!("vol:{v}"))),
+            volume: Arc::new(move |v| { ev_vol.lock().unwrap().push(format!("vol:{v}")); Ok(()) }),
             room: Arc::new(|| String::new()),
         });
         let ev_np = events.clone();
         let ev_say = events.clone();
+        let ev_cue = events.clone();
         let ext = ScenarioExtHooks {
             night_pause: Arc::new(move |en, dnd, _until| {
                 ev_np.lock().unwrap().push(format!("night_pause:{en}:{dnd}"));
@@ -1063,34 +1203,71 @@ mod tests {
                 ev_say.lock().unwrap().push(format!("speech_done:{text}"));
                 Ok(())
             }),
+            cue: Arc::new(move |volume| {
+                ev_cue.lock().unwrap().push(format!("cue:notification:{volume}"));
+                Ok(())
+            }),
+            alarm_check: Arc::new(|| Ok(())),
             may_play_after_briefing: Arc::new(|| true),
             briefing_origin: Arc::new(|| None),
             briefing_gate: Arc::new(|_| BriefingGate::Ready),
         };
+        let optional: Action = serde_json::from_value(json!({"type":"device", "devices":[], "command":{"on":true}, "optional":true})).unwrap();
+        assert_eq!(act_with_opts(&home, &optional, 0, false, Some(&ext), None), Ok(()));
+        let required: Action = serde_json::from_value(json!({"type":"device", "devices":[], "command":{"on":true}})).unwrap();
+        assert!(act_with_opts(&home, &required, 0, false, Some(&ext), None).is_err());
+        let command = Action::Command { text: "выключи фикстуру".into() };
+        assert_eq!(act_with_opts(&home, &command, 0, false, Some(&ext), None), Err("controller rejected command".into()));
         let actions = vec![
             Action::Ha { entities: vec!["light.missing".into()], command: json!({"on": false}) },
             Action::NightPause { enabled: true, respect_dnd: true, until: None },
-            Action::Briefing { async_mode: true, sources: vec!["news".into()] },
+            Action::Briefing { async_mode: true, sources: vec!["news".into()], cue_volume: Some(35) },
             Action::Volume { level: 6 },
             Action::Music { query: "morning".into() },
         ];
-        let mut errs = 0;
-        for a in &actions {
-            if act_with_opts(&home, a, 0, true, Some(&ext), None).is_err() {
-                errs += 1;
-            }
-        }
-        assert_eq!(errs, 1, "only the missing lamp should error");
+        let mut s: Scenario = serde_json::from_value(json!({"name":"fixture", "id":"fixture", "wait_for_speech_end":true})).unwrap();
+        s.actions = actions;
+        assert_eq!(execute_run(&home, &s, Some(&ext), None), (RunState::Partial, 1), "only the missing lamp should error");
         assert_eq!(
             *events.lock().unwrap(),
             vec![
                 "night_pause:true:true",
+                "cue:notification:35",
                 "speech_done:Ок. Часть источников недоступна: news.",
                 "vol:6",
                 "music",
             ]
         );
+        let ctl = Action::MusicControl { command: "выключи музыку".into() };
+        assert_eq!(act_with_opts(&home, &ctl, 0, false, Some(&ext), None), Err("player rejected control".into()));
+        let mut queued = serde_json::from_value::<Scenario>(json!({"name":"Ночь", "reply":"Уже выключил"})).unwrap();
+        queued.actions.push(ctl);
+        assert_eq!(queued_voice_reply(&queued, true), Some("Запуск сценария запрошен."));
+        let first = home.begin_scenario_run(&s.id, RunState::Running);
+        let newest = home.begin_scenario_run(&s.id, RunState::Running);
+        home.finish_scenario_run(&s.id, first, RunState::Finished, 0);
+        assert_eq!(home.scenario_runs.lock().unwrap()[&s.id].state, RunState::Running);
+        home.finish_scenario_run(&s.id, newest, RunState::Partial, 1);
+        assert_eq!(home.scenario_runs.lock().unwrap()[&s.id].state, RunState::Partial);
+        let failed = Action::Music { query: "unconfirmed".into() };
+        assert_eq!(act_with_opts(&home, &failed, 0, true, Some(&ext), None), Err("player did not acknowledge".into()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn night_alarm_check_ignores_disabled_expired_or_non_alarm_items() {
+        use crate::timers::{Item, Kind};
+        let now: jiff::Zoned = "2026-12-27T23:10:00[Europe/Moscow]".parse().unwrap();
+        let since = now.timestamp().as_second();
+        let item = Item { kind: Kind::Alarm, fire_at: since + 8 * 3600, label: "private fixture".into(), ..Default::default() };
+        let disabled = Item { enabled: false, ..item.clone() };
+        let old = Item { fire_at: since - 1, ..item.clone() };
+        let later = Item { fire_at: since + 25 * 3600, ..item.clone() };
+        let timer = Item { kind: Kind::Timer, ..item.clone() };
+        assert!(night_alarm_reply(&now, &[disabled, old, later, timer]).contains("Нужен будильник?"));
+        let reply = night_alarm_reply(&now, &[item]);
+        assert!(reply.contains("будильник уже есть"));
+        assert!(!reply.contains("private fixture"));
     }
 
     #[test]

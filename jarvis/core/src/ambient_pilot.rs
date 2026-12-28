@@ -1,8 +1,11 @@
-//! Opt-in silent ambient pilot: on-device RNNT or explicitly selected LAN Vosk.
-//! No cloud fallback, tool calls, audible output, shared history, or transcript persistence.
+//! Opt-in W5 participation and silent pilot. Audible mode uses only validated local ASR,
+//! the local decision plug-in, and local TTS for owner-approved public phrases.
+//! No cloud fallback, tool calls, shared history, or transcript persistence.
 
 #[path = "ambient_pilot_window.rs"]
 mod window;
+#[path = "ambient_local_tts.rs"]
+pub(crate) mod local_tts;
 
 use crate::{
     ambient_audio::{AudioSegment, MicFrameSource, SegmentReason},
@@ -27,6 +30,7 @@ const VOSK_ID: &str = "vosk_lan";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SttRoute {
     Rnnt,
+    TinyAsr(crate::ambient_tinyasr::Fingerprint),
     Vosk(std::net::SocketAddrV4),
 }
 
@@ -34,6 +38,7 @@ impl SttRoute {
     fn configured(e: &Engine, id: &str) -> Option<Self> {
         match id {
             RNNT_ID if crate::rnnt::available() => Some(Self::Rnnt),
+            crate::ambient_tinyasr::ID => crate::ambient_tinyasr::configured(&e.data).map(Self::TinyAsr),
             VOSK_ID => e
                 .store
                 .with(|s| crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint))
@@ -45,17 +50,22 @@ impl SttRoute {
     fn destination(self) -> String {
         match self {
             Self::Rnnt => "на колонке".to_owned(),
+            Self::TinyAsr(id) => crate::ambient_tinyasr::destination(id),
             Self::Vosk(address) => format!("локальный Vosk {address}; PCM передаётся по домашней сети без шифрования"),
         }
     }
 
+    fn is_local(self)->bool{matches!(self,Self::Rnnt|Self::TinyAsr(_))}
+
     async fn transcribe(self, e: &Engine, pcm: &[i16]) -> Option<String> {
         match self {
             Self::Rnnt => crate::rnnt::recognize(&e.data, pcm).await,
+            Self::TinyAsr(id) => crate::ambient_tinyasr::recognize(&e.data,id,pcm).await,
             Self::Vosk(address) => crate::ambient_vosk::recognize(address, pcm).await,
         }
     }
 }
+pub(crate) fn audible_local_route_current(e:&Engine,id:&str)->bool{matches!(id,RNNT_ID|crate::ambient_tinyasr::ID) && SttRoute::configured(e,id).is_some_and(SttRoute::is_local)}
 const DECISION_PLUGIN: &str = "jarvis-brain-ext";
 const PILOT_MINUTES_CAP: f64 = 10.0;
 const FRAME_TICK: Duration = Duration::from_millis(20);
@@ -125,6 +135,7 @@ pub(crate) struct Pilot {
     capture: Option<Capture>,
     speech: SpeechWindow,
     pending_decision: Option<PendingDecision>,
+    audible: Option<local_tts::LocalVoice>,
 }
 
 impl Pilot {
@@ -140,6 +151,7 @@ impl Pilot {
 
     pub(crate) fn stop(&mut self, e: &Engine) {
         self.scope = None;
+        self.audible = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -320,7 +332,7 @@ impl Pilot {
     }
 
     /// A response may resolve its exact request once, and only while the same
-    /// silent grant/generation and monotonic deadline remain current.
+    /// grant/generation and monotonic deadline remain current.
     fn finish_decision(
         &mut self,
         policy: &mut AmbientPolicy,
@@ -328,17 +340,18 @@ impl Pilot {
         request: &DecisionRequest,
         decision: ambient_policy::ValidatedDecision,
         now: Now,
-    ) {
+        timing: SegmentTiming,
+    ) -> Option<(local_tts::LocalVoice, crate::ambient_speech::NewCandidate)> {
         if self.scope != Some(turn.scope) || !self.pending_decision.as_ref().is_some_and(|pending|
             pending.id == request.request_id && pending.generation == request.generation)
         {
-            return;
+            return None;
         }
         let pending = self.pending_decision.take().unwrap();
         if pending.generation != turn.generation || request.generation != policy.generation()
             || now.monotonic >= pending.deadline || !policy.evaluate_pilot_gate(now.wall).allowed
         {
-            return;
+            return None;
         }
         if pending.manifest == decision_manifest(request)
             && request.audience == PILOT_AUDIENCE
@@ -352,13 +365,38 @@ impl Pilot {
                 policy.limits.topic_cooldown_seconds,
             )
         {
+            if let Some(voice) = self.audible.clone() {
+                // The public scope is part of the signed-off candidate, but
+                // output is bound to the exact observed audience of this grant.
+                let age_ms = now.monotonic.checked_duration_since(timing.utterance_end)?.as_millis() as u64;
+                return Some((voice, crate::ambient_speech::NewCandidate {
+                    candidate_id: request.request_id.clone(),
+                    topic: candidate.topic.clone(),
+                    line: candidate.line.clone(),
+                    generation: policy.generation(), speech_epoch: policy.speech_epoch(),
+                    profile: policy.active_profile.clone(),
+                    audience: speech_audience(policy.audience),
+                    fact_id: candidate.id.clone(),
+                    utterance_end_ms: now.wall.saturating_sub(age_ms),
+                    ttl_ms: Some(policy.limits.candidate_ttl_ms.min(4000)),
+                }));
+            }
             policy.budget.would_comment_today = policy.budget.would_comment_today.saturating_add(1);
             policy.facts.mark_topic_used(&candidate.topic, now.wall);
         } else {
             policy.budget.skipped_today = policy.budget.skipped_today.saturating_add(1);
         }
+        None
     }
 
+}
+
+pub(crate) fn speech_audience(aud: Audience) -> crate::ambient_speech::Audience {
+    use crate::ambient_speech::Audience as A;
+    match aud {
+        Audience::OwnerOnly => A::OwnerOnly, Audience::Household => A::Household,
+        Audience::Guest => A::Guest, Audience::Unknown => A::Unknown,
+    }
 }
 
 fn window_duration(policy: &AmbientPolicy) -> Duration {
@@ -397,7 +435,7 @@ impl Drop for Pilot {
     }
 }
 
-fn consent_scope_locked(e: &Engine, policy: &AmbientPolicy) -> AmbientConsentScope {
+pub(crate) fn consent_scope_locked(e: &Engine, policy: &AmbientPolicy) -> AmbientConsentScope {
     let (profile, engine, route_generation) = e.store.active_route_scope();
     AmbientConsentScope { profile, engine, route_generation, audience_generation: policy.audience_generation() }
 }
@@ -425,39 +463,54 @@ pub fn capability(e: &Engine) -> Value {
         crate::ambient_vosk::endpoint(&s.ambient.vosk_lan_endpoint).map(|p| p.to_string())
     });
     let rnnt = SttRoute::configured(e, RNNT_ID);
+    let tinyasr = SttRoute::configured(e, crate::ambient_tinyasr::ID);
     let vosk = SttRoute::configured(e, VOSK_ID);
     let decision = e.host.local_ambient_decision_available(DECISION_PLUGIN);
+    let tts_ready = local_tts::LocalVoice::configured(&e.data).is_some();
+    // Preserve existing RNNT when it is already installed. TinyASR is a separate explicit route.
+    let local_id = if rnnt.is_some(){Some(RNNT_ID)}else if tinyasr.is_some(){Some(crate::ambient_tinyasr::ID)}else{None};
+    let audible_available = local_id.is_some() && decision && tts_ready;
     let mut routes = vec![];
     if rnnt.is_some() {
         routes.push(
             json!({"id":RNNT_ID,"name":"Локальное распознавание RNNT","destination":SttRoute::Rnnt.destination()}),
         );
     }
+    if let Some(SttRoute::TinyAsr(id)) = tinyasr {
+        routes.push(json!({"id":crate::ambient_tinyasr::ID,"name":"Локальное распознавание TinyASR (русский)","destination":SttRoute::TinyAsr(id).destination()}));
+    }
     if let Some(SttRoute::Vosk(address)) = vosk {
         routes.push(json!({"id":VOSK_ID,"name":"Домашний Vosk (без TLS)","destination":SttRoute::Vosk(address).destination()}));
     }
     let reason = if routes.is_empty() {
         Some(
-            "Нет RNNT на устройстве или настроенного домашнего Vosk. Запасной облачный маршрут не используется.",
+            "Нет проверенного локального RNNT/TinyASR или настроенного домашнего Vosk. Запасной облачный маршрут не используется.",
         )
     } else if !decision {
         Some("Для проверки без озвучки включите локальный плагин Jarvis Brain Ext.")
     } else {
         None
     };
+    let audible_blockers = [
+        (!tts_ready).then_some("local_tts_unavailable"),
+        local_id.is_none().then_some("local_stt_unavailable"),
+        (!decision).then_some("local_decision_unavailable"),
+    ].into_iter().flatten().collect::<Vec<_>>();
     json!({
         "version": ambient_policy::SCHEMA_VERSION,
         "available": reason.is_none(),
         "mode": "silent_pilot",
-        "audible": false,
+        "audible": audible_available,
+        "audible_route": if audible_available{local_id}else{None},
+        "tinyasr": crate::ambient_tinyasr::capability(&e.data),
+        "tts": local_tts::capability(&e.data),
+        "audible_routes": if audible_available {[rnnt.map(|_|RNNT_ID),tinyasr.map(|_|crate::ambient_tinyasr::ID)].into_iter().flatten().collect::<Vec<_>>()}else{vec![]},
+        "audible_tts": audible_available.then_some(local_tts::ID),
         "scope_bound_consent": true,
         "consent_scope": consent_scope(e),
-        "audible_blockers": [
-            "verified_isolated_tts_missing",
-            "participant_consent_and_real_acoustic_acceptance_missing",
-            "real_latency_and_budget_measurements_missing"
-        ],
+        "audible_blockers": audible_blockers,
         "reason": reason,
+        "local_decision_ready": decision,
         "stt_providers": routes,
         "vosk_lan_setup": true,
         "vosk_lan_endpoint": vosk_endpoint,
@@ -526,11 +579,13 @@ pub(crate) fn snapshot(e: &Engine) -> AmbientStatusSnapshot {
     policy.bind_active_route(scope.profile.clone(), scope.route_generation);
     let mut status = pilot.status(&mut policy, Engine::now_ms());
     status.consent_scope = Some(scope);
+    status.audible = status.grant_active && pilot.audible.is_some();
     status
 }
 
 pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
-    expected_scope: AmbientConsentScope, expected_destination: &str) -> Result<(), String> {
+    expected_scope: AmbientConsentScope, expected_destination: &str,
+    audible_tts: Option<&str>) -> Result<(), String> {
     // Validate affirmative grant before making even a metadata-only probe.
     let mut validation = ambient_policy::AmbientGrant::default();
     validation
@@ -542,6 +597,9 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
     let intent_generation = {
         let policy = e.ambient_policy.lock().unwrap();
         verify_consent_scope(&expected_scope, &consent_scope_locked(e, &policy))?;
+        if policy.grant.is_active(Engine::now_ms()) {
+            return Err("Сначала остановите действующее разрешение.".into());
+        }
         if policy.manual_focus.active_at(Instant::now()) {
             return Err("Фокус активен. Завершите паузу перед новым разрешением.".into());
         }
@@ -550,6 +608,7 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
         }
         policy.generation()
     };
+    if crate::ambient_tinyasr::maintenance_busy(){return Err("Идёт установка или офлайн-проверка локального пакета; дождитесь завершения.".into());}
     let route = SttRoute::configured(e, &request.stt_provider)
         .ok_or("Указанный локальный провайдер не настроен.")?;
     verify_destination(route, expected_destination)?;
@@ -571,9 +630,26 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
     {
         return Err("Домашний Vosk не ответил при проверке. Аудио не отправлено.".into());
     }
+    if let SttRoute::TinyAsr(id)=route && !crate::ambient_tinyasr::probe(e,id).await {
+        return Err("TinyASR недоступен или недостаточно свободной памяти; аудио не отправлено.".into());
+    }
     if SttRoute::configured(e, &request.stt_provider) != Some(route) {
         return Err("Провайдер изменился во время проверки. Повторите подтверждение.".into());
     }
+    let audible = if let Some(id) = audible_tts {
+        if id != local_tts::ID || !route.is_local() {
+            return Err("Голосовое участие требует проверенного локального распознавания и локального голоса; LAN STT только для тихой проверки.".into());
+        }
+        let voice = local_tts::LocalVoice::configured(&e.data).ok_or("Локальный голос ещё не установлен или не прошёл офлайн-проверку.")?;
+        let announcement = voice.render(local_tts::NOTICE).await.ok_or("Локальный голос не смог озвучить уведомление. Фон не включён.")?;
+        let engine = e.clone();
+        let announce_scope = expected_scope.clone();
+        let spoken = tokio::task::spawn_blocking(move || engine.announce_ambient_enable(announcement, &announce_scope, intent_generation)).await.unwrap_or(false);
+        if !spoken {
+            return Err("Не удалось воспроизвести уведомление о фоне. Участие не включено.".into());
+        }
+        Some(voice)
+    } else { None };
     let now = Engine::now_ms();
     refresh(e, now);
     let mut pilot = e.ambient_pilot.lock().unwrap();
@@ -584,7 +660,7 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
         let current_route = SttRoute::configured(e, &request.stt_provider)
             .ok_or("Маршрут распознавания больше не настроен.")?;
         verify_destination(current_route, expected_destination)?;
-        if current_route != route || policy.generation() != intent_generation {
+        if current_route != route || policy.generation() != intent_generation || crate::ambient_tinyasr::maintenance_busy() {
             return Err("Разрешение изменилось во время проверки. Повторите подтверждение.".into());
         }
         if policy.manual_focus.active_at(Instant::now()) {
@@ -612,6 +688,7 @@ pub(crate) async fn enable(e: &Arc<Engine>, request: EnableGrantRequest,
     pilot.budget_date = Some(date);
     pilot.stop(e);
     pilot.scope = Some(scope);
+    pilot.audible = audible;
     pilot.task = Some(e.rt.spawn(run(Arc::downgrade(e), scope, route)));
     Ok(())
 }
@@ -753,7 +830,7 @@ impl Drop for EphemeralSegment {
     }
 }
 
-async fn process_segment(e: &Engine, audio: EphemeralSegment, turn: Turn, route: SttRoute) {
+async fn process_segment(e: &Arc<Engine>, audio: EphemeralSegment, turn: Turn, route: SttRoute) {
     let Some(timing) = audio.timing(turn.pause_ms) else {
         return;
     };
@@ -805,9 +882,30 @@ async fn process_segment(e: &Engine, audio: EphemeralSegment, turn: Turn, route:
     .flatten()
     .flatten();
     if let Some(decision) = result {
-        let _ = current(e, turn, |pilot, policy, now| {
-            pilot.finish_decision(policy, turn, &request.0, decision, now);
-        });
+        let audible = current(e, turn, |pilot, policy, now| {
+            if pilot.poll(e, turn, false).1 { return None; }
+            pilot.finish_decision(policy, turn, &request.0, decision, now, timing)
+        }).flatten();
+        drop(request);
+        if let Some((voice, candidate)) = audible {
+            let speech_deadline = timing.utterance_end + Duration::from_secs(4);
+            let pcm = tokio::time::timeout_at(speech_deadline.into(),
+                while_current(e, turn, true, voice.render(&candidate.line))).await.ok().flatten().flatten();
+            if let Some(pcm) = pcm {
+                // The engine rechecks the exact approved fact, revisions and
+                // output lease before the first frame; never give it transcript.
+                if current(e, turn, |pilot, _, _| {
+                    if pilot.poll(e, turn, false).1 { return false; }
+                    // Do not sample the device's own emitted phrase. This also
+                    // destroys queued raw audio/text before opening the speaker.
+                    pilot.detach(e);
+                    true
+                }) == Some(true) {
+                    let engine = e.clone();
+                    let _ = tokio::task::spawn_blocking(move || engine.play_ambient(candidate, pcm, speech_deadline)).await;
+                }
+            }
+        }
     } else {
         let mut pilot = e.ambient_pilot.lock().unwrap();
         if pilot.scope == Some(turn.scope) && pilot.pending_decision.as_ref().is_some_and(|pending|

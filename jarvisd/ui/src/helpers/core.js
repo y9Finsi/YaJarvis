@@ -289,8 +289,8 @@ export async function act(btn, fn, okMsg) {
 }
 
 // ---------------------------------------------------------------- загрузка файлов (тело — сам файл)
-export async function upload(method, url, file, { signal } = {}) {
-  const r = await fetch(url, { method, headers: { "X-Jarvis": "1", "Content-Type": "application/octet-stream" }, body: file, credentials: "same-origin", signal });
+export async function upload(method, url, file, { signal, contentType = "application/octet-stream", extraHeaders = {} } = {}) {
+  const r = await fetch(url, { method, headers: { ...extraHeaders, "X-Jarvis": "1", "Content-Type": contentType }, body: file, credentials: "same-origin", signal });
   let d = {};
   try { d = await r.json(); } catch { /* пусто */ }
   signal?.throwIfAborted();

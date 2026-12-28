@@ -228,3 +228,19 @@ test("journal mute-only transition publishes once and unchanged/malformed mute d
     "/api/state", "/api/journal", "/api/journal", "/api/journal", "/api/journal", "/api/journal"
   ]);
 });
+
+test("journal revokes commitment access and reflects the separate plugin opt-in", async (t) => {
+  const ready = { version: "1.0", available: true, readiness: "ready", panel_only: true, live_panel_offers: true };
+  const snapshot = { version: "fixture", speaker: {}, settings: {}, sys: {},
+    commitments_panel_allowed: true, capabilities: { commitments: ready } };
+  const optOut = { ...ready, available: false, readiness: "opt_in_required" };
+  const reply = { version: "fixture", sys: {}, commitments_panel_allowed: false, commitments_capability: optOut };
+  const calls = t.mock.method(globalThis, "fetch", async (url) => Response.json(url === "/api/state" ? snapshot : reply));
+  await reload();
+  assert.equal(get(speaker).capabilities.commitments.available, true);
+  await readJournal();
+  assert.equal(get(speaker).commitments_panel_allowed, false);
+  assert.deepEqual(get(speaker).capabilities.commitments, optOut);
+  assert.deepEqual(calls.mock.calls.map(call => call.arguments[0]), ["/api/state", "/api/journal"]);
+  assert.equal(Object.hasOwn(get(speaker), "commitments"), false, "status poll does not expose a private list");
+});

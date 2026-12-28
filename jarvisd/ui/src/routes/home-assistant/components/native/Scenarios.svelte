@@ -23,7 +23,7 @@
     vibration: ["вибрация", "тихо"],
   };
   const boolText = (property, value) => BOOL_LABELS[property]?.[value ? 0 : 1] ?? String(value);
-  const MUSIC = ["пауза", "продолжи", "стоп", "следующее", "включи похожее"];
+  const MUSIC = ["пауза", "продолжи", "стоп", "выключи музыку", "следующее", "включи похожее"];
 
   let commandPlugins = $derived(data.command_plugins || []);
   let scenarios = $derived(data.scenarios || []);
@@ -246,7 +246,7 @@
 
   {#if data.templates?.length}
     <div class="tpl">
-      <span class="lead">Готовые:</span>
+      <span class="lead">Шаблоны (начнут работать только после сохранения):</span>
       {#each data.templates || [] as t (t.name)}
         <button type="button" class="btn ghost sm" onclick={() => fromTemplate(t)}>{t.name}</button>
       {/each}
@@ -385,13 +385,13 @@
       {#each draft.actions as a, i (i)}
         <div class="item">
           <div class="item-h">
-            <b>{ACTION_TYPES[a.type] || TEMPLATE_ACTIONS[a.type] || "Действие из шаблона"}</b>
+            <b>{a.type === "say" && a.check_alarm ? "Проверить встроенный будильник" : ACTION_TYPES[a.type] || TEMPLATE_ACTIONS[a.type] || "Действие из шаблона"}</b>
             <span class="mv">
               {#if i > 0}<button type="button" class="x" aria-label="Выше" onclick={() => { const [x] = draft.actions.splice(i, 1); draft.actions.splice(i - 1, 0, x); }}>{@html svg("up")}</button>{/if}
               <button type="button" class="x" aria-label="Убрать" onclick={() => draft.actions.splice(i, 1)}>{@html svg("x")}</button>
             </span>
           </div>
-          {#if a.optionalTemplateLight}<small>Необязательно. Без выбранных устройств освещение не изменится.</small>{/if}
+          {#if a.optionalTemplateLight || a.optional}<small>Необязательно. Без выбранных устройств освещение не изменится.</small>{/if}
           {#if a.type === "device"}
             <div class="checks">
               {#each powered as d (d.id)}
@@ -423,7 +423,11 @@
               <small>Выполнит это действие прямо сейчас.</small>
             </div>
           {:else if a.type === "say"}
-            <input type="text" bind:value={a.text} placeholder="Доброе утро! Пора вставать.">
+            {#if a.check_alarm}
+              <small>Проверяет встроенные будильники на ближайшие сутки. Ничего не ставит и не меняет.</small>
+            {:else}
+              <input type="text" bind:value={a.text} placeholder="Доброе утро! Пора вставать.">
+            {/if}
           {:else if a.type === "music"}
             <input type="text" bind:value={a.query} placeholder="моя волна, или исполнитель и песня">
           {:else if a.type === "music_control"}
@@ -448,6 +452,7 @@
             <small>{a.enabled ? "Включает" : "Выключает"} ночную паузу{a.until ? ` до ${a.until}` : ""}{a.respect_dnd ? " · учитывает «Не беспокоить»" : ""}.</small>
           {:else if a.type === "briefing"}
             <small>Источники: {(a.sources || []).join(", ") || "не указаны"}.</small>
+            {#if a.cue_volume}<small>Перед сводкой звучит короткий сигнал, кроме тихого режима.</small>{/if}
           {:else if a.type === "scenario"}
             <select bind:value={a.id}>{#each scenarios.filter((s) => s.id !== draft.id) as s (s.id)}<option value={s.id}>{s.name}</option>{/each}</select>
           {/if}

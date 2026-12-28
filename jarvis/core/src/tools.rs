@@ -11,6 +11,14 @@ use std::{
 
 mod vacuum;
 
+const REALTIME_SKILLS: &[(&str, &str)] = &[
+    ("weather", "get_weather"), ("currency", "exchange_rate"), ("dice", "random_number"),
+];
+
+pub(crate) fn realtime_skill_tool(plugin: &str) -> Option<&'static str> {
+    REALTIME_SKILLS.iter().find_map(|&(id, name)| (id == plugin).then_some(name))
+}
+
 pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
 }
@@ -464,51 +472,170 @@ impl Tools {
         (context, definitions)
     }
 
-    // Справочные навыки отвечают только в обычном разговоре. Регистрация
-    // и исполнение используют один список привязок и живой реестр плагинов.
-    const INFO_SKILLS: &[(&str, &str)] = &[("weather", "get_weather"), ("currency", "exchange_rate")];
+    const REALTIME_TOOLS: &[&str] = &[
+        "set_speaker_volume", "get_battery_status", "end_conversation", "set_lamp",
+        "show_mood", "music_control", "random_number", "get_weather", "exchange_rate",
+        "schedule", "play_music",
+    ];
+
+    fn builtin_available(&self, name: &str) -> bool {
+        match name {
+            "set_speaker_volume" => true,
+            "get_battery_status" => crate::hardware::has_battery(),
+            "end_conversation" => self.has_voice_session(),
+            "set_lamp" => crate::led::lamp_available(),
+            "show_mood" => self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available(),
+            "schedule" => self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice),
+            _ => false,
+        }
+    }
+
+    fn phone_music_controls(&self) -> bool {
+        cfg!(unix) && self.store.with(|s| s.bt_mode != "source")
+    }
+
+    fn direct_realtime(&self, realtime_id: &str, profile: Option<&str>) -> bool {
+        realtime_id == "gemini-live-bio" && profile.is_some() && self.has_voice_session()
+            && self.store.dialog_profile_id().as_deref() == profile
+    }
+
+    fn realtime_tool(
+        &self, realtime_id: &str, profile: Option<&str>, name: &str,
+    ) -> Option<(Value, Option<crate::plugins::Runtime>)> {
+        let direct = self.direct_realtime(realtime_id, profile);
+        let schema = match name {
+            "get_weather" | "exchange_rate" if direct => {
+                let id = REALTIME_SKILLS.iter().find_map(|&(id, tool)| (tool == name).then_some(id))?;
+                let (runtime, schema) = self.host.realtime_skill(realtime_id, id, name)?;
+                return Some((schema, Some(runtime)));
+            }
+            "random_number" => {
+                let runtime = self.host.realtime_public_dice(realtime_id)?;
+                return Some((json!({"type": "function", "name": name,
+                    "description": "Выбрать случайное целое число в диапазоне, бросить кубик или монетку.",
+                    "parameters": {"type": "object", "properties": {
+                        "min": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
+                        "max": {"type": "integer", "minimum": -1000000, "maximum": 1000000}
+                    }, "required": ["min", "max"], "additionalProperties": false}}), Some(runtime)));
+            }
+            "schedule" if direct && self.builtin_available(name) => json!({
+                "type":"function", "name":name,
+                "description":"Создать локальный таймер, будильник или напоминание по прямой просьбе. Время и текст берутся из текущей фразы.",
+                "parameters":{"type":"object","properties":{
+                    "action":{"type":"string","enum":["set_timer","set_alarm","set_reminder"]}
+                },"required":["action"],"additionalProperties":false}
+            }),
+            "play_music" if direct => {
+                let providers = self.host.music_providers();
+                let sources: Vec<_> = providers.iter().filter(|p| p.ready && p.id != realtime_id)
+                    .map(|p| p.id.as_str()).collect();
+                if sources.is_empty() { return None; }
+                json!({"type":"function","name":name,
+                    "description":"Найти и включить музыку по прямой просьбе. Передай имя исполнителя или название так, как услышал. При сомнении переспроси. Не обещай включение до успешного результата. Лайки, плейлисты и история недоступны.",
+                    "parameters":{"type":"object","properties":{
+                        "query":{"type":"string","maxLength":200,"description":"Название, исполнитель или «музыка» для общей просьбы."},
+                        "source":{"type":"string","enum":sources,"description":"Укажи только явно названный музыкальный сервис."}
+                    },"required":["query"],"additionalProperties":false}
+                })
+            }
+            "music_control" if self.phone_music_controls()
+                || self.host.music_providers().iter().any(|p| p.ready && p.id != realtime_id) => json!({
+                "type":"function", "name":name,
+                "description":"Управлять текущим воспроизведением по прямой просьбе.",
+                "parameters":{"type":"object","properties":{
+                    "command":{"type":"string","enum":["pause","resume","next","prev","stop"]}
+                },"required":["command"],"additionalProperties":false}
+            }),
+            "set_speaker_volume" | "get_battery_status" | "end_conversation" | "set_lamp" | "show_mood"
+                if self.builtin_available(name) => def(name),
+            _ => return None,
+        };
+        Some((schema, None))
+    }
 
     pub(crate) fn realtime_definitions(&self, realtime_id: &str, profile: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![def("set_speaker_volume")];
-        if realtime_id == "gemini-live-bio" && profile.is_some() && self.has_voice_session() && self.store.dialog_profile_id().as_deref() == profile {
-            for &(id, name) in Self::INFO_SKILLS {
-                if let Some((_, schema)) = self.host.realtime_skill(realtime_id, id, name) {
-                    defs.push(schema);
-                }
+        Self::REALTIME_TOOLS.iter()
+            .filter_map(|name| self.realtime_tool(realtime_id, profile, name).map(|(schema, _)| schema))
+            .collect()
+    }
+
+    pub(crate) fn voice_music_route(
+        &self, realtime_id: &str, profile: Option<&str>, source: Option<&str>,
+    ) -> bool {
+        self.direct_realtime(realtime_id, profile)
+            && (source.is_some() || !self.store.with(|s| s.music_source == "alice" && s.alice_music_enabled()))
+    }
+
+    pub(crate) async fn play_voice_music(
+        &self, dialog: &crate::session::Dialog, turn: &crate::session::UserTurnSnapshot,
+        profile: Option<&str>, music: &crate::music::Music, query: &str, source: Option<&str>,
+    ) -> Option<Result<(), String>> {
+        let provider = "gemini-live-bio";
+        let mut cancelled = dialog.watch_tools();
+        if !self.voice_music_route(provider, profile, source) || !crate::music::public_search_query(query)
+            || !dialog.claim_voice_action(turn, crate::session::VoiceAction::PlayMusic) {
+            return None;
+        }
+        let _pending = dialog.pending_tool();
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return None,
+            result = tokio::time::timeout(Duration::from_secs(12), music.play_public(&self.host, provider, query, source)) => {
+                result.unwrap_or_else(|_| Err("Плеер не подтвердил запуск вовремя".into()))
             }
-            if self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice) {
-                defs.push(json!({"type":"function", "name":"schedule", "description":"Создать локальный таймер, будильник или напоминание только по прямой законченной просьбе. Укажи только действие; время и текст берутся из текущей фразы. Список и изменение уже существующих записей недоступны.", "parameters":{"type":"object", "properties":{"action":{"type":"string","enum":["set_timer","set_alarm","set_reminder"]}},"required":["action"],"additionalProperties":false}}));
-            }
+        };
+        (self.voice_music_route(provider, profile, source) && !dialog.stop_requested()
+            && !dialog.close_requested() && dialog.user_turn_snapshot().turn_id == turn.turn_id)
+            .then_some(result)
+    }
+
+    async fn realtime_music_search(
+        &self, profile: Option<&str>, music: &crate::music::Music, dialog: &crate::session::Dialog,
+        wake_phrase: &str, args: &serde_json::Map<String, Value>,
+    ) -> Result<String, String> {
+        let query = args.get("query").and_then(Value::as_str).map(str::trim)
+            .filter(|query| crate::music::public_search_query(query)).ok_or("Уточни название или исполнителя")?;
+        if args.keys().any(|k| !matches!(k.as_str(), "query" | "source"))
+            || args.get("source").is_some_and(|value| !value.is_string()) {
+            return Err("Недопустимые аргументы музыкального поиска".into());
         }
-        if crate::hardware::has_battery() {
-            defs.push(def("get_battery_status"));
+        let requested = args.get("source").and_then(Value::as_str);
+        let mut turn = dialog.user_turn_snapshot();
+        let initial_turn = turn.turn_id;
+        for _ in 0..32 {
+            if turn.turn_id != 0 && !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            turn = dialog.user_turn_snapshot();
         }
-        if self.has_voice_session() {
-            defs.push(def("end_conversation"));
+        if turn.turn_id == 0 || !turn.has_recent_input || (initial_turn != 0 && initial_turn != turn.turn_id)
+            || !(turn.user_finalized || turn.turn_complete || turn.since_last_user_chunk >= Duration::from_millis(750)) {
+            return Err("Нужна свежая просьба включить музыку".into());
         }
-        if crate::led::lamp_available() {
-            defs.push(def("set_lamp"));
+        let command = fastcmd::command_for_phrase(&turn.text, wake_phrase);
+        let command = crate::music::voice_search_command(&turn.text, &command, wake_phrase);
+        let request = fastcmd::volume_then_request(command).map_or(command, |(_, request)| request);
+        if self.speaker_handles(request) {
+            return Err("Нужна прямая просьба включить музыку".into());
         }
-        if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
-            defs.push(def("show_mood"));
+        let target = crate::music::voice_search_target(request)
+            .ok_or("Нужна прямая просьба включить музыку")?;
+        let providers = self.host.music_source_names();
+        let spoken = crate::music::voice_search_source(&providers, target)
+            .map_err(|_| "Уточни, где и когда включить музыку")?;
+        if spoken.as_deref().is_some_and(|spoken| requested.is_some_and(|source| spoken != source)) {
+            return Err("Уточни, на каком сервисе включить музыку".into());
         }
-        let phone_controls = cfg!(unix) && self.store.with(|s| s.bt_mode != "source");
-        if phone_controls || self.host.music_providers().iter().any(|p| p.ready && p.id != realtime_id) {
-            defs.push(json!({"type": "function", "name": "music_control",
-                "description": "Управлять текущим воспроизведением только по прямой просьбе. Не подходит для поиска, истории, плейлистов, лайков или запроса названия трека.",
-                "parameters": {"type": "object", "properties": {
-                    "command": {"type": "string", "enum": ["pause", "resume", "next", "prev", "stop"]}
-                }, "required": ["command"], "additionalProperties": false}}));
+        if requested.is_some() && spoken.is_none() {
+            return Err("Сервис не назван в просьбе. Используй выбранный источник или уточни.".into());
         }
-        if self.host.realtime_public_dice(realtime_id).is_some() {
-            defs.push(json!({"type": "function", "name": "random_number",
-                "description": "Выбрать случайное целое число в диапазоне, бросить кубик или монетку.",
-                "parameters": {"type": "object", "properties": {
-                    "min": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
-                    "max": {"type": "integer", "minimum": -1000000, "maximum": 1000000}
-                }, "required": ["min", "max"], "additionalProperties": false}}));
+        let source = spoken.as_deref();
+        if !self.voice_music_route("gemini-live-bio", profile, source) {
+            return Err("Эту просьбу обрабатывает колонка. Не подтверждай запуск.".into());
         }
-        defs
+        self.play_voice_music(dialog, &turn, profile, music, query, source).await
+            .ok_or("Действие уже принято или разговор завершён. Не подтверждай запуск.")??;
+        Ok("Плеер подтвердил запуск.".into())
     }
 
     pub(crate) async fn call_realtime(
@@ -518,16 +645,18 @@ impl Tools {
         name: &str,
         args: &str,
         music: &crate::music::Music,
+        voice: Option<(&crate::session::Dialog, &str)>,
     ) -> Result<String, String> {
-        // Перепроверяем capability перед выполнением: плагин/оборудование/настройка
-        // c открытия сессии могли измениться.
-        if !self.realtime_definitions(realtime_id, profile).iter().any(|d| d["name"] == name) {
-            return Err("Инструмент недоступен".into());
-        }
+        let (_, runtime) = self.realtime_tool(realtime_id, profile, name)
+            .ok_or("Инструмент недоступен")?;
         let a = serde_json::from_str::<Value>(args).map_err(|_| "Неверные аргументы инструмента")?;
         let fields = a.as_object().ok_or("Аргументы инструмента должны быть объектом")?;
-        if let Some(&(id, _)) = Self::INFO_SKILLS.iter().find(|(_, tool)| *tool == name) {
-            let (rt, _) = self.host.realtime_skill(realtime_id, id, name).ok_or("Навык недоступен")?;
+        if name == "play_music" {
+            let (dialog, wake_phrase) = voice.ok_or("Нет активного разговора")?;
+            return self.realtime_music_search(profile, music, dialog, wake_phrase, fields).await;
+        }
+        if matches!(name, "get_weather" | "exchange_rate") {
+            let rt = runtime.ok_or("Навык недоступен")?;
             let mut skill_args = a.clone();
             // Fixed schema at the core boundary. Extra or invalid fields cannot cross into a plugin.
             let valid = match name {
@@ -558,7 +687,10 @@ impl Tools {
                     }
                 }
             }
-            let result = rt.call_tool(name, &skill_args.to_string()).await.ok_or("Навык не вернул ответ")?;
+            let result = rt.call_tool_value(name, skill_args, json!({"caller":"foreground_voice"}), Duration::from_secs(10))
+                .await.ok_or("Навык не вернул ответ")?
+                .map_err(|_| "Навык не смог получить данные")?;
+            let result = result.as_str().filter(|s| !s.trim().is_empty()).ok_or("Навык не вернул справку")?.to_owned();
             if name == "get_weather" {
                 crate::led::show_weather_text(&result);
             }
@@ -601,7 +733,8 @@ impl Tools {
         }
         if name == "music_control" {
             let op = match (fields.len(), a["command"].as_str()) {
-                (1, Some(op @ ("pause" | "resume" | "next" | "prev" | "stop"))) => op,
+                (1, Some(op)) => ["pause", "resume", "next", "prev", "stop"].into_iter()
+                    .find(|allowed| *allowed == op).ok_or("Недоступная музыкальная команда")?,
                 _ => return Err("Недоступная музыкальная команда".into()),
             };
             if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| {
@@ -609,6 +742,16 @@ impl Tools {
                 crate::multiroom::house::matches(&text) || crate::delayed::matches(&text, &self.store.now())
             }) {
                 return Ok("Сейчас ничего не переключаю: эту команду обрабатывает колонка.".into());
+            }
+            if realtime_id == "gemini-live-bio" && let Some((dialog, wake_phrase)) = voice {
+                let turn = dialog.user_turn_snapshot();
+                let text = fastcmd::command_for_phrase(&turn.text, wake_phrase);
+                if crate::music::command(&text).is_some_and(|(local, _, _)| local != op) {
+                    return Err("Запрошена другая команда плеера".into());
+                }
+                if !dialog.claim_voice_action(&turn, crate::session::VoiceAction::Transport(op)) {
+                    return Err("Команда уже принята или разговор завершён.".into());
+                }
             }
             // transport, а не control: нет query, account, status, respond, истории или рекомендаций.
             return Ok(if music.realtime_public_transport(&self.host, realtime_id, op).await {
@@ -626,7 +769,7 @@ impl Tools {
             if min > max || fields.len() != 2 {
                 return Err("Недопустимый диапазон".into());
             }
-            let dice = self.host.realtime_public_dice(realtime_id).ok_or("Инструмент недоступен")?;
+            let dice = runtime.ok_or("Инструмент недоступен")?;
             let number = dice.call_tool(name, &json!({"min":min,"max":max}).to_string()).await
                 .and_then(|reply| reply.trim().parse::<i64>().ok())
                 .filter(|n| (min..=max).contains(n));
@@ -642,6 +785,18 @@ impl Tools {
                 || !matches!(a["lamp"].as_str(), Some("night" | "lava" | "candle" | "off")))
             {
                 return Err("Укажи допустимый режим лампы".into());
+            }
+            if name == "set_speaker_volume" && a.get("level").is_some_and(|level| level.as_i64().is_some_and(|n| (0..=10).contains(&n)))
+                && realtime_id == "gemini-live-bio" && let Some((dialog, wake_phrase)) = voice
+            {
+                let turn = dialog.user_turn_snapshot();
+                let text = fastcmd::command_for_phrase(&turn.text, wake_phrase);
+                if crate::speakervol::parse_volume_command(&text).is_some() || fastcmd::volume_then_request(&text).is_some() {
+                    return Ok("Громкость меняет колонка.".into());
+                }
+                if !dialog.claim_voice_action(&turn, crate::session::VoiceAction::Volume) {
+                    return Err("Команда уже принята или разговор завершён.".into());
+                }
             }
             return Ok(match self.taken_by_speaker(name, args).await {
                 Some(reply) => reply,
@@ -886,18 +1041,17 @@ impl Tools {
     }
 
     /// Короткая команда умного дома или фраза сценария — её можно отдать Алисе целиком.
-    pub async fn home_command(&self, text: &str, raw: &str, engine: &str) -> Option<String> {
+    pub async fn home_command(&self, text: &str) -> Option<String> {
         if fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
             return None;
         }
         if self.direct_home_owns(text).await {
             return None;
         }
-        if let Some(b) = fastcmd::home_command_local_for(engine, raw, text) {
+        if let Some(b) = fastcmd::home_command_local(text) {
             return Some(b);
         }
-        // A real configured scenario name/phrase remains authoritative, even
-        // when the generic verb rule yielded to an assistant-specific phrase.
+        // Keep configured scenario lookup for names without a generic verb.
         let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
         if bare.is_empty() || bare.split_whitespace().count() > 9 || !self.has_token() {
             return None;
@@ -1005,7 +1159,7 @@ impl Tools {
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
-        if crate::hardware::has_battery() {
+        if self.builtin_available("get_battery_status") {
             defs.push(def("get_battery_status"));
         }
         if crate::home::get().is_some_and(|h| h.has_anything()) {
@@ -1102,7 +1256,7 @@ impl Tools {
                 "parameters": {"type": "object", "properties": props, "required": ["query"]}
             }));
         }
-        let phone_controls = cfg!(unix) && self.store.with(|s| s.bt_mode != "source");
+        let phone_controls = self.phone_music_controls();
         if self.music_ctl.is_some() && (has_music || phone_controls) {
             let desc = if !has_music {
                 ""
@@ -1120,7 +1274,7 @@ impl Tools {
                     "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 10 секунд», «перемотай вперёд на 2 минуты», «назад на 30 секунд» (ТОЛЬКО если сказали «назад»/«отмотай»/«обратно»), «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет»"}},
                     "required": ["command"]}}));
         }
-        let local_timers = self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice);
+        let local_timers = self.builtin_available("schedule");
         if local_timers {
             defs.push(def("schedule"));
         }
@@ -1163,13 +1317,13 @@ impl Tools {
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
-        if self.has_voice_session() {
+        if self.builtin_available("end_conversation") {
             defs.push(def("end_conversation"));
         }
-        if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
+        if self.builtin_available("show_mood") {
             defs.push(def("show_mood"));
         }
-        if crate::led::lamp_available() {
+        if self.builtin_available("set_lamp") {
             defs.push(def("set_lamp"));
         }
         defs.extend(self.host.tools_except(skip_plugin));
@@ -1186,7 +1340,7 @@ impl Tools {
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || crate::delayed::matches(text, &self.store.now())
-            || crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, text))
+            || crate::home::get().is_some_and(|h| h.matches_voice_scenario(text) || crate::home::manage::matches(&h, text))
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
@@ -2444,15 +2598,15 @@ mod tests {
         let schedule = defs.iter().find(|d| d["name"] == "schedule").unwrap();
         assert_eq!(schedule["parameters"]["properties"]["action"]["enum"], json!(["set_timer","set_alarm","set_reminder"]));
         for args in [r#"{"action":"list"}"#, r#"{"action":"cancel","kind":"alarm"}"#, r#"{"action":"set_default_alarm_music"}"#, r#"{"action":"set_timer","minutes":999}"#, r#"{"action":"set_alarm"}"#] {
-            assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", args, &music).await.is_err(), "{args}");
+            assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", args, &music, None).await.is_err(), "{args}");
         }
         // Local deterministic parser owns the utterance; the model must not create it a second time.
-        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.unwrap().contains("колонка"));
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music, None).await.unwrap().contains("колонка"));
         assert!(tm.list().is_empty());
         snap.lock().unwrap().text = "Алиса, не ставь таймер".into();
-        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.is_err());
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music, None).await.is_err());
         snap.lock().unwrap().has_recent_input = false;
-        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music).await.is_err());
+        assert!(tools.call_realtime("gemini-live-bio", Some("alice"), "schedule", r#"{"action":"set_timer"}"#, &music, None).await.is_err());
         assert!(tm.list().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

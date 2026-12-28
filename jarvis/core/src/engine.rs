@@ -635,6 +635,7 @@ pub struct Engine {
     manual_focus_control: Mutex<()>,
     pub(crate) ambient_pilot: Mutex<crate::ambient_pilot::Pilot>,
     pub(crate) commitment_lock: tokio::sync::Mutex<()>,
+    pub(crate) commitment_voice: Mutex<crate::commitments::VoiceWindow>,
     pub ambient_speech: Mutex<crate::ambient_speech::AmbientSpeechController>,
     pub private_session: Mutex<crate::private_session::PrivateSessionManager>,
     pub rt: tokio::runtime::Handle,
@@ -1315,6 +1316,7 @@ impl Engine {
             manual_focus_control: Mutex::default(),
             ambient_pilot: Mutex::default(),
             commitment_lock: tokio::sync::Mutex::default(),
+            commitment_voice: Mutex::default(),
             ambient_speech: Mutex::new(crate::ambient_speech::AmbientSpeechController::new()),
             private_session: Mutex::new(crate::private_session::PrivateSessionManager::new()),
             rt,
@@ -1897,8 +1899,8 @@ impl Engine {
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
                             log::info!(
-                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}, эхосовпадений {} (спектр {})",
+                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
                             );
                         }
                     }
@@ -2154,9 +2156,17 @@ impl Engine {
                         if !mic_muted && let Some(replay) = e.st.lock().unwrap().replay.as_mut() {
                             replay.push(&clean);
                         }
-                        let echo = muted_input || (confirm_before_cloud && proc_stats.echo_active);
+                        let (reply_started_at, echo_now) = if confirm_before_cloud {
+                            // Playback can start while this capture frame is being processed.
+                            let st = e.st.lock().unwrap();
+                            (st.playback_started_at, st.echo.muted(Instant::now()))
+                        } else {
+                            (None, false)
+                        };
+                        let echo = muted_input || echo_now || (confirm_before_cloud && proc_stats.echo_active);
                         let guarded = confirm_before_cloud && !closing && !mic_muted && barge_enabled;
                         let track = if guarded {
+                            playback_input.observe_reply(reply_started_at, &mut double_talk);
                             playback_input.should_track(echo, double_talk.has_candidate(), clean.len())
                         } else {
                             playback_input.reset();
@@ -2169,8 +2179,8 @@ impl Engine {
                             if closing {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}, эхосовпадений {} (спектр {})",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
@@ -2180,16 +2190,29 @@ impl Engine {
                             } else if track || (!confirm_before_cloud && playback_active && barge_enabled) {
                                 let human = e.human_speaking();
                                 let confirmed = if confirm_before_cloud {
-                                    double_talk.observe_playback(&clean, human, proc_stats)
+                                    // The playback EchoWindow may outlive a temporarily
+                                    // unavailable/missing reference tick. Do not silently use
+                                    // clean-listening thresholds during audible playback gaps.
+                                    let guarded_stats = CaptureStats { echo_active: echo, ..proc_stats };
+                                    double_talk.observe_playback(&clean, human, guarded_stats)
                                 } else {
                                     double_talk.observe(&clean, human, proc_stats)
                                 };
-                                let coherent_echo = confirmed && confirm_before_cloud && echo
-                                    && voice_proc.as_mut().is_some_and(|vp| vp.residual_echo_coherent(proc_stats.delay_ms));
-                                if coherent_echo {
-                                    double_talk.reject_coherent_echo();
+                                let weak_cancellation = !proc_stats.converged || !proc_stats.erle_db.is_finite() || proc_stats.erle_db < 10.0;
+                                let echo_evidence = if confirmed && confirm_before_cloud && echo {
+                                    voice_proc.as_mut().and_then(|vp| vp.residual_echo_evidence(proc_stats.delay_ms, weak_cancellation))
+                                } else { None };
+                                let coherent_echo = echo_evidence.is_some();
+                                if let Some(evidence) = echo_evidence {
+                                    let spectral = evidence == jarvis_dsp::echo::EchoEvidence::SpectralTrajectory;
+                                    let veto_count = double_talk.reject_coherent_echo(spectral);
                                     playback_input.reset();
-                                    log::debug!("перебивание: остаточный звук согласован с референсом ответа");
+                                    // One public numeric marker per continuous measurement,
+                                    // subsequent vetoes are included in the aggregate summary.
+                                    if veto_count == 1 {
+                                        log::info!("перебивание: остаточный звук согласован с референсом ответа ({}; ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0})",
+                                            if spectral { "спектр" } else { "волна" },proc_stats.erle_db,proc_stats.delay_ms,proc_stats.in_rms,proc_stats.out_rms);
+                                    }
                                 }
                                 if confirmed && !coherent_echo {
                                     log::info!(
@@ -2219,8 +2242,8 @@ impl Engine {
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}, эхосовпадений {} (спектр {})",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers, s.echo_vetos, s.spectral_vetos
                                     );
                                 }
                                 if !echo {
@@ -2642,14 +2665,15 @@ impl Engine {
         }
         if !alarm && crate::multiroom::house::matches(&cmd) {return false;}
         if !alarm && let Some(home) = crate::home::get()
-            && let Some(scenario) = crate::home::scenarios::phrase_match(&home.scenarios(), &cmd)
+            && home.matches_voice_scenario(&cmd)
         {
-            if self.speech_epoch.load(Ordering::SeqCst) != epoch { return false; }
-            let result = home.run_scenario(&scenario.id, "локальная фраза");
-            if let Some(reply) = crate::home::scenarios::queued_voice_reply(&scenario, result.is_ok()) {
-                self.speak_local(reply);
-            } else {
-                self.iot_earcon(&cmd, result.is_ok());
+            if !self.claim_ha_phrase(epoch, true) { return false; }
+            if let Some(reply) = home.run_voice_scenario(&cmd) {
+                if reply.silent || !reply.ok {
+                    self.iot_earcon(&cmd, reply.ok);
+                } else {
+                    self.speak_local(&reply.answer);
+                }
             }
             return true;
         }
@@ -3033,6 +3057,19 @@ impl Engine {
         self.begin_wake_profile(source, &phrase, prob, wake_id, None, target);
     }
 
+    // A button has no spoken name. Resolve only unambiguous public names.
+    fn manual_wake_name(source: &str, profile: &crate::settings::Profile) -> Option<&'static str> {
+        if !matches!(source, "кнопка в настройках" | "двойное касание") {
+            return None;
+        }
+        match profile.wake_words.as_slice() {
+            [word] if word == "alice" => Some("Алиса"),
+            [word] if word == "yandex" => Some("Яндекс"),
+            [word] if word == "jarvis" => Some(crate::wake_profiles::DEFAULT_PHRASE),
+            _ => None,
+        }
+    }
+
     fn begin_wake_profile(
         self: &Arc<Self>,
         source: &str,
@@ -3076,13 +3113,15 @@ impl Engine {
         } else {
             wake_phrase.to_owned()
         };
-        let (resolved_profile_id, resolved_profile_name) = self.store.with(|s| {
+        let (resolved_profile_id, resolved_profile_name, manual_name) = self.store.with(|s| {
             let p = target_profile_id
                 .as_deref()
                 .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
                 .unwrap_or_else(|| s.active_profile());
-            (p.id, p.name)
+            let manual_name = Self::manual_wake_name(source, &p);
+            (p.id, p.name, manual_name)
         });
+        let wake_phrase = manual_name.map(str::to_owned).unwrap_or(wake_phrase);
         let asked_profile_id = resolved_profile_id;
         let has_spare = self.store.with(|s| crate::fallback::assigned(s, &asked_profile_id).is_some());
         let spare = if has_spare {
@@ -3509,11 +3548,11 @@ impl Engine {
         if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) {
             // Only a directly selected, live Gemini Bio profile gets its configured
             // character. A preview, a fallback or a speaker event cannot opt in.
-            let selected_bio = p.engine == "gemini-live-bio"
-                && !p.id.is_empty()
+            let directly_selected = !p.id.is_empty()
                 && self.store.dialog_profile_id().as_deref() == Some(p.id.as_str())
                 && self.tools.has_voice_session()
                 && self.st.lock().unwrap().asked_profile_id.is_none();
+            let selected_bio = directly_selected && p.engine == "gemini-live-bio";
             let persona = selected_bio.then(|| s.prompt_text(&p.prompt));
             return crate::plugin_voice::PluginVoice::open(
                 &self.rt,
@@ -3527,6 +3566,8 @@ impl Engine {
                         &p.prompt, persona.as_deref(), phrase, lang_name(&s.language),
                     ),
                     foreground_profile: selected_bio.then(|| p.id.clone()),
+                    allow_voice_claims: directly_selected && self.host.supports_realtime_voice_claim(&p.engine),
+                    wake_phrase: phrase.to_owned(),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: match s.language.as_str() {
@@ -4570,6 +4611,9 @@ impl Engine {
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
+        let (music_result_tx, music_result_rx) =
+            std::sync::mpsc::channel::<(crate::session::UserTurnSnapshot, Option<String>)>();
+        let mut local_music_job = None;
         loop {
             let received = out.recv_timeout(Duration::from_millis(20));
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
@@ -4797,6 +4841,21 @@ impl Engine {
                 close(&sess);
                 return None;
             }
+            while let Ok((started, answer)) = music_result_rx.try_recv() {
+                if local_music_job == Some(started.turn_id) { local_music_job = None; }
+                let Some(answer) = answer else { continue; };
+                let current = x.dialog().user_turn_snapshot();
+                if started.turn_id == current.turn_id && started.text == current.text && !x.dialog().stop_requested()
+                    && !x.dialog().close_requested() && !self.mic.is_muted() && !self.is_private_mode()
+                    && self.store.dialog_profile_id().as_deref() == Some(p.id.as_str())
+                {
+                    x.dialog().on_bot_note(&answer);
+                    if p.single_reply { x.dialog().request_close_after_reply(); }
+                    if let Err(error) = x.say(&answer) {
+                        log::info!("ответ плеера: {error}");
+                    }
+                }
+            }
             let working = x.dialog().delegations() > 0;
             if working && !was_working && !speaking {
                 if self.leds.phase() == Mode::Listening {
@@ -4878,10 +4937,13 @@ impl Engine {
                     pre_checked_text.clone_from(&text);
                     let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = crate::multiroom::house::matches(&command)
+                    let should_pre_mute = crate::mac_voice::parse(&command).is_some()
+                        || crate::commitments::voice_matches(self, &text, &command)
+                        || crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
-                        || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
+                        || (question.is_none() && crate::home::get().is_some_and(|h|
+                            h.matches_voice_scenario(&command) || crate::home::manage::matches(&h, &command)))
                         || (crate::led_scene::lamp_command(&command).is_some() && crate::led::lamp_available()) || (is_stop && stop_confirmed)
                         || set_alarm_music
                         || (question.is_none()
@@ -4910,11 +4972,32 @@ impl Engine {
                     command_settled_ex(schedule, is_stop, finalized, since, quiet_for)
                 };
                 x.dialog().hold_dictation(id, dictating && !settled);
-                if settled {
+                let bio = p.engine == "gemini-live-bio" && x.confirms_barge_in_before_cloud();
+                let music_command = crate::music::voice_search_command(&text, &command, &wake_phrase);
+                let compound = fastcmd::volume_then_request(music_command)
+                    .filter(|(_, request)| crate::music::voice_search_target(request).is_some());
+                if bio && settled && let Some((action, _)) = compound
+                    && x.dialog().claim_voice_action(&x.dialog().user_turn_snapshot(), crate::session::VoiceAction::Volume)
+                    && let Err(error) = self.apply_voice_volume(action)
+                {
+                    log::warn!("громкость: {error}");
+                }
+                let music_request = compound.map_or(music_command, |(_, request)| request);
+                let local_music = bio && crate::music::explicit_voice_search(&self.host.music_source_names(), music_request)
+                    .is_some_and(|(_, source)| self.tools.voice_music_route(&p.engine, Some(&p.id), source.as_deref()));
+                // Give Live time to call the tool from its audio interpretation.
+                // A definite request can still run locally if Live never calls it.
+                let waiting_for_music_intent = local_music && !turn.turn_complete
+                    && since < Duration::from_secs(2);
+                let w8_waiting_for_final = crate::commitments::voice_matches(self, &text, &command)
+                    && !turn.user_finalized && !turn.turn_complete;
+                let mac_command = crate::mac_voice::parse(&command).is_some();
+                if settled && !waiting_for_music_intent && !w8_waiting_for_final && (!mac_command || turn.user_finalized) {
                     checked = id;
                     checked_text.clone_from(&text);
-                    let local = self.tools.speaker_handles(&command);
-                    if !is_stop && !local && x.dialog().tool_called_on_turn(id) {
+                    let local = mac_command || self.tools.speaker_handles(&command)
+                        || crate::commitments::voice_matches(self, &text, &command);
+                    if !bio && !is_stop && !local && x.dialog().tool_called_on_turn(id) {
                         if pre_muted {
                             x.dialog().unmute();
                             pre_muted = false;
@@ -4934,6 +5017,25 @@ impl Engine {
                                     x.dialog().unmute();
                                     pre_muted = false;
                                 }
+                            }
+                            HandleResult::PlayMusic { query, source } => {
+                                if pre_muted { x.dialog().unmute(); pre_muted = false; }
+                                let turn = x.dialog().user_turn_snapshot();
+                                local_music_job = Some(turn.turn_id);
+                                let dialog = x.clone();
+                                let profile = p.id.clone();
+                                let tools = self.tools.clone();
+                                let music = self.music.clone();
+                                let tx = music_result_tx.clone();
+                                self.rt.spawn(async move {
+                                    let result = tools.play_voice_music(
+                                        dialog.dialog(), &turn, Some(&profile), &music, &query, source.as_deref(),
+                                    ).await;
+                                    let answer = result.map(|result| {
+                                        result.err().unwrap_or_else(|| "Плеер подтвердил запуск.".into())
+                                    });
+                                    let _ = tx.send((turn, answer));
+                                });
                             }
                             HandleResult::Done => {
                                 self.player.wait_released(Duration::from_millis(1500));
@@ -5051,9 +5153,10 @@ impl Engine {
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
             let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+                && local_music_job.is_none()
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
-            if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
+            if single_reply_finished || (local_music_job.is_none() && !speaking && x.dialog().idle(idle)) {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
                 if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {
@@ -5072,6 +5175,29 @@ impl Engine {
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
+            }
+        }
+    }
+
+    fn apply_voice_volume(&self, action: crate::speakervol::VolumeAction) -> Result<(), String> {
+        use crate::speakervol::VolumeAction;
+        match action {
+            VolumeAction::Mute(mute) => crate::speakervol::set_mute(mute).map_err(|error| error.to_string()),
+            VolumeAction::Set(level) => {
+                crate::speakervol::set_alice_volume(level).map_err(|error| error.to_string())?;
+                self.leds.flash_volume(level);
+                Ok(())
+            }
+            VolumeAction::Step(delta) | VolumeAction::StationStep(delta) => {
+                if crate::speakervol::claim_step(delta) {
+                    if matches!(action, VolumeAction::Step(_))
+                        && let Some(step) = self.rt.block_on(self.music.phone.volume_step(delta)) {
+                        step.flash(&self.leds);
+                    } else {
+                        self.leds.flash_volume(crate::speakervol::step_volume(delta));
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -5109,6 +5235,18 @@ impl Engine {
         if let Some(answer) = self.handle_ambient_voice_command(&cmd) {
             quiet();
             return HandleResult::DoneSay(answer.into());
+        }
+        if let Some(action) = crate::mac_voice::parse(&cmd) {
+            let turn = x.dialog().user_turn_snapshot();
+            if !turn.user_finalized || !x.dialog().claim_voice_action(&turn, crate::session::VoiceAction::Mac) {
+                return HandleResult::Pass;
+            }
+            quiet();
+            let epoch = self.speech_generation();
+            let answer = self.rt.block_on(crate::mac_voice::execute(self, action,
+                speaker_slot.current(), &profile.id, &turn, epoch));
+            // No private task payload or result enters shared dialogue history.
+            return HandleResult::DoneSay(answer);
         }
         if crate::hardware::has_battery() && crate::hardware::asks_battery(&cmd) {
             let reply = crate::hardware::battery_status();
@@ -5170,6 +5308,47 @@ impl Engine {
             let answer = self.rt.block_on(crate::bluetooth::status_reply());
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
+        }
+        // A proposal, list or confirmation can reach the private Brain RPC
+        // only during a room-scoped, one-dialog grant from the owner panel.
+        if crate::commitments::voice_matches(self, text, &cmd) {
+            let turn = x.dialog().user_turn_snapshot();
+            if !(turn.user_finalized || turn.turn_complete) || !turn.has_recent_input {
+                // No partial/cloud guess may arm or change a timer.
+                return HandleResult::Pass;
+            }
+            if !x.dialog().claim_voice_action(&turn, crate::session::VoiceAction::Commitment) {
+                return HandleResult::Pass;
+            }
+            if let Some(reply) = self.rt.block_on(crate::commitments::voice(self, text, &cmd)) {
+                quiet();
+                // Reply is fixed neutral status, never a private goal/name or a
+                // fresh model-selected operation. Preserve plain voice as fallback.
+                return if reply.waiting { HandleResult::Clarify(reply.text.into()) }
+                    else { HandleResult::DoneSay(reply.text.into()) };
+            }
+        }
+        // A saved native trigger owns the foreground turn before plugin/model
+        // and generic player commands. Briefing waits for dialogue to release
+        // its speaker lease; the same speech epoch/profile still must be current.
+        if let Some(home) = crate::home::get() && home.matches_voice_scenario(&cmd) {
+            if !x.dialog().claim_voice_action(&x.dialog().user_turn_snapshot(), crate::session::VoiceAction::Scenario) {
+                return HandleResult::Pass;
+            }
+            if let Some(reply) = home.run_voice_scenario(&cmd) {
+                quiet();
+                note("сценарий", if reply.silent { "" } else { &reply.answer });
+                if reply.silent { return HandleResult::Done; }
+                return HandleResult::DoneSay(reply.answer);
+            }
+        }
+        // Provider-owned profile/style commands stay in the selected Live
+        // dialogue; neither a home device nor a music plugin guesses intent.
+        if !self.is_private_mode() && self.store.dialog_profile_id().as_deref() == Some(profile.id.as_str())
+            && self.st.lock().unwrap().asked_profile_id.is_none()
+            && x.claims_own_command(text, &cmd)
+        {
+            return HandleResult::Pass;
         }
         if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
             quiet();
@@ -5248,6 +5427,21 @@ impl Engine {
                 return HandleResult::DoneSay(answer);
             }
         }
+        let bio = profile.engine == "gemini-live-bio" && x.confirms_barge_in_before_cloud();
+        if bio && !self.is_private_mode() && self.st.lock().unwrap().asked_profile_id.is_none() {
+            let music_command = crate::music::voice_search_command(text, &cmd, wake_phrase);
+            let compound = fastcmd::volume_then_request(music_command)
+                .filter(|(_, request)| crate::music::voice_search_target(request).is_some());
+            let request = compound.map_or(music_command, |(_, request)| request);
+            if let Some((query, source)) = crate::music::explicit_voice_search(&self.host.music_source_names(), request)
+                && (source.is_some() || self.host.has_music_provider())
+                && self.tools.voice_music_route(&profile.engine, Some(&profile.id), source.as_deref())
+                && !self.mic.is_muted()
+            {
+                return HandleResult::PlayMusic { query, source };
+            }
+            if compound.is_some() { return HandleResult::Pass; }
+        }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
                 && self.host.has_music_provider())
@@ -5255,6 +5449,12 @@ impl Engine {
             return HandleResult::Pass;
         }
         let rt = &self.rt;
+        if bio && let Some((op @ ("pause" | "resume" | "next" | "prev" | "stop"), _, _)) = crate::music::command(&cmd) {
+            let turn = x.dialog().user_turn_snapshot();
+            if !x.dialog().claim_voice_action(&turn, crate::session::VoiceAction::Transport(op)) {
+                return HandleResult::Pass;
+            }
+        }
         if !(self.alarm_blocks_voice() && self.is_alarm_streaming())
             && let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd))
         {
@@ -5266,7 +5466,9 @@ impl Engine {
         let (outcome, by) = rt.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(20),
-                self.host.command_outcome_detail_with_speaker(&cmd, None, speaker.as_ref()),
+                self.host.command_outcome_detail_filtered(&cmd, speaker.as_ref(), |id| {
+                    !bio || !crate::tools::realtime_skill_tool(id).is_some_and(|tool| x.advertises_tool(tool))
+                }),
             )
             .await
             .ok()
@@ -5316,40 +5518,19 @@ impl Engine {
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
         }
-        if let Some(va) = crate::speakervol::parse_volume_command(&cmd) {
+        if let Some(action) = crate::speakervol::parse_volume_command(&cmd) {
+            if bio && !x.dialog().claim_voice_action(&x.dialog().user_turn_snapshot(), crate::session::VoiceAction::Volume) {
+                return HandleResult::Pass;
+            }
             quiet();
-            let cue = crate::sounds::Sound::for_volume_action(va);
-            match va {
-                crate::speakervol::VolumeAction::Mute(m) => {
-                    if let Err(error) = crate::speakervol::set_mute(m) {
-                        log::warn!("громкость: не удалось переключить звук: {error}");
-                        return HandleResult::DoneSay("Не удалось переключить звук.".into());
-                    }
-                }
-                crate::speakervol::VolumeAction::Set(lvl) => {
-                    if let Err(error) = crate::speakervol::set_alice_volume(lvl) {
-                        log::warn!("громкость: не удалось выставить уровень {lvl}: {error}");
-                        let answer = "Не удалось изменить громкость.";
-                        note("громкость", answer);
-                        return HandleResult::DoneSay(answer.into());
-                    }
-                    log::info!("громкость: команда выставить уровень {lvl} ({from})");
-                    self.leds.flash_volume(lvl);
-                }
-                crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
-                    // тот же шаг мог уже сделать встроенный распознаватель — второй раз не шагаем
-                    if crate::speakervol::claim_step(d) {
-                        if matches!(va, crate::speakervol::VolumeAction::Step(_))
-                            && let Some(step) = rt.block_on(self.music.phone.volume_step(d)) {
-                            step.flash(&self.leds);
-                        } else {
-                            self.leds.flash_volume(crate::speakervol::step_volume(d));
-                        }
-                    }
-                }
+            if let Err(error) = self.apply_voice_volume(action) {
+                log::warn!("громкость: {error}");
+                let answer = "Не удалось изменить громкость.";
+                note("громкость", answer);
+                return HandleResult::DoneSay(answer.into());
             }
             note("громкость", "");
-            self.play_sound(cue);
+            self.play_sound(crate::sounds::Sound::for_volume_action(action));
             return HandleResult::Done;
         }
         if let Some(matched) = self.match_ha_phrase(&cmd) {
@@ -5422,7 +5603,7 @@ impl Engine {
             );
             let mut home_to_alice = false;
             if to_alice.is_none() && s_snap.use_home("alice") {
-                to_alice = rt.block_on(self.tools.home_command(&cmd, text, &profile.engine));
+                to_alice = rt.block_on(self.tools.home_command(&cmd));
                 home_to_alice = to_alice.is_some();
             }
             if let Some(a) = to_alice {
@@ -5884,11 +6065,19 @@ impl Engine {
     }
 
     fn observe_proactive_voice(&self, profile_id: &str, observed_engine: &str, success: bool) {
+        let has_audio = self.proactive_events.lock().unwrap().has_audio_grant();
+        let quiet_at_event = has_audio && matches!(self.proactive_audio_admission(self.speech_generation(), false),
+            crate::proactive_events::AudioAdmission::Paused);
         let mut events = self.proactive_events.lock().unwrap();
         let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
         let now = Instant::now();
         events.synchronize(&profile, &engine, generation, audience, private || focused, now);
         events.voice(profile_id, observed_engine, success, now, Self::now_ms());
+        // A foreground error/recovery detected during a quiet restriction is
+        // still visible in the panel, but should not speak when it lifts.
+        if quiet_at_event {
+            let _ = events.take_audio_when(now, crate::proactive_events::AudioAdmission::Paused);
+        }
     }
 
     fn start_proactive_events(self: &Arc<Self>) {
@@ -5899,6 +6088,12 @@ impl Engine {
             loop {
                 tick.tick().await;
                 let Some(e) = weak.upgrade() else { return };
+                let has_audio = e.proactive_events.lock().unwrap().has_audio_grant();
+                let admission = if has_audio {
+                    e.proactive_audio_admission(e.speech_generation(), false)
+                } else {
+                    crate::proactive_events::AudioAdmission::Paused
+                };
                 let ticket = {
                     let mut events = e.proactive_events.lock().unwrap();
                     let (profile, engine, generation, audience, private, focused) = e.proactive_scope();
@@ -5908,7 +6103,7 @@ impl Engine {
                         // Metadata only: never a provider RPC or connection probe.
                         events.runtime(e.host.supports_realtime(&engine), now, Self::now_ms());
                     }
-                    events.take_audio(now)
+                    events.take_audio_when(now, admission)
                 };
                 if let Some(ticket) = ticket {
                     let _ = tokio::task::spawn_blocking(move || e.play_proactive_audio(ticket)).await;
@@ -5943,19 +6138,28 @@ impl Engine {
     }
 
     fn proactive_audio_allowed(&self, epoch: u64, owns_output: bool) -> bool {
+        matches!(self.proactive_audio_admission(epoch, owns_output), crate::proactive_events::AudioAdmission::Ready)
+    }
+
+    fn proactive_audio_admission(&self, epoch: u64, owns_output: bool) -> crate::proactive_events::AudioAdmission {
+        use crate::proactive_events::AudioAdmission;
         if self.speech_generation() != epoch || self.mic.is_muted() || self.is_private_mode()
-            || self.actively_talking() || self.music.playing() || self.music.alice_playing()
+            || self.music.playing() || self.music.alice_playing()
             || self.timers.is_ringing() || crate::multiroom::house::on_call()
-            || self.error_speaking.load(Ordering::Acquire)
-            || (!owns_output && (self.saying.load(Ordering::Acquire) || self.player.playing()))
             || self.store.is_night()
             || self.store.with(|s| s.dnd() || s.ambient.night_paused_at(Self::now_ms()))
-        { return false; }
-        let policy = self.ambient_policy.lock().unwrap();
-        !policy.silencers.focus
-            && !policy.manual_focus.active_at(Instant::now())
-            && !policy.grant.is_active(Self::now_ms())
-            && policy.audience != crate::ambient_policy::Audience::Guest
+        { return AudioAdmission::Paused; }
+        {
+            let policy = self.ambient_policy.lock().unwrap();
+            if policy.silencers.focus || policy.manual_focus.active_at(Instant::now())
+                || policy.grant.is_active(Self::now_ms())
+                || policy.audience == crate::ambient_policy::Audience::Guest
+            { return AudioAdmission::Paused; }
+        }
+        if self.actively_talking() || self.error_speaking.load(Ordering::Acquire)
+            || (!owns_output && (self.saying.load(Ordering::Acquire) || self.player.playing()))
+        { return AudioAdmission::ForegroundBusy; }
+        AudioAdmission::Ready
     }
 
     pub(crate) fn prepare_proactive_test(
@@ -5984,13 +6188,20 @@ impl Engine {
         struct FinishTicket<'a> {
             engine: &'a Engine,
             ticket: crate::proactive_events::AudioTicket,
+            outcome: PlaybackOutcome,
         }
         impl Drop for FinishTicket<'_> {
             fn drop(&mut self) {
-                self.engine.proactive_events.lock().unwrap().finish_audio(self.ticket);
+                self.engine.proactive_events.lock().unwrap().finish_audio(self.ticket, self.outcome);
             }
         }
-        let _finish = FinishTicket { engine:self, ticket };
+        let mut finish = FinishTicket { engine:self, ticket, outcome:PlaybackOutcome::OutputError };
+        finish.outcome = self.write_proactive_audio(ticket);
+        finish.outcome
+    }
+
+    fn write_proactive_audio(&self, ticket: crate::proactive_events::AudioTicket) -> crate::proactive_events::PlaybackOutcome {
+        use crate::proactive_events::PlaybackOutcome;
         let epoch = self.speech_generation();
         let Some(pcm) = ticket.samples() else { return PlaybackOutcome::OutputError };
         if !self.proactive_audio_allowed(epoch, false)
@@ -6004,7 +6215,11 @@ impl Engine {
         if !self.proactive_audio_allowed(epoch, true)
             || !self.proactive_events.lock().unwrap().audio_current(ticket, Instant::now())
         { return PlaybackOutcome::Skipped; }
-        let Ok(lease) = self.player.try_start_idle(16000) else { return PlaybackOutcome::OutputError };
+        let lease = match self.player.try_start_idle(16000) {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return PlaybackOutcome::Skipped,
+            Err(_) => return PlaybackOutcome::OutputError,
+        };
         let attached = {
             let mut events = self.proactive_events.lock().unwrap();
             let (profile, engine, generation, audience, private, focused) = self.proactive_scope();
@@ -6112,9 +6327,8 @@ impl Engine {
             }
         }
         let mut speech = self.ambient_speech.lock().unwrap();
-        if speech.current().is_some_and(|candidate| candidate.first_frame_sent()) {
-            self.player.interrupt_now();
-        }
+        // The ambient idle lease observes cancellation on its next bounded
+        // frame. Never globally interrupt a newer foreground output.
         let _ = speech.cancel(reason);
     }
 
@@ -6125,6 +6339,9 @@ impl Engine {
             pol.set_audience(next);
             prev
         };
+        if matches!(next, crate::ambient_policy::Audience::Guest | crate::ambient_policy::Audience::Household) {
+            crate::commitments::revoke_voice(self);
+        }
         if prev != next {
             // Public words still need consent for the current audience. Do not
             // let A -> guest -> A restore an old audible grant between ticks.
@@ -6177,221 +6394,166 @@ impl Engine {
         }
     }
 
-    fn ambient_gate_input(&self, fact_id: &str, now_ms: u64, owns_output: bool) -> crate::ambient_speech::PlaybackGateInput {
-        use crate::ambient_policy::Audience as PolAud;
-        use crate::ambient_speech::Audience as SpAud;
-        let map_aud = |a: PolAud| match a {
-            PolAud::OwnerOnly => SpAud::OwnerOnly,
-            PolAud::Household => SpAud::Household,
-            PolAud::Guest => SpAud::Guest,
-            PolAud::Unknown => SpAud::Unknown,
-        };
+    fn ambient_gate_input(&self, candidate: &crate::ambient_speech::NewCandidate, now: u64) -> crate::ambient_speech::PlaybackGateInput {
         let pol = self.ambient_policy.lock().unwrap();
-        let fact_valid = pol.facts.memory_enabled()
-            && !fact_id.is_empty()
-            && pol.select_candidates(now_ms).iter().any(|c| c.id == fact_id);
-        let max_hr = pol.limits.max_comments_per_hour;
-        let min_int = pol.limits.min_interval_seconds;
-        let recent_1h = pol
-            .budget
-            .recent_comment_timestamps_ms
-            .iter()
-            .filter(|&&ts| now_ms.saturating_sub(ts) < 3_600_000)
-            .count() as u32;
-        let since_last_s = pol
-            .budget
-            .recent_comment_timestamps_ms
-            .iter()
-            .max()
-            .map(|&ts| now_ms.saturating_sub(ts) / 1000)
-            .unwrap_or(u64::MAX);
+        let recent = &pol.budget.recent_comment_timestamps_ms;
         crate::ambient_speech::PlaybackGateInput {
             ambient_enabled: pol.grant.enabled,
-            grant_active: pol.grant.is_active(now_ms),
+            grant_active: pol.grant.is_active(now),
             grant_expires_at_ms: pol.grant.expires_at_ms,
             current_generation: pol.generation(),
             current_speech_epoch: pol.speech_epoch(),
             current_profile: pol.active_profile.clone(),
-            current_audience: map_aud(pol.audience),
-            fact_valid,
+            current_audience: crate::ambient_pilot::speech_audience(pol.audience),
+            fact_valid: pol.facts.public_line_current(&candidate.fact_id, &candidate.topic, &candidate.line, &pol.active_profile, now),
             mic_muted: self.mic.is_muted() || pol.silencers.muted,
             dnd: self.store.with(|s| s.dnd()) || pol.silencers.dnd,
             night_mode: self.store.is_night() || pol.silencers.night_pause,
             focus: pol.silencers.focus || pol.manual_focus.active_at(Instant::now()),
             call_active: crate::multiroom::house::on_call() || pol.silencers.in_call,
             private_mode: self.is_private_mode() || pol.silencers.private_mode,
-            dialog_active: self.dialog_active() || pol.silencers.active_dialog,
-            media_playing: self.music.playing() || pol.silencers.media_playing,
-            own_speech_playing: (!owns_output && self.saying.load(Ordering::Acquire)) || pol.silencers.own_speech_playing,
+            dialog_active: self.talking() || pol.silencers.active_dialog,
+            media_playing: self.music.playing() || self.music.alice_playing() || pol.silencers.media_playing,
+            own_speech_playing: pol.silencers.own_speech_playing,
             alarm_ringing: self.timers.is_ringing() || pol.silencers.alarm_active,
-            comments_last_hour: recent_1h,
-            max_comments_per_hour: max_hr,
-            seconds_since_last_comment: since_last_s,
-            min_interval_seconds: min_int,
+            comments_last_hour: recent.iter().filter(|&&ts| now.saturating_sub(ts) < 3_600_000).count() as u32,
+            max_comments_per_hour: pol.limits.max_comments_per_hour,
+            seconds_since_last_comment: recent.iter().max().map(|&ts| now.saturating_sub(ts) / 1000).unwrap_or(u64::MAX),
+            min_interval_seconds: pol.limits.min_interval_seconds,
         }
     }
 
-    /// Произносит один фоновый кандидат без записи в кеш/журнал и со списанием лимита
-    /// строго по первому выданному аудиокадру. Стандартный RPC `say` не меняется.
-    #[allow(dead_code)]
-    pub(crate) fn play_ambient(
-        &self,
-        candidate: crate::ambient_speech::NewCandidate,
-    ) -> Option<crate::ambient_speech::PlaybackResult> {
-        let now_ms = Self::now_ms();
-        let fact_id = candidate.fact_id.clone();
-        let topic = candidate.topic.clone();
-        let line = candidate.line.clone();
-        let profile_id = candidate.profile.clone();
-        let cand_gen = candidate.generation;
-        let cand_epoch = candidate.speech_epoch;
-        let utt_end_ms = candidate.utterance_end_ms;
-        let aud = self.current_audience();
+    fn ambient_local_output_allowed(&self, epoch: u64) -> bool {
+        self.speech_generation() == epoch && !self.talking() && !self.mic.is_muted()
+            && !self.store.with(|s| s.dnd() || s.ambient.night_paused_at(Self::now_ms()))
+            && !self.store.is_night() && !self.manual_focus_active() && !self.is_private_mode()
+            && !crate::multiroom::house::on_call() && !self.music.playing() && !self.music.alice_playing()
+            && !self.timers.is_ringing()
+    }
 
-        if !self.ambient_policy.lock().unwrap().select_candidates(now_ms).iter()
-            .any(|c| c.id == fact_id && c.line == line && c.topic == topic)
-        {
-            return None;
+    /// Audible consent is not installed until this local notice finishes. We
+    /// never obtain a microphone subscription just to announce the feature.
+    pub(crate) fn announce_ambient_enable(&self, pcm: crate::ambient_pilot::local_tts::Pcm,
+        scope: &crate::ambient_policy::AmbientConsentScope, generation: u64) -> bool {
+        let epoch = self.speech_generation();
+        let current = || {
+            if !self.ambient_local_output_allowed(epoch) { return false; }
+            let pol = self.ambient_policy.lock().unwrap();
+            pol.generation() == generation && !pol.grant.is_active(Self::now_ms())
+                && crate::ambient_pilot::consent_scope_locked(self, &pol) == *scope
+        };
+        let mut wrote = false;
+        let completed = self.write_ambient_local(&pcm, current, |lease, chunk| {
+            if !current() || self.player.write_idle(lease, chunk).is_err() { return false; }
+            wrote = true;
+            true
+        });
+        if wrote { self.mark_ambient_output_tail(); }
+        completed
+    }
+
+    fn mark_ambient_output_tail(&self) {
+        let now = Self::now_ms();
+        let mut policy = self.ambient_policy.lock().unwrap();
+        policy.silencers.set_own_speech_playing(true, 0, now);
+        policy.silencers.set_own_speech_playing(false, crate::ambient_policy::DEFAULT_ECHO_TAIL_MS, now);
+    }
+
+    fn write_ambient_local(&self, pcm: &crate::ambient_pilot::local_tts::Pcm,
+        current: impl Fn() -> bool,
+        mut write: impl FnMut(crate::audio::IdlePlaybackLease, &[i16]) -> bool) -> bool {
+        if !current() || pcm.samples.is_empty() { return false; }
+        let Ok(lease) = self.player.try_start_idle(pcm.rate) else { return false; };
+        let began = Instant::now();
+        let mut sent = 0;
+        for chunk in pcm.samples.chunks((pcm.rate / 50).max(1)) {
+            if !current() || !write(lease, chunk) {
+                self.player.interrupt_idle(lease);
+                return false;
+            }
+            sent += chunk.len();
+            let pace = Duration::from_secs_f64(sent as f64 / pcm.rate as f64)
+                .saturating_sub(Duration::from_millis(40));
+            std::thread::sleep(pace.saturating_sub(began.elapsed()));
         }
-        let gate_in = self.ambient_gate_input(&fact_id, now_ms, false);
-        let (attempt_id, plan) = {
-            use crate::ambient_speech::InstallOutcome;
+        self.player.finish_idle_guarded(lease, Duration::from_secs(1), current).is_ok()
+    }
+
+    /// W5 controlled ambient output: exact approved public line, local PCM,
+    /// no normal voice session, audio cache, transcript journal or tool access.
+    pub(crate) fn play_ambient(&self, candidate: crate::ambient_speech::NewCandidate,
+        pcm: crate::ambient_pilot::local_tts::Pcm, first_deadline: Instant) {
+        use crate::ambient_speech::{CancelReason, InstallOutcome, PlaybackOutcome};
+        let now = Self::now_ms();
+        let epoch = self.speech_generation();
+        if Instant::now() >= first_deadline || !self.ambient_local_output_allowed(epoch) { return; }
+        let gate = self.ambient_gate_input(&candidate, now);
+        let attempt = {
             let mut speech = self.ambient_speech.lock().unwrap();
-            let attempt_id = match speech.install_candidate(candidate, &gate_in, now_ms) {
-                InstallOutcome::Installed { attempt_id, .. } => attempt_id,
-                InstallOutcome::Rejected { .. } => return None,
-            };
-            let plan = match speech.begin_synthesis(&gate_in, now_ms) {
-                Ok(plan) => plan,
-                Err(res) => return res,
-            };
-            (attempt_id, plan)
+            let InstallOutcome::Installed { attempt_id, .. } = speech.install_candidate(candidate.clone(), &gate, now)
+            else { return; };
+            if speech.begin_synthesis(&gate, now).is_err() || !speech.mark_synthesis_complete() { return; }
+            attempt_id
         };
-        debug_assert!(plan.skip_say_cache && plan.skip_ha_phrase_cache && plan.skip_journal);
-
-        if self.note_busy()
-            || self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err()
-        {
-            return self
-                .ambient_speech
-                .lock()
-                .unwrap()
-                .cancel_attempt(attempt_id, crate::ambient_speech::CancelReason::AmbientDisabled);
-        }
-        struct Speaking<'a>(&'a AtomicBool);
-        impl Drop for Speaking<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _speaking = Speaking(&self.saying);
-
-        let s = self.store.get();
-        let p = s.find_profile(&profile_id).unwrap_or_else(|| s.active_profile());
-        let epoch = self.speech_epoch.load(Ordering::SeqCst);
-        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
-        let t0 = Instant::now();
-        let sess = self.open_say_session(&s, &p, READ_ALOUD);
-        if let Err(err) = sess.ready(Duration::from_secs(6)) {
-            sess.close();
-            return self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, err);
-        }
-        let Some(out) = sess.take_audio() else {
-            sess.close();
-            return self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, "no_audio");
+        let audience = self.current_audience();
+        let granted = |pol: &crate::ambient_policy::AmbientPolicy, now| {
+            pol.grant.is_active(now) && pol.grant.consent_ack && crate::ambient_pilot::audible_local_route_current(self,&pol.grant.stt_provider)
+                && pol.generation() == candidate.generation && pol.speech_epoch() == candidate.speech_epoch
+                && pol.audience == audience && pol.active_profile == candidate.profile
+                && pol.facts.public_line_current(&candidate.fact_id, &candidate.topic, &candidate.line, &pol.active_profile, now)
         };
-        let _ = self.ambient_speech.lock().unwrap().mark_synthesis_complete();
-        let mut first_frame_check = || -> Result<(), String> {
+        let current = || {
+            if !self.ambient_local_output_allowed(epoch) { return false; }
+            let mut pol = self.ambient_policy.lock().unwrap();
+            let (pid, _, route) = self.store.active_route_scope();
+            pol.bind_active_route(pid, route);
+            let speech = self.ambient_speech.lock().unwrap();
+            granted(&pol, Self::now_ms()) && speech.current().is_some_and(|c| c.attempt_id == attempt)
+        };
+        let mut first = true;
+        let ok = self.write_ambient_local(&pcm, current, |lease, chunk| {
             let now = Self::now_ms();
-            if !self
-                .ambient_policy
-                .lock()
-                .unwrap()
-                .evaluate_gate(crate::ambient_policy::GateStage::Speak, now)
-                .allowed
-            {
-                return Err(INTERRUPTED.to_string());
-            }
-            let gate = self.ambient_gate_input(&fact_id, now, true);
-            self.ambient_speech
-                .lock()
-                .unwrap()
-                .check_before_first_frame(&gate, now)
-                .map_err(|_| INTERRUPTED.to_string())
-        };
-        let mut write_first_frame = |pcm: &[i16]| -> Result<(), String> {
-            let now = Self::now_ms();
-            let gate = self.ambient_gate_input(&fact_id, now, true);
-            // Revalidate after starting the output device. Keep the final
-            // policy/slot check, nonblocking PCM enqueue and charge together so
-            // a revoked fact, cancelled slot or newer generation cannot slip
-            // into the device-open interval.
-            let mut policy = self.ambient_policy.lock().unwrap();
+            let gate = first.then(|| self.ambient_gate_input(&candidate, now));
+            let mut pol = self.ambient_policy.lock().unwrap();
             let mut speech = self.ambient_speech.lock().unwrap();
-            if policy.generation() != cand_gen
-                || policy.speech_epoch() != cand_epoch
-                || policy.is_candidate_expired(utt_end_ms, now)
-                || !policy.evaluate_gate(crate::ambient_policy::GateStage::Speak, now).allowed
-                || !speech.current().is_some_and(|c| c.attempt_id == attempt_id)
-                || self.speech_epoch.load(Ordering::Acquire) != epoch
-            {
-                return Err(INTERRUPTED.into());
+            if !granted(&pol, now) || self.speech_generation() != epoch
+                || !speech.current().is_some_and(|c| c.attempt_id == attempt)
+            { return false; }
+            if let Some(mut gate) = gate {
+                // The idle lease is ours, so only the atomic pre-first-frame
+                // gate below may admit the output; it's never allowed past TTL.
+                if Instant::now() >= first_deadline { return false; }
+                gate.own_speech_playing = false;
+                if !pol.evaluate_gate(crate::ambient_policy::GateStage::Speak, now).allowed
+                    || speech.check_before_first_frame(&gate, now).is_err()
+                { return false; }
             }
-            speech.check_before_first_frame(&gate, now).map_err(|_| INTERRUPTED.to_string())?;
-            self.player.write(pcm).map_err(str::to_owned)?;
-            let _event = speech.on_first_audio_frame().map_err(|_| INTERRUPTED.to_string())?;
-            let charged = policy.on_first_audio_frame(cand_gen, cand_epoch, utt_end_ms, now);
-            debug_assert!(charged, "first-frame gate is held until charge");
-            Ok(())
+            if self.player.write_idle(lease, chunk).is_err() { return false; }
+            if first {
+                if speech.on_first_audio_frame().is_err() { return false; }
+                let charged = pol.on_first_audio_frame(candidate.generation, candidate.speech_epoch,
+                    candidate.utterance_end_ms, now);
+                debug_assert!(charged, "policy gate held across first write and charge");
+                first = false;
+            }
+            true
+        });
+        if !first { self.mark_ambient_output_tail(); }
+        let outcome = {
+            let mut speech = self.ambient_speech.lock().unwrap();
+            if ok { speech.complete_attempt(attempt) } else { speech.cancel_attempt(attempt, CancelReason::VoiceStop) }
         };
-        let rx_res = self.play_said_rx_guarded(
-            &*sess,
-            &out,
-            &plan.line,
-            epoch,
-            t0,
-            SayRxOpts {
-                limit: Duration::from_secs(8),
-                retry_after: Duration::from_secs(4),
-                silence_done: Duration::from_millis(900),
-                lead_silence_ms: 0,
-                was_speaking: false,
-                saw_pre_loud: false,
-                max_record_secs: 1,
-            },
-            Some((&mut first_frame_check, &mut write_first_frame)),
-            true,
-        );
-        sess.close();
-        let outcome = match rx_res {
-            Ok(_) => self.ambient_speech.lock().unwrap().complete_attempt(attempt_id),
-            Err(err) if err == INTERRUPTED => self
-                .ambient_speech
-                .lock()
-                .unwrap()
-                .cancel_attempt(attempt_id, crate::ambient_speech::CancelReason::VoiceStop),
-            Err(err) => self.ambient_speech.lock().unwrap().fail_attempt(attempt_id, err),
-        };
-        if let Some(ref res) = outcome {
+        if let Some(res) = outcome {
             let mapped = match res.outcome {
-                crate::ambient_speech::PlaybackOutcome::Skipped => crate::ambient_policy::PlaybackOutcome::Skipped,
-                crate::ambient_speech::PlaybackOutcome::Expired => crate::ambient_policy::PlaybackOutcome::Expired,
-                crate::ambient_speech::PlaybackOutcome::Error => crate::ambient_policy::PlaybackOutcome::Error,
-                crate::ambient_speech::PlaybackOutcome::Interrupted => crate::ambient_policy::PlaybackOutcome::Interrupted,
-                crate::ambient_speech::PlaybackOutcome::Completed => crate::ambient_policy::PlaybackOutcome::Completed,
+                PlaybackOutcome::Skipped => crate::ambient_policy::PlaybackOutcome::Skipped,
+                PlaybackOutcome::Expired => crate::ambient_policy::PlaybackOutcome::Expired,
+                PlaybackOutcome::Error => crate::ambient_policy::PlaybackOutcome::Error,
+                PlaybackOutcome::Interrupted => crate::ambient_policy::PlaybackOutcome::Interrupted,
+                PlaybackOutcome::Completed => crate::ambient_policy::PlaybackOutcome::Completed,
             };
-            self.ambient_policy.lock().unwrap().on_playback_result(
-                mapped,
-                cand_gen,
-                &profile_id,
-                aud,
-                &fact_id,
-                &topic,
-                &line,
-                Self::now_ms(),
-            );
+            self.ambient_policy.lock().unwrap().on_playback_result(mapped, candidate.generation,
+                &candidate.profile, audience, &candidate.fact_id, &candidate.topic, &candidate.line, Self::now_ms());
         }
-        outcome
     }
 
     pub(crate) fn scenario_output_allowed(&self) -> bool {
@@ -7170,6 +7332,7 @@ impl Engine {
     pub fn set_mic_muted(&self, muted: bool) {
         self.mic.set_muted(muted);
         if muted {
+            crate::commitments::revoke_voice(self);
             self.cancel_ambient(crate::ambient_speech::CancelReason::MicMuted);
             let active = {
                 let mut st = self.st.lock().unwrap();
@@ -7190,6 +7353,7 @@ impl Engine {
     }
 
     pub fn end_chat(&self, reason: &str) {
+        crate::commitments::revoke_voice(self);
         self.cancel_ambient(crate::ambient_speech::CancelReason::VoiceStop);
         let alice = reason.to_lowercase().contains("алис");
         let allow_cue = !self.timers.is_ringing() && !alice;
@@ -7394,6 +7558,7 @@ enum HandleResult {
     Done,
     DoneSay(String),
     Clarify(String),
+    PlayMusic { query: String, source: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8659,11 +8824,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn new_test_engine(dir: &std::path::Path) -> std::sync::Arc<super::Engine> {
+        let player = super::Player::new(std::path::Path::new(""), Box::new(|| 40), Box::new(|| 1.0));
+        new_test_engine_with_player(dir, player)
+    }
+
+    fn new_test_engine_with_player(dir: &std::path::Path, player: std::sync::Arc<super::Player>) -> std::sync::Arc<super::Engine> {
         let store = super::Store::open(dir.join("settings.json")).unwrap();
         let host = super::Host::new(dir.to_path_buf(), crate::plugins::Hooks::default());
         let proxy = crate::vpn::Proxy::new(store.clone());
         let mic = super::Mic::new(dir.join("mic.sock"), Box::new(|| 0));
-        let player = super::Player::new(std::path::Path::new(""), Box::new(|| 40), Box::new(|| 1.0));
         let leds = super::Leds::new(Box::new(crate::settings::default_led));
         let journal = std::sync::Arc::new(super::Journal::default());
         let tools = std::sync::Arc::new(super::Tools::new(host.clone(), store.clone()));
@@ -8689,6 +8858,88 @@ pub(crate) mod tests {
             bio,
             raw_mic,
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proactive_events_observed_turn_uses_only_guarded_local_sink() {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+        struct Tmp(PathBuf);
+        impl Drop for Tmp { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let dir = Tmp(std::env::temp_dir().join(format!("jarvis-proactive-sink-{}", crate::settings::rand_hex(8))));
+        fs::create_dir(&dir.0).unwrap();
+        let helper = dir.0.join("mini1-pcm");
+        // The real Player writes only the signed fixed PCM clip into a pipe;
+        // count bytes, don't store audio or open any physical device.
+        assert!(crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_none());
+        fs::write(&helper, "#!/bin/sh\n[ \"$1\" = 48000 ] || exit 2\nwc -c > \"$0.count\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let player = super::Player::new(&dir.0, Box::new(|| 40), Box::new(|| 1.0));
+        let e = new_test_engine_with_player(&dir.0, player);
+        let count = dir.0.join("mini1-pcm.count");
+        let (profile, engine, route) = e.store.active_route_scope();
+        let audience = e.ambient_policy.lock().unwrap().audience_generation();
+        e.observe_proactive_voice(&profile, &engine, false);
+        assert!(json!(e.proactive_snapshot())["last_event"].is_null());
+
+        e.set_proactive_events(true, Some(&profile), Some(&engine), true, 5, None).unwrap();
+        e.observe_proactive_voice(&profile, &engine, false);
+        assert_eq!(json!(e.proactive_snapshot())["last_event"]["audio_delivery"], "not_approved");
+        assert!(!count.exists());
+        e.set_proactive_events(false, None, None, false, 0, None).unwrap();
+        let grant = |phrase| serde_json::from_value(json!({
+            "route_generation": route, "audience_generation": audience,
+            "catalog_revision": json!(crate::proactive_events::audio_catalog())["revision"],
+            "public_ack": true, "phrases": [phrase],
+        })).unwrap();
+        e.set_proactive_events(true, Some(&profile), Some(&engine), true, 5, Some(grant("voice_reply_failed"))).unwrap();
+        e.observe_proactive_voice(&profile, &engine, false);
+        assert_eq!(json!(e.proactive_snapshot())["last_event"]["audio_delivery"], "pending");
+        e.cancel_ambient(crate::ambient_speech::CancelReason::Wakeword);
+        assert_eq!(json!(e.proactive_snapshot())["last_event"]["audio_delivery"], "cancelled");
+        assert!(!count.exists());
+
+        e.set_proactive_events(false, None, None, false, 0, None).unwrap();
+        e.set_proactive_events(true, Some(&profile), Some(&engine), true, 5, Some(grant("voice_reply_failed"))).unwrap();
+        e.saying.store(true, std::sync::atomic::Ordering::Release);
+        e.observe_proactive_voice(&profile, &engine, false);
+        e.start_proactive_events();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(json!(e.proactive_snapshot())["last_event"]["audio_delivery"], "pending");
+        assert!(!count.exists(), "foreground output wins without consuming the event");
+        e.saying.store(false, std::sync::atomic::Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let event = json!(e.proactive_snapshot())["last_event"].clone();
+                match event["audio_delivery"].as_str() {
+                    Some("local_output_completed") => { assert_eq!(event["kind"], "voice_reply_failed"); break; }
+                    Some("pending") => tokio::time::sleep(Duration::from_millis(20)).await,
+                    other => panic!("synthetic sink didn't complete: {other:?}"),
+                }
+            }
+        }).await.unwrap();
+        let bytes = fs::read_to_string(count).unwrap().trim().parse::<usize>().unwrap();
+        assert!((28_800..=288_000).contains(&bytes), "bounded 48 kHz mono s16le: {bytes}");
+        assert!(!e.mic.online(), "event output never activates the mic");
+        assert!(!e.ambient_policy.lock().unwrap().grant.enabled);
+    }
+
+    #[test]
+    fn realtime_foreground_manual_name_respects_profile_and_spoken_wake() {
+        let mut p = crate::settings::Profile { wake_words: vec!["alice".into()], ..Default::default() };
+        for source in ["кнопка в настройках", "двойное касание"] {
+            let name = super::Engine::manual_wake_name(source, &p).unwrap();
+            let text = crate::plugin_voice::foreground_instructions("jarvis", None, name, "русском");
+            assert!(text.contains("Твоё имя «Алиса»") && !text.contains("Джарвис"));
+        }
+        for source in ["слово", "алиса", "яндекс", "вызов плагина", "Home Assistant"] {
+            assert_eq!(super::Engine::manual_wake_name(source, &p), None);
+        }
+        for words in [vec![], vec!["alice", "jarvis"], vec!["profile:custom"]] {
+            p.wake_words = words.into_iter().map(str::to_owned).collect();
+            assert_eq!(super::Engine::manual_wake_name("кнопка в настройках", &p), None);
+        }
     }
 
     #[test]
@@ -8888,6 +9139,145 @@ pub(crate) mod tests {
         assert!(!crate::ambient_policy::is_tool_allowed_for_audience("random_number", Audience::Unknown));
         assert!(!crate::ambient_policy::is_tool_allowed_for_audience("set_lamp", Audience::Guest));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_foreground_music_uses_one_executor_in_both_orders() {
+        use crate::plugins::Manifest;
+        use serde_json::json;
+        use std::{fs, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-realtime-transport-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let manifest = Manifest {
+            id:"gemini-live-bio".into(), kind:"rust".into(), api:2, provides:vec!["realtime".into()], ..Default::default()
+        };
+        let mut wire = engine.host.add_process_fixture(manifest.clone(), vec![], json!({"rate":24000}));
+        let mut player_wire = engine.host.add_process_fixture(Manifest {
+            id:"youtube".into(), kind:"rust".into(), api:2, provides:vec!["music".into()], ..Default::default()
+        }, vec![], json!({"value":{"id":"fixture-track","account":"PRIVATE-ACCOUNT","title":"PRIVATE-TITLE"}}));
+        let settings = engine.store.get();
+        let p = crate::settings::Profile { id:"alice".into(), engine: manifest.id.clone(), ..Default::default() };
+        engine.store.set_dialog_profile(Some(p.id.clone()));
+        engine.store.update::<std::io::Error>(|s| {
+            s.music_source = "youtube".into();
+            Ok(())
+        }).unwrap();
+        let _guard = engine.tools.enter_voice_session(crate::tools::VoiceSessionContext {
+            close_after_reply: std::sync::Arc::new(|| {}), stop_session: std::sync::Arc::new(|| {}),
+            stop_requested: Default::default(), claim_schedule: std::sync::Arc::new(|_| false),
+            verify_stop_intent: None, wake: None, speaker: None,
+            user_turn: std::sync::Arc::new(|| panic!("must use the current dialog")),
+        });
+        let session = engine.new_session_with_wake(&settings, &p, "Алиса", None);
+        let (_, open) = tokio::time::timeout(Duration::from_secs(2), wire.recv()).await.unwrap().unwrap();
+        let schema = open["tools"].as_array().unwrap().iter().find(|t| t["name"] == "play_music").unwrap();
+        assert_eq!(schema["parameters"]["properties"]["source"]["enum"], json!(["youtube"]));
+        assert_eq!(schema["parameters"]["additionalProperties"], false);
+        let rpc = |name, args, call_id| engine.host.plugin_rpc(&manifest, "realtime.tool",
+            json!({"id":open["id"], "name":name, "arguments":args, "call_id":call_id}));
+        let set_turn = |text| {
+            session.dialog().provider_turn_complete();
+            session.dialog().heard_input(std::time::Instant::now());
+            session.dialog().on_user_final(text);
+        };
+        let text = "Алиса, включи песню AC/DC на YouTube";
+        set_turn(text);
+        let (e, x, profile) = (engine.clone(), session.clone(), p.clone());
+        let local = tokio::task::spawn_blocking(move || {
+            e.handle_with_phrase(&x, text, "модель", "Алиса", &profile, &crate::bio::SpeakerSlot::ready(None))
+        }).await.unwrap();
+        let super::HandleResult::PlayMusic { query, source } = local else { panic!("{local:?}"); };
+        let turn = session.dialog().user_turn_snapshot();
+        let mut stale = turn.clone();
+        stale.turn_id += 1;
+        assert!(engine.tools.play_voice_music(session.dialog(), &stale, Some(&p.id), &engine.music, &query, source.as_deref()).await.is_none());
+        assert_eq!(engine.tools.play_voice_music(session.dialog(), &turn, Some(&p.id), &engine.music, &query, source.as_deref()).await, Some(Ok(())));
+        assert!(rpc("play_music", json!({"query":"AC/DC", "source":"youtube"}), "late-model").await.is_err());
+        let (_, call) = player_wire.recv().await.unwrap();
+        assert_eq!(call, json!({"op":"play", "args":{"query":"AC/DC"}}));
+        assert!(player_wire.try_recv().is_err());
+
+        set_turn("Алиса, включи Daddy Tank");
+        assert!(rpc("play_music", json!({"query":"Дайте танк","account":"owner"}), "private").await.is_err());
+        let result = rpc("play_music", json!({"query":"Дайте танк"}), "first-model").await.unwrap();
+        assert_eq!(result, json!({"result":"Плеер подтвердил запуск."}));
+        let turn = session.dialog().user_turn_snapshot();
+        assert!(engine.tools.play_voice_music(session.dialog(), &turn, Some(&p.id), &engine.music, "Daddy Tank", None).await.is_none());
+        assert_eq!(player_wire.recv().await.unwrap().1["args"]["query"], "Дайте танк");
+        assert!(player_wire.try_recv().is_err());
+
+        set_turn("Алиса, включи Daddy Tank");
+        assert!(rpc("play_music", json!({"query":"Daddy Tank"}), "first-model").await.is_err(), "replayed RPC id");
+        assert!(rpc("play_music", json!({"query":"Daddy Tank"}), "new-model").await.is_ok());
+        assert_eq!(player_wire.recv().await.unwrap().1["args"]["query"], "Daddy Tank");
+
+        for (id, text) in [
+            ("deny-negation", "Алиса, не включай"),
+            ("deny-light", "Алиса, включи свет"),
+            ("deny-library", "Алиса, включи мои лайки"),
+            ("deny-stop", "Алиса, стоп"),
+        ] {
+            set_turn(text);
+            assert!(rpc("play_music", json!({"query":"AC/DC"}), id).await.is_err(), "{text}");
+        }
+        assert!(player_wire.try_recv().is_err());
+
+        set_turn("Алиса, сделай потише и включи музыку");
+        let turn = session.dialog().user_turn_snapshot();
+        assert!(session.dialog().claim_voice_action(&turn, crate::session::VoiceAction::Volume));
+        assert!(rpc("play_music", json!({"query":"музыка"}), "compound").await.is_ok());
+        assert_eq!(player_wire.recv().await.unwrap().1, json!({"op":"play","args":{"query":"музыка"}}));
+        assert!(!session.dialog().claim_voice_action(&turn, crate::session::VoiceAction::Volume));
+
+        set_turn("Алиса, включи песню Кино");
+        engine.store.set_dialog_profile(Some("other".into()));
+        assert!(rpc("play_music", json!({"query":"Кино"}), "switch").await.is_err());
+        engine.store.set_dialog_profile(Some(p.id.clone()));
+
+        // An advertised source can disappear before the RPC. A different
+        // installed provider must not receive the explicit YouTube request.
+        let mut other = engine.host.add_process_fixture(Manifest {
+            id:"other-music".into(), kind:"rust".into(), api:2, provides:vec!["music".into()], ..Default::default()
+        }, vec![], json!({"value":null}));
+        engine.host.inner.lock().unwrap().plugins.remove("youtube");
+        set_turn("Алиса, включи 50 Cent на YouTube");
+        assert!(rpc("play_music", json!({"query":"50 Cent"}), "disabled").await.is_err());
+        assert!(other.try_recv().is_err());
+        set_turn("Алиса, включи Би-2");
+        assert!(rpc("play_music", json!({"query":"Би-2"}), "no-ack").await.is_err());
+        assert_eq!(other.recv().await.unwrap().1["args"]["query"], "Би-2");
+
+        // Cancellation during transcript arbitration cannot leak to a concurrent call.
+        session.dialog().finish_turn("");
+        let music_call = rpc("play_music", json!({"query":"Кино"}), "wait");
+        let send_cancel = async {
+            tokio::task::yield_now().await;
+            engine.host.plugin_rpc(&manifest, "realtime.event", json!({
+                "id":open["id"],"kind":"tool_cancel","value":"wait",
+            })).await.unwrap();
+        };
+        let (cancelled, _) = tokio::join!(music_call, send_cancel);
+        assert!(cancelled.unwrap_err().contains("отменён"));
+        assert_eq!(session.dialog().delegations(), 0);
+        assert!(other.try_recv().is_err());
+
+        tokio::task::spawn_blocking(move || session.close()).await.unwrap();
+        engine.host.stop_all().await;
+        drop(_guard);
+        drop(engine);
+        // A provider teardown may finish a state save while the temporary
+        // fixture is being removed. Retry just the documented directory race.
+        for attempt in 0..10 {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 9 =>
+                    tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(e) => panic!("temporary music fixture cleanup: {e}"),
+            }
+        }
     }
 
     #[tokio::test]

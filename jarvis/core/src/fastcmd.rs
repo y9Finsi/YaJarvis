@@ -42,6 +42,17 @@ pub const ALICE_TIME_QUESTION: &str = "Повтори команду целик�
 pub const YOUTUBE_QUESTION: &str = "Что включить на YouTube? Назови трек или исполнителя.";
 pub const PLAYLIST_QUESTION: &str = "Какой плейлист включить? Назови его название.";
 
+pub(crate) fn allows_music_target(target: &str) -> bool {
+    let explicit_music = ["музыку ", "песню ", "трек ", "альбом ", "группу ", "исполнителя ",
+        "подкаст ", "видео ", "ролик "].iter().any(|prefix| target.starts_with(prefix));
+    explicit_music || (!HOME_WORDS.is_match(target) && !NOT_MUSIC.is_match(target))
+}
+
+pub(crate) fn volume_then_request(text: &str) -> Option<(crate::speakervol::VolumeAction, &str)> {
+    let (volume, request) = text.split_once(" и ")?;
+    Some((crate::speakervol::parse_volume_command(volume)?, request))
+}
+
 pub fn youtube_request(text: &str) -> bool {
     let bare = strip_lead(&norm_text(text));
     MUSIC_PLAY.is_match(bare.strip_prefix("пожалуйста ").unwrap_or(&bare)) && YOUTUBE.is_match(&bare)
@@ -306,47 +317,6 @@ pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool
     alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
 }
 
-/// Only the generic verb-based home fallback must yield to these exact Bio
-/// assistant settings. Named/configured home scenarios and devices still use
-/// their ordinary lookup paths. Ambiguous "режим ..." stays unclassified.
-fn bio_setting_for_generic_home(engine: &str, raw: &str, text: &str) -> bool {
-    if engine != "gemini-live-bio"
-        || raw.chars().any(|c| matches!(c, '«' | '»' | '"' | '“' | '”' | '„' | '‘' | '’' | '\'' | '?' | '？'))
-    {
-        return false;
-    }
-    let n = norm_text(text);
-    let mut words = n.split_whitespace().collect::<Vec<_>>();
-    if matches!(words.first(), Some(&("алиса" | "джарвис" | "яндекс"))) { words.remove(0); }
-    if words.first() == Some(&"пожалуйста") { words.remove(0); }
-    if words.last() == Some(&"пожалуйста") { words.pop(); }
-    let voice = match words.as_slice() {
-        ["выключи", "юмор"] => return true,
-        ["включи", "голос", "на", voice] | ["включи", "голос", voice] => voice,
-        _ => return false,
-    };
-    // Known short IDs/phonetic aliases from Bio's strict voice selector. An
-    // unknown object ("голос на колонке") is not presumed to be a setting.
-    matches!(*voice,
-        "achernar" | "achird" | "algenib" | "algieba" | "alnilam" | "aoede" | "autonoe" |
-        "callirrhoe" | "charon" | "despina" | "enceladus" | "erinome" | "fenrir" | "gacrux" |
-        "iapetus" | "kore" | "laomedeia" | "leda" | "orus" | "puck" | "pulcherrima" |
-        "rasalgethi" | "sadachbia" | "sadaltager" | "schedar" | "sulafat" | "umbriel" |
-        "vindemiatrix" | "zephyr" | "zubenelgenubi" |
-        "коре" | "кора" | "харон" | "чарон" | "шарон" | "леда" | "пак" |
-        "сулфат" | "сулафат" | "фенрир" | "зефир" | "орус")
-}
-
-/// Profile-aware generic fallback; never makes a home decision or performs an
-/// action. Unknown/ambiguous phrases and every non-Bio profile stay unchanged.
-pub(crate) fn home_command_local_for(engine: &str, raw: &str, text: &str) -> Option<String> {
-    if bio_setting_for_generic_home(engine, raw, text) {
-        None
-    } else {
-        home_command_local(text)
-    }
-}
-
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.
 pub fn home_command_local(text: &str) -> Option<String> {
     if youtube_request(text) || clarification(text).is_some() {
@@ -536,38 +506,6 @@ mod tests {
             assert!(home_command_local(text).is_none(), "{text}");
         }
         assert!(clarification("Включи плейлист Макробер музыка").is_none());
-    }
-
-    #[test]
-    fn bio_exact_settings_do_not_fall_through_generic_home_verbs() {
-        for phrase in [
-            "Алиса, выключи юмор!", "Джарвис, включи голос на Kore",
-            "включи голос Харон", "включи голос на Leda, пожалуйста",
-            "Алиса, включи голос на Zephyr",
-        ] {
-            assert!(home_command_local(phrase).is_some(), "baseline overlap: {phrase}");
-            assert_eq!(home_command_local_for("gemini-live-bio", phrase, phrase), None, "{phrase}");
-            for engine in ["gemini", "classic", "openai", "chatgpt", "custom-plugin", ""] {
-                assert_eq!(home_command_local_for(engine, phrase, phrase), home_command_local(phrase), "{engine}: {phrase}");
-            }
-        }
-
-        for phrase in [
-            "включи свет на кухне", "выключи лампу", "включи голос на колонке",
-            "включи голос на Коре в комнате", "включи музыку", "поставь громкость на 30 процентов",
-            "поставь таймер на 5 минут", "отмени таймер", "не выключай юмор",
-            "что означает голос Kore?", "голос громче", "какое у тебя настроение?",
-            "включи режим серьезной работы", "включи режим фокуса", "запусти сценарий фокус",
-            "включи игривый режим", "включи теплый режим", "включи спокойный режим",
-            "включи голос на неизвестный", "включи голос на Kore и свет", "включи фонарь",
-            "Алиса, «выключи юмор»", "выключи юмор?", "включи голос на Kore?",
-        ] {
-            assert_eq!(home_command_local_for("gemini-live-bio", phrase, phrase), home_command_local(phrase), "{phrase}");
-        }
-        // Raw question/quotation must not become an explicit style command
-        // merely because the caller normalized away its punctuation.
-        assert_eq!(home_command_local_for("gemini-live-bio", "Алиса, «выключи юмор»", "выключи юмор"),
-            home_command_local("выключи юмор"));
     }
 
     #[test]

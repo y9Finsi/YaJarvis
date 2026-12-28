@@ -1,9 +1,9 @@
 //! W8: bridge the owner-only brain-ext lifecycle to native timers. The
 //! scheduler receives deadlines and opaque ids, never the agreed goal.
 use crate::{ambient_policy::Audience, engine::Engine, timers};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 const PLUGIN: &str = "jarvis-brain-ext";
 const PREFIX: &str = "jn-commitment:";
@@ -27,7 +27,20 @@ fn parse_native_id(id: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn available(e: &Engine) -> bool {
-    e.host.commitments_available(PLUGIN)
+    e.host.commitments_readiness(PLUGIN) == "ready"
+}
+
+pub(crate) fn capability(e: &Engine) -> Value {
+    let readiness = e.host.commitments_readiness(PLUGIN);
+    let reason = match readiness {
+        "not_installed" => Some("Jarvis Brain Ext не установлен. Для локальных договорённостей нужен этот плагин."),
+        "incompatible" => Some("Установленная версия Jarvis Brain Ext не поддерживает локальные договорённости."),
+        "runtime_unavailable" => Some("Jarvis Brain Ext не запущен. Проверьте его состояние в расширениях."),
+        "opt_in_required" => Some("Договорённости выключены. В настройках Jarvis Brain Ext включите «Подтверждённые договорённости»."),
+        _ => None,
+    };
+    json!({"version":"1.0", "available":readiness == "ready", "readiness":readiness,
+        "reason":reason, "panel_only":true, "live_panel_offers":true, "owner_voice_window": true})
 }
 
 #[derive(Deserialize)]
@@ -76,8 +89,14 @@ pub(crate) fn start(e: &Arc<Engine>) {
         loop {
             tick.tick().await;
             let Some(e) = weak.upgrade() else { return };
+            {
+                let mut voice = e.commitment_voice.lock().unwrap();
+                if voice.scope.as_ref().is_some_and(|scope| Instant::now() >= scope.expires) {
+                    *voice = VoiceWindow::default();
+                }
+            }
             let _guard = e.commitment_lock.lock().await;
-            if !available(&e) || e.is_private_mode() || e.manual_focus_active() {
+            if !timer_source_allowed(&e) {
                 continue;
             }
             let profile = e.store.with(|s| s.active_profile().id);
@@ -94,12 +113,24 @@ pub(crate) fn start(e: &Arc<Engine>) {
 pub(crate) async fn on_due(e: &Engine, item: &timers::Item) {
     let _guard = e.commitment_lock.lock().await;
     let Some((profile, id)) = parse_native_id(&item.id) else { return };
-    if e.is_private_mode() || e.manual_focus_active() || !available(e) || e.store.with(|s| s.active_profile().id != profile) {
+    if !timer_source_allowed(e) || e.store.with(|s| s.active_profile().id != profile) {
         return;
     }
     // Older plugin versions return the private proposal inside "offer".
     // Its content is deliberately discarded; the owner's list is authoritative.
     let _ = e.host.commitments_rpc(PLUGIN, profile, json!({"action":"timer_due","id":id})).await;
+}
+
+fn timer_source_allowed(e: &Engine) -> bool {
+    !e.is_private_mode() && !e.manual_focus_active() && available(e)
+        && !matches!(e.current_audience(), Audience::Guest | Audience::Household)
+}
+
+/// Redacted owner-panel guard for existing authenticated state polling.
+/// No commitments, consent flags, or presence/number of due offers are read.
+pub(crate) fn panel_access_allowed(e: &Engine) -> bool {
+    let (profile, _, _) = e.store.active_route_scope();
+    panel_scope_allowed(e.is_private_mode(), e.current_audience(), &profile, None, false)
 }
 
 fn panel_scope_allowed(private: bool, audience: Audience, profile: &str, expected: Option<&str>, mutate: bool) -> bool {
@@ -152,7 +183,7 @@ fn normalize_panel_proposal(body: &mut Value, station_zone: &str, now_ms: i64) -
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ReviewedDraft { goal: String, due_at_ms: i64, timezone: String }
 
@@ -186,28 +217,317 @@ fn mutation_needs_timer_sync(proposal: bool, cancellation: bool, response: &Valu
     !proposal && !(cancellation && response.get("timer_ref").is_some_and(Value::is_null))
 }
 
-pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<Value, String> {
+// A short panel-authorized window is a separate capability, not a conclusion
+// drawn from a voiceprint (or an indefinite permission). It can never place an
+// instruction/banner in a shared room or send stored goals to a provider.
+const VOICE_WINDOW: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Debug)]
+struct VoiceScope {
+    profile: String,
+    generation: u64,
+    epoch: u64,
+    token: String,
+    expires: Instant,
+}
+
+impl VoiceScope {
+    fn current(&self, route: (&str, u64), epoch: u64, now: Instant) -> bool {
+        now < self.expires && route == (self.profile.as_str(), self.generation) && self.epoch == epoch
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VoiceReview {
+    id: String,
+    reviewed: ReviewedDraft,
+    kind: VoiceConfirmation,
+    reviewed_by_panel: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VoiceConfirmation { Reminder, Complete }
+
+impl VoiceConfirmation {
+    fn name(self) -> &'static str { match self { Self::Reminder => "reminder", Self::Complete => "complete" } }
+}
+
+#[derive(Default)]
+pub(crate) struct VoiceWindow {
+    scope: Option<VoiceScope>,
+    pending: Option<VoiceReview>,
+}
+
+pub(crate) fn revoke_voice(e: &Engine) {
+    *e.commitment_voice.lock().unwrap() = VoiceWindow::default();
+}
+
+fn voice_environment(e: &Engine) -> bool {
+    available(e) && !e.mic.is_muted() && panel_access_allowed(e)
+}
+
+fn arm_voice(e: &Engine, profile: String, generation: u64, body: &Value) -> Result<Value, String> {
+    if body["alone"].as_bool() != Some(true) || e.talking() || !voice_environment(e) {
+        return Err("Голосовые договорённости можно открыть из личной панели только в тишине и наедине.".into());
+    }
+    let next = e.speech_generation().wrapping_add(1);
+    let token = crate::settings::rand_hex(16);
+    *e.commitment_voice.lock().unwrap() = VoiceWindow { scope: Some(VoiceScope {
+        profile, generation, epoch: next, token: token.clone(), expires: Instant::now() + VOICE_WINDOW,
+    }), pending: None };
+    Ok(json!({"ok":true, "window_id":token, "seconds":VOICE_WINDOW.as_secs()}))
+}
+
+fn voice_current(e: &Engine, scope: &VoiceScope) -> bool {
+    let (active, _, generation) = e.store.active_route_scope();
+    voice_environment(e) && e.store.dialog_profile_id().as_deref() == Some(scope.profile.as_str())
+        && scope.current((&active, generation), e.speech_generation(), Instant::now())
+        && e.commitment_voice.lock().unwrap().scope.as_ref().is_some_and(|s|
+            s.token == scope.token)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceIntent<'a> {
+    Propose(&'a str),
+    Confirm(VoiceConfirmation),
+    List,
+    Complete(&'a str),
+}
+
+fn voice_intent<'a>(raw: &str, phrase: &'a str) -> Option<VoiceIntent<'a>> {
+    if raw.len() > 900 || raw.chars().any(|c| matches!(c, '«' | '»' | '"' | '“' | '”' | '„' | '‘' | '’' | '\'')) {
+        return None;
+    }
+    let phrase = phrase.trim();
+    let phrase = phrase.strip_prefix("пожалуйста ").unwrap_or(phrase);
+    let phrase = phrase.strip_suffix(" пожалуйста").unwrap_or(phrase);
+    // Questions are only actionable for read-only listing, never for a change.
+    if matches!(phrase, "что осталось" | "какие у меня договоренности" | "покажи договоренности" | "что осталось сделать") {
+        return Some(VoiceIntent::List);
+    }
+    if raw.contains(['?', '？']) { return None; }
+    match phrase {
+        "подтверждаю напоминание" => return Some(VoiceIntent::Confirm(VoiceConfirmation::Reminder)),
+        "подтверждаю завершение" => return Some(VoiceIntent::Confirm(VoiceConfirmation::Complete)),
+        "уже закончил" | "уже закончила" | "я уже закончил" | "я уже закончила" => return Some(VoiceIntent::Complete("")),
+        _ => {},
+    }
+    for prefix in ["заверши договоренность ", "завершил договоренность ", "завершила договоренность ", "закончил ", "закончила "] {
+        if let Some(goal) = phrase.strip_prefix(prefix).filter(|s| !s.is_empty()) {
+            return Some(VoiceIntent::Complete(goal));
+        }
+    }
+    for prefix in ["создай договоренность ", "договоренность ", "мне нужно ", "мне надо ", "нужно ", "надо "] {
+        if let Some(body) = phrase.strip_prefix(prefix).filter(|s| !s.is_empty() && !s.starts_with("не ")) {
+            return Some(VoiceIntent::Propose(body));
+        }
+    }
+    None
+}
+
+fn set_voice_review(e: &Engine, scope: &VoiceScope, review: VoiceReview) -> bool {
+    if !voice_current(e, scope) { return false; }
+    let mut window = e.commitment_voice.lock().unwrap();
+    if window.scope.as_ref().is_none_or(|current| current.token != scope.token) { return false; }
+    window.pending = Some(review);
+    true
+}
+
+fn find_voice_review(list: &Value, profile: &str, goal: &str) -> Option<VoiceReview> {
+    let mut found = list["commitments"].as_array()?.iter().filter_map(|row| {
+        let title = row["goal"].as_str()?;
+        let id = row["id"].as_str().filter(|s| valid_id(s, 48))?;
+        if !goal.is_empty() && crate::fastcmd::norm_text(title) != goal { return None; }
+        let reviewed = ReviewedDraft { goal: title.to_owned(), due_at_ms: row["due_at_ms"].as_i64()?,
+            timezone: row["timezone"].as_str()?.to_owned() };
+        confirmed_review(profile, id, &reviewed, list)?;
+        Some(VoiceReview { id: id.into(), reviewed, kind: VoiceConfirmation::Complete, reviewed_by_panel: false })
+    });
+    let single = found.next()?;
+    found.next().is_none().then_some(single)
+}
+
+pub(crate) struct VoiceReply {
+    pub(crate) text: &'static str,
+    pub(crate) waiting: bool,
+}
+
+fn voice_words(command: &str) -> String {
+    let normal = crate::fastcmd::norm_text(command);
+    crate::fastcmd::strip_lead(normal.strip_prefix("яндекс ").unwrap_or(&normal))
+}
+
+pub(crate) fn voice_matches(e: &Engine, raw: &str, command: &str) -> bool {
+    if voice_intent(raw, &voice_words(command)).is_none() { return false; }
+    let scope = e.commitment_voice.lock().unwrap().scope.clone();
+    scope.is_some_and(|scope| voice_current(e, &scope))
+}
+
+pub(crate) async fn voice(e: &Engine, raw: &str, command: &str) -> Option<VoiceReply> {
+    let words = voice_words(command);
+    let intent = voice_intent(raw, &words)?;
+    let scope = e.commitment_voice.lock().unwrap().scope.clone()?;
+    if !voice_current(e, &scope) { return None; }
+    let reply = |text, waiting| Some(VoiceReply { text, waiting });
+    let event = || format!("voice-{}", crate::settings::rand_hex(16));
+    let mut body = match intent {
+        VoiceIntent::Propose(body) => {
+            let (now, timezone) = e.store.with(|s| (s.now(), s.timezone.clone()));
+            let args = format!("напомни {body}");
+            let Some(timers::TimerCmd::SetReminder { fire_at, label }) = timers::parse_voice_command(&args, &now) else {
+                return reply("Назови задачу и срок. Например: надо закончить презентацию завтра в восемнадцать часов.", true);
+            };
+            if label.is_empty() || label.chars().count() > 200 {
+                return reply("Не расслышала цель договорённости. Повтори цель и время.", true);
+            }
+            let id = event();
+            let review = VoiceReview { id: id.clone(), kind: VoiceConfirmation::Reminder, reviewed_by_panel: false,
+                reviewed: ReviewedDraft { goal: label, due_at_ms: fire_at.saturating_mul(1000), timezone } };
+            let args = json!({"action":"propose", "event_id":event(), "id":id,
+                "goal":review.reviewed.goal, "due_at_ms":review.reviewed.due_at_ms, "timezone":review.reviewed.timezone,
+                "expected_profile":scope.profile, "expected_route_generation":scope.generation});
+            // Draft creation never changes native timers. Return no personal goal to Live.
+            if panel_scoped(e, args, true, Some(&scope)).await.is_err() {
+                return reply("Не удалось подготовить черновик договорённости.", false);
+            }
+            if !set_voice_review(e, &scope, review) { return None; }
+            return reply("Проверь цель и срок. Разреши голосовое подтверждение рядом с черновиком в панели.", true);
+        }
+        VoiceIntent::List | VoiceIntent::Complete(_) => {
+            let list = panel_scoped(e, json!({"action":"list", "expected_profile":scope.profile,
+                "expected_route_generation":scope.generation}), false, Some(&scope)).await;
+            let Ok(list) = list else { return reply("Не удалось открыть список договорённостей.", false); };
+            if !voice_current(e, &scope) { return None; }
+            if let VoiceIntent::Complete(goal) = intent {
+                let Some(review) = find_voice_review(&list, &scope.profile, goal) else {
+                    return reply("Не нашла одну точную договорённость. Назови её целиком или выбери в панели.", true);
+                };
+                if !set_voice_review(e, &scope, review) { return None; }
+                return reply("Для завершения проверь строку и разреши голосовое подтверждение в панели.", true);
+            }
+            // Don't expose goals, deadlines, identities or even counts in a
+            // room/third-party voice session. Exact values stay in owner UI.
+            return reply("Список доступен в твоей панели в разделе «Договорённости».", false);
+        }
+        VoiceIntent::Confirm(kind) => {
+            let pending = {
+                let mut window = e.commitment_voice.lock().unwrap();
+                if window.scope.as_ref().is_none_or(|current| current.token != scope.token) {
+                    return None;
+                }
+                if window.pending.as_ref().is_some_and(|p| p.kind == kind && !p.reviewed_by_panel) {
+                    return reply("Сначала проверь точную строку в панели и нажми «Разрешить голосовое подтверждение».", true);
+                }
+                window.pending.take()
+            };
+            let Some(p) = pending.filter(|p| p.kind == kind) else {
+                return reply("Нет подготовленного действия. Сначала назови договорённость.", true);
+            };
+            let mut args = json!({"id":p.id, "event_id":event()});
+            match kind {
+                VoiceConfirmation::Reminder => { args["action"] = json!("confirm"); args["consent"] = json!(true); args["expected_draft"] = json!(p.reviewed); }
+                VoiceConfirmation::Complete => { args["action"] = json!("complete"); args["expected_active"] = json!(p.reviewed); }
+            }
+            args
+        }
+    };
+    body["expected_profile"] = json!(scope.profile);
+    body["expected_route_generation"] = json!(scope.generation);
+    let result = panel_scoped(e, body, true, Some(&scope)).await;
+    if !voice_current(e, &scope) { return None; }
+    revoke_voice(e);
+    match (intent, result) {
+        (VoiceIntent::Confirm(VoiceConfirmation::Reminder), Ok(v)) if v["timers_synced"] == true => reply("Напоминание поставлено.", false),
+        (VoiceIntent::Confirm(VoiceConfirmation::Complete), Ok(v)) if v["timers_synced"] == true => reply("Отметила выполненной и сняла напоминание.", false),
+        (_, Ok(_)) => reply("Изменение принято. Синхронизацию таймера проверь в панели.", false),
+        (_, Err(_)) => reply("Не могу подтвердить изменение. Проверь договорённость в панели.", false),
+    }
+}
+
+async fn review_voice_in_panel(e: &Engine, profile: &str, generation: u64, body: &Value) -> Result<Value, String> {
+    let (scope, pending) = {
+        let window = e.commitment_voice.lock().unwrap();
+        let scope = window.scope.as_ref().filter(|s| body["window_id"].as_str() == Some(s.token.as_str())
+            && s.current((profile, generation), e.speech_generation(), Instant::now()))
+            .ok_or("Голосовое окно уже закрылось; откройте новое.")?;
+        let pending = window.pending.as_ref().filter(|p| body["id"].as_str() == Some(p.id.as_str())
+            && body["kind"].as_str() == Some(p.kind.name())).ok_or("Голосовая просьба уже изменилась.")?;
+        (scope.clone(), pending.clone())
+    };
+    let exact: ReviewedDraft = serde_json::from_value(body["reviewed"].clone())
+        .map_err(|_| "Проверьте цель и срок в строке.")?;
+    if body["consent"] != true || exact != pending.reviewed { return Err("Проверьте цель и срок в строке.".into()); }
+    let list = e.host.commitments_rpc(PLUGIN, profile, json!({"action":"list"})).await
+        .map_err(|_| "Не удалось сверить договорённость.")?;
+    let valid = match pending.kind {
+        VoiceConfirmation::Reminder => reviewed_draft_matches(profile, &pending.id, &exact, &list)
+            && exact.due_at_ms > jiff::Timestamp::now().as_millisecond(),
+        VoiceConfirmation::Complete => confirmed_review(profile, &pending.id, &exact, &list).is_some(),
+    };
+    if !valid || !voice_environment(e) || !panel_still_scoped(e, profile, generation)
+        || !scope.current((profile, generation), e.speech_generation(), Instant::now()) {
+        return Err("Договорённость или доступ изменились; обновите панель.".into());
+    }
+    let next = if e.talking() { scope.epoch } else { scope.epoch.wrapping_add(1) };
+    let mut window = e.commitment_voice.lock().unwrap();
+    if window.scope.as_ref().is_none_or(|s| s.token != scope.token) { return Err("Окно изменилось.".into()); }
+    let Some(review) = window.pending.as_mut().filter(|p| p.id == pending.id && p.kind == pending.kind && p.reviewed == exact) else {
+        return Err("Голосовая просьба изменилась.".into());
+    };
+    review.reviewed_by_panel = true;
+    if let Some(scope) = &mut window.scope { scope.epoch = next; }
+    Ok(json!({"ok":true}))
+}
+
+pub(crate) async fn panel(e: &Engine, body: Value, mutate: bool) -> Result<Value, String> {
+    panel_scoped(e, body, mutate, None).await
+}
+
+async fn panel_scoped(e: &Engine, mut body: Value, mutate: bool, voice: Option<&VoiceScope>) -> Result<Value, String> {
+    // Already-authorized revocation can never open access and still works
+    // if the runtime/profile/audience changed. A stale page cannot revoke
+    // the newer one-shot permission issued from another tab.
+    if mutate && voice.is_none() && body["action"] == "voice_revoke" {
+        let mut window = e.commitment_voice.lock().unwrap();
+        if window.scope.as_ref().is_some_and(|s| body["window_id"].as_str() == Some(s.token.as_str())) {
+            *window = VoiceWindow::default();
+        }
+        return Ok(json!({"ok":true}));
+    }
     let _guard = e.commitment_lock.lock().await;
     let (profile, _, generation) = e.store.active_route_scope();
     let expected = body.as_object_mut().and_then(|b| b.remove("expected_profile"));
     let expected_generation = body.as_object_mut().and_then(|b| b.remove("expected_route_generation"));
     let reviewed = body.as_object_mut().and_then(|b| b.remove("expected_draft"));
-    if !expected_generation_matches(expected_generation.as_ref(), generation) || !available(e) || !panel_scope_allowed(
+    let reviewed_active = body.as_object_mut().and_then(|b| b.remove("expected_active"));
+    if voice.is_some_and(|scope| !voice_current(e, scope))
+        || !expected_generation_matches(expected_generation.as_ref(), generation) || !available(e) || !panel_scope_allowed(
         e.is_private_mode(), e.current_audience(), &profile, expected.as_ref().and_then(Value::as_str), mutate,
     ) {
         return Err("Договорённости сейчас недоступны. После смены профиля обновите список.".into());
     }
     let Some(action) = body["action"].as_str() else { return Err("Укажите действие.".into()) };
+    if mutate && voice.is_none() {
+        match action {
+            "voice_arm" => return arm_voice(e, profile, generation, &body),
+            "voice_review" => return review_voice_in_panel(e, &profile, generation, &body).await,
+            _ => {},
+        }
+    }
     let allowed = !mutate && action == "list"
         || mutate && matches!(action, "propose" | "confirm" | "reschedule" | "cancel" | "complete" | "delete");
     if !allowed || body.get("profile").is_some() || body.get("audience").is_some() {
         return Err("Неподдерживаемое действие.".into());
     }
+    let scope_current = || panel_still_scoped(e, &profile, generation)
+        && voice.is_none_or(|scope| voice_current(e, scope));
     if action == "confirm" && body["consent"].as_bool() != Some(true) {
         return Err("Подтвердите создание напоминания.".into());
     }
     let proposal = action == "propose";
+    let reschedule = action == "reschedule";
     let cancellation = action == "cancel";
+    if reviewed.is_some() && reviewed_active.is_some() { return Err("Проверьте выбранную договорённость.".into()); }
     if let Some(reviewed) = reviewed {
         // New owner UI confirms/cancels the exact draft shown. Old API clients
         // without this optional optimistic guard remain supported.
@@ -216,7 +536,7 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
         let id = body["id"].as_str().filter(|id| valid_id(id, 48)).ok_or("Проверьте выбранный черновик.")?;
         let list = e.host.commitments_rpc(PLUGIN, &profile, json!({"action":"list"})).await
             .map_err(|_| "Не удалось проверить черновик.")?;
-        if !panel_still_scoped(e, &profile, generation) {
+        if !scope_current() {
             return Err("Доступ к этому списку изменился. Обновите панель.".into());
         }
         if action == "confirm" && let Some(confirmed) = confirmed_review(&profile, id, &reviewed, &list) {
@@ -233,16 +553,34 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
             return Err("Срок черновика уже истёк. Отмените его и выберите новый срок.".into());
         }
     }
-    if proposal {
+    if let Some(reviewed) = reviewed_active {
+        // Existing authenticated legacy clients remain supported; the new owner
+        // panel binds each active mutation to the exact row the user reviewed.
+        if !matches!(action, "reschedule" | "cancel" | "delete" | "complete") {
+            return Err("Проверьте выбранную договорённость.".into());
+        }
+        let reviewed: ReviewedDraft = serde_json::from_value(reviewed).map_err(|_| "Проверьте выбранную договорённость.")?;
+        let id = body["id"].as_str().filter(|id| valid_id(id, 48)).ok_or("Проверьте выбранную договорённость.")?;
+        let list = e.host.commitments_rpc(PLUGIN, &profile, json!({"action":"list"})).await
+            .map_err(|_| "Не удалось проверить договорённость.")?;
+        if !scope_current() {
+            return Err("Доступ к этому списку изменился. Обновите панель.".into());
+        }
+        if confirmed_review(&profile, id, &reviewed, &list).is_none() {
+            return Err("Договорённость изменилась. Обновите список перед действием.".into());
+        }
+    }
+    if proposal || reschedule {
         let station_zone = e.store.with(|s| s.timezone.clone());
         normalize_panel_proposal(&mut body, &station_zone, jiff::Timestamp::now().as_millisecond())?;
     }
+    if !scope_current() { return Err("Доступ к договорённостям изменился.".into()); }
     let response = e.host.commitments_rpc(PLUGIN, &profile, body).await
         .map_err(|_| "Не удалось выполнить действие с договорённостью.")?;
     // A profile/privacy change while the RPC was in flight may happen after a
     // mutation already persisted. Do not send its personal response to the
     // newly active profile, including when reconciliation fails.
-    if !panel_still_scoped(e, &profile, generation) {
+    if !scope_current() {
         return Err("Доступ к этому списку изменился. Обновите панель.".into());
     }
     if !mutate {
@@ -250,6 +588,15 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
         let fields = response.as_object_mut().ok_or("Не удалось прочитать договорённости.")?;
         fields.insert("server_now_ms".into(), json!(jiff::Timestamp::now().as_millisecond()));
         fields.insert("route_generation".into(), json!(generation));
+        if voice.is_none() {
+            let window = e.commitment_voice.lock().unwrap();
+            if let (Some(scope), Some(p)) = (&window.scope, &window.pending)
+                && scope.profile == profile && scope.generation == generation && Instant::now() < scope.expires
+            {
+                fields.insert("voice_review".into(), json!({"id":p.id, "kind":p.kind.name(),
+                    "window_id":scope.token, "acknowledged":p.reviewed_by_panel}));
+            }
+        }
         return Ok(response);
     }
     // A draft is RAM-only in the local plugin, with no reminder consent or
@@ -259,7 +606,7 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
         return Ok(json!({"ok":true, "result":response, "timers_synced":false, "draft_only":true}));
     }
     let timers_synced = reconcile(e, &profile).await.is_ok();
-    if !panel_still_scoped(e, &profile, generation) {
+    if !scope_current() {
         return Err("Доступ к этому списку изменился. Обновите панель.".into());
     }
     // A completed mutation stays completed if timer reconciliation failed;
@@ -270,6 +617,49 @@ pub(crate) async fn panel(e: &Engine, mut body: Value, mutate: bool) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn voice_grant_is_one_dialog_profile_bound_and_expires() {
+        let now = Instant::now();
+        let scope = VoiceScope { profile: "owner".into(), generation: 7, epoch: 11, token: "fixture".into(), expires: now + VOICE_WINDOW };
+        assert!(scope.current(("owner", 7), 11, now));
+        assert!(!scope.current(("owner", 7), 10, now));
+        assert!(!scope.current(("owner", 7), 12, now));
+        assert!(!scope.current(("owner", 9), 11, now));
+        assert!(!scope.current(("guest", 7), 11, now));
+        assert!(!scope.current(("owner", 7), 11, now + VOICE_WINDOW));
+    }
+
+    #[test]
+    fn natural_voice_draft_parses_native_deadline_and_only_exact_confirmation() {
+        let raw = "Джарвис, надо закончить презентацию завтра в восемнадцать часов";
+        let cmd = voice_words(raw);
+        let Some(VoiceIntent::Propose(words)) = voice_intent(raw, &cmd) else { panic!("missing intention"); };
+        let now: jiff::Zoned = "2026-12-27T15:00:00+03:00[Europe/Moscow]".parse().unwrap();
+        let due: jiff::Timestamp = "2026-12-28T15:00:00Z".parse().unwrap();
+        assert_eq!(timers::parse_voice_command(&format!("напомни {words}"), &now),
+            Some(timers::TimerCmd::SetReminder { fire_at: due.as_second(), label: "закончить презентацию".into() }));
+        assert_eq!(voice_intent("Алиса, что осталось?", &voice_words("Алиса, что осталось?")), Some(VoiceIntent::List));
+        assert_eq!(voice_intent("Подтверждаю напоминание!", &voice_words("Подтверждаю напоминание!")), Some(VoiceIntent::Confirm(VoiceConfirmation::Reminder)));
+        for raw in ["да", "подтверждаю напоминание?", "не подтверждаю напоминание", "«подтверждаю напоминание»", "просто скажи подтверждаю напоминание"] {
+            assert_eq!(voice_intent(raw, &voice_words(raw)), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn voice_completion_requires_a_unique_owned_active_row() {
+        let active = json!({"profile":"owner", "id":"slides", "goal":"Презентация", "due_at_ms":123,
+            "timezone":"UTC", "status":"active", "reminder_consent":true, "timer_ref":"commitment-slides"});
+        let mut another = active.clone(); another["id"] = json!("meeting"); another["goal"] = json!("Встреча");
+        another["timer_ref"] = json!("commitment-meeting");
+        let list = json!({"commitments":[active, another]});
+        assert!(find_voice_review(&list, "owner", "").is_none());
+        assert!(find_voice_review(&list, "guest", "презентация").is_none());
+        assert!(find_voice_review(&list, "owner", "презен").is_none());
+        let review = find_voice_review(&list, "owner", "презентация").unwrap();
+        assert_eq!(review.id, "slides");
+        assert!(!review.reviewed_by_panel);
+    }
+
     #[test]
     fn typed_deadline_resolves_station_zone_not_browser_and_rejects_dst_gaps_and_folds() {
         let now: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
@@ -284,6 +674,9 @@ mod tests {
         normalize_panel_proposal(&mut body, "Europe/Moscow", now.as_millisecond()).unwrap();
         assert!(body.get("due_local").is_none());
         assert_eq!(body["due_at_ms"], expected.as_millisecond());
+        let mut moved = json!({"action":"reschedule", "id":"fixture", "due_local":"2026-12-27T18:00", "timezone":"Europe/Moscow"});
+        normalize_panel_proposal(&mut moved, "Europe/Moscow", now.as_millisecond()).unwrap();
+        assert_eq!(moved["due_at_ms"], expected.as_millisecond());
         let mut stale = json!({"due_local":"2026-12-27T18:00", "timezone":"Europe/Moscow"});
         assert!(normalize_panel_proposal(&mut stale, "UTC", now.as_millisecond()).is_err());
         let mut ambiguous = json!({"due_local":"2026-12-27T18:00", "due_at_ms":1, "timezone":"UTC"});

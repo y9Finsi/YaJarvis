@@ -355,6 +355,10 @@ pub fn router(app: App) -> Router {
         .route("/api/ambient/status", get(ambient_status))
         .route("/api/ambient/enable", post(ambient_enable))
         .route("/api/ambient/vosk-lan", put(ambient_vosk_lan))
+        .route("/api/ambient/tinyasr/package", post(ambient_tinyasr_install))
+        .route("/api/ambient/tinyasr/selftest", post(ambient_tinyasr_selftest))
+        .route("/api/ambient/tts/package", post(ambient_tts_install))
+        .route("/api/ambient/tts/selftest", post(ambient_tts_selftest))
         .route("/api/ambient/stop", post(ambient_stop))
         .route("/api/ambient/facts", get(ambient_facts_list).post(ambient_facts_upsert).delete(ambient_facts_delete))
         .route("/api/ambient/facts/{id}", delete(ambient_facts_delete_id))
@@ -980,7 +984,7 @@ async fn ambient_status(State(app): State<App>) -> Response {
 }
 
 // These modes must not be activated until their isolated runtime pipelines exist.
-pub(crate) const PRIVATE_UNAVAILABLE: &str = "Изолированная цепочка STT → LLM → TTS ещё не подключена.";
+pub(crate) const PRIVATE_UNAVAILABLE: &str = "Приватный разговор доступен только на самой колонке. Локальные распознавание, модель и голос ещё не подключены. Mac и облако не используются.";
 
 fn unsupported_mode(reason: &'static str) -> Response {
     reply(StatusCode::SERVICE_UNAVAILABLE, json!({"ok": false, "error": reason}))
@@ -1026,10 +1030,79 @@ async fn ambient_vosk_lan(
     }))
 }
 
+// Both endpoints use the normal authenticated panel router + X-Jarvis CSRF
+// guard, and additionally require a local peer, same-origin browser metadata
+// (when present) and explicit action. Never available via HA bearer access.
+fn tinyasr_panel_origin(headers:&axum::http::HeaderMap)->bool {
+    if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin" && v!="none"){return false;}
+    if let Some(origin)=headers.get(header::ORIGIN){
+        let Ok(origin)=origin.to_str() else{return false;};
+        let Some(host)=headers.get(header::HOST).and_then(|v|v.to_str().ok()) else{return false;};
+        if origin!=format!("http://{host}") && origin!=format!("https://{host}"){return false;}
+    }
+    true
+}
+async fn ambient_tinyasr_install(State(app):State<App>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Response{
+    if !local_ip(peer.ip()) || !tinyasr_panel_origin(req.headers()) || !auth::logged_in(&app,req.headers()){
+        return reply(StatusCode::FORBIDDEN,json!({"error":"Только владелец в локальной панели."}));}
+    let (headers,body)={let (parts,body)=req.into_parts();(parts.headers,body)};
+    let replace=match headers.get("x-jarvis-tinyasr-package").and_then(|v|v.to_str().ok()){
+        Some("install-v1")=>false,Some("replace-v1")=>true,_=>return bad("Подтвердите установку конкретного пакета TinyASR.")};
+    if headers.get(header::CONTENT_TYPE).is_none_or(|v|v!="application/vnd.jarvis.tinyasr-v1")
+        || headers.get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<usize>().ok())!=Some(crate::ambient_tinyasr::PACKAGE_BYTES){
+        return bad("Размер или тип закреплённого пакета TinyASR не совпадает.");}
+    let authorized=||auth::logged_in(&app,&headers) && !app.store.with(|s|s.password_hash.is_empty());
+    match crate::ambient_tinyasr::install(&app.engine,body,replace,authorized).await {
+        Ok(())=>reply(StatusCode::OK,json!({"ok":true,"capability":crate::ambient_pilot::capability(&app.engine),"ambient":crate::ambient_pilot::snapshot(&app.engine)})),
+        Err(error)=>reply(StatusCode::CONFLICT,json!({"ok":false,"error":error})),
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TinyAsrTestRequest{confirm_offline_test:bool}
+async fn ambient_tinyasr_selftest(State(app):State<App>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:axum::http::HeaderMap,Json(body):Json<TinyAsrTestRequest>)->Response{
+    if !local_ip(peer.ip()) || !tinyasr_panel_origin(&headers) || !auth::logged_in(&app,&headers){return reply(StatusCode::FORBIDDEN,json!({"error":"Только владелец в локальной панели."}));}
+    if !body.confirm_offline_test{return bad("Подтвердите проверку только на встроенной синтетической фразе.");}
+    let authorized=||auth::logged_in(&app,&headers) && !app.store.with(|s|s.password_hash.is_empty());
+    match crate::ambient_tinyasr::selftest(&app.engine,authorized).await {
+        Ok(report)=>reply(StatusCode::OK,json!({"ok":true,"test":report,"capability":crate::ambient_pilot::capability(&app.engine),"ambient":crate::ambient_pilot::snapshot(&app.engine)})),
+        Err(error)=>reply(StatusCode::CONFLICT,json!({"ok":false,"error":error})),
+    }
+}
+
+async fn ambient_tts_install(State(app):State<App>,ConnectInfo(peer):ConnectInfo<SocketAddr>,req:Request)->Response{
+    if !local_ip(peer.ip()) || !tinyasr_panel_origin(req.headers()) || !auth::logged_in(&app,req.headers()){
+        return reply(StatusCode::FORBIDDEN,json!({"error":"Только владелец в локальной панели."}));}
+    let (headers,body)={let (parts,body)=req.into_parts();(parts.headers,body)};
+    let replace=match headers.get("x-jarvis-ambient-tts-package").and_then(|v|v.to_str().ok()){
+        Some("install-v1")=>false,Some("replace-v1")=>true,_=>return bad("Подтвердите установку конкретного пакета локального голоса.")};
+    if headers.get(header::CONTENT_TYPE).is_none_or(|v|v!="application/vnd.jarvis.ambient-tts-v1")
+        || headers.get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<usize>().ok())!=Some(crate::ambient_pilot::local_tts::PACKAGE_BYTES){
+        return bad("Размер или тип закреплённого пакета локального голоса не совпадает.");}
+    let authorized=||auth::logged_in(&app,&headers) && !app.store.with(|s|s.password_hash.is_empty());
+    match crate::ambient_pilot::local_tts::install(&app.engine,body,replace,authorized).await {
+        Ok(())=>reply(StatusCode::OK,json!({"ok":true,"capability":crate::ambient_pilot::capability(&app.engine),"ambient":crate::ambient_pilot::snapshot(&app.engine)})),
+        Err(error)=>reply(StatusCode::CONFLICT,json!({"ok":false,"error":error})),
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalTtsTestRequest{confirm_offline_test:bool}
+async fn ambient_tts_selftest(State(app):State<App>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:axum::http::HeaderMap,Json(body):Json<LocalTtsTestRequest>)->Response{
+    if !local_ip(peer.ip()) || !tinyasr_panel_origin(&headers) || !auth::logged_in(&app,&headers){return reply(StatusCode::FORBIDDEN,json!({"error":"Только владелец в локальной панели."}));}
+    if !body.confirm_offline_test{return bad("Подтвердите проверку только на встроенной синтетической фразе.");}
+    let authorized=||auth::logged_in(&app,&headers) && !app.store.with(|s|s.password_hash.is_empty());
+    match crate::ambient_pilot::local_tts::selftest(&app.engine,authorized).await {
+        Ok(report)=>reply(StatusCode::OK,json!({"ok":true,"test":report,"capability":crate::ambient_pilot::capability(&app.engine),"ambient":crate::ambient_pilot::snapshot(&app.engine)})),
+        Err(error)=>reply(StatusCode::CONFLICT,json!({"ok":false,"error":error})),
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AmbientEnableRequest {
     silent_pilot: Option<bool>,
+    audible_tts: Option<String>,
     ttl_minutes: Option<u32>,
     consent_ack: Option<bool>,
     stt_provider: Option<String>,
@@ -1047,9 +1120,11 @@ async fn ambient_enable(
     if !local_ip(peer.ip()) {
         return reply(StatusCode::FORBIDDEN, json!({"error":"Фоновый доступ можно разрешить только из домашней сети."}));
     }
-    if body.silent_pilot != Some(true) {
-        return unsupported_mode("Пока доступна только явно подтверждённая проверка без озвучки.");
-    }
+    let audible_tts = match (body.silent_pilot, body.audible_tts.as_deref()) {
+        (Some(true), None) => None,
+        (Some(false), Some(crate::ambient_pilot::local_tts::ID)) => body.audible_tts.as_deref(),
+        _ => return unsupported_mode("Явно выберите тихую проверку или участие через локальный голос."),
+    };
     if app.engine.manual_focus_active() {
         return reply(StatusCode::CONFLICT, json!({"ok":false,"error":"Фокус активен. Завершите паузу перед новым разрешением."}));
     }
@@ -1067,7 +1142,7 @@ async fn ambient_enable(
         consent_ack: body.consent_ack == Some(true),
         stt_provider: body.stt_provider.unwrap_or_default().trim().to_owned(),
     };
-    match crate::ambient_pilot::enable(&app.engine, req, scope, &destination).await {
+    match crate::ambient_pilot::enable(&app.engine, req, scope, &destination, audible_tts).await {
         Ok(()) => reply(StatusCode::OK, json!({"ok":true, "ambient":crate::ambient_pilot::snapshot(&app.engine)})),
         Err(error) => reply(StatusCode::CONFLICT, json!({"ok":false,"error":error})),
     }
@@ -1230,6 +1305,16 @@ mod tests {
         assert_eq!(setup.status(), StatusCode::OK);
         let cookie = setup.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
 
+        for path in ["/api/ambient/tinyasr/package","/api/ambient/tinyasr/selftest","/api/ambient/tts/package","/api/ambient/tts/selftest"]{
+            assert_eq!(send(reqwest::Method::POST,path).header("X-Jarvis","1").json(&json!({"confirm_offline_test":true})).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+            assert_eq!(send(reqwest::Method::POST,path).header("X-Jarvis","1").header(header::COOKIE,"jarvis_session=9999999999.invalid").json(&json!({"confirm_offline_test":true})).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+            assert_eq!(send(reqwest::Method::POST,path).header(header::COOKIE,&cookie).json(&json!({"confirm_offline_test":true})).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+            assert_eq!(send(reqwest::Method::POST,path).header(header::COOKIE,&cookie).header("X-Jarvis","1").header(header::ORIGIN,"https://example.invalid").json(&json!({"confirm_offline_test":true})).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+        }
+        assert_eq!(send(reqwest::Method::POST,"/api/ambient/tinyasr/package").header(header::COOKIE,&cookie).header("X-Jarvis","1").header("X-Jarvis-Tinyasr-Package","install-v1").body("wrong").send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+        assert_eq!(send(reqwest::Method::POST,"/api/ambient/tinyasr/selftest").header(header::COOKIE,&cookie).header("X-Jarvis","1").json(&json!({"confirm_offline_test":false})).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+        assert_eq!(send(reqwest::Method::POST,"/api/ambient/tts/package").header(header::COOKIE,&cookie).header("X-Jarvis","1").header("X-Jarvis-Ambient-Tts-Package","install-v1").body("wrong").send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+        assert_eq!(send(reqwest::Method::POST,"/api/ambient/tts/selftest").header(header::COOKIE,&cookie).header("X-Jarvis","1").json(&json!({"confirm_offline_test":false})).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
         let path = "/api/ambient/vosk-lan";
         let no_cookie = send(reqwest::Method::PUT, path).header("X-Jarvis", "1")
             .json(&json!({"endpoint":"127.0.0.1:2700"})).send().await.unwrap();

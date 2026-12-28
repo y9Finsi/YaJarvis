@@ -151,6 +151,8 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
                "manual_focus": e.manual_focus_snapshot(),
                "ambient": crate::ambient_pilot::snapshot(e),
                "proactive_events": e.proactive_snapshot(),
+               "commitments_panel_allowed": crate::commitments::panel_access_allowed(e),
+               "commitments_capability": crate::commitments::capability(e),
                "private_mode": e.private_session.lock().unwrap().panel_status()}),
     )
 }

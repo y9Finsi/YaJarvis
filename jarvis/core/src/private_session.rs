@@ -1,11 +1,11 @@
 //! W10: Изолированная приватная сессия (Supply E).
 //!
-//! Важно: локальная изоляция на колонке НЕ гарантирует эфемерность на стороне облачного
-//! провайдера STT/LLM/TTS. Политика хранения (ZDR vs логирование) должна проверяться и
-//! раскрываться владельцу отдельно для каждого выбранного провайдера (см. W10-PRIVATE-AUDIT.md).
+//! Актуальный W10 исключает облако независимо от политики хранения, а также
+//! Mac и любые локальные сетевые серверы. Вся цепочка должна быть проверена
+//! на самой колонке. Одной декларации провайдера «local» недостаточно.
 //!
 //! Изолированный конвейер проверяется синтетически. Публичный вход выключен до
-//! настройки и аудита реальных отдельных адаптеров и безопасного транспорта.
+//! настройки и аудита реальных отдельных адаптеров на устройстве.
 
 #![allow(dead_code)]
 
@@ -28,17 +28,19 @@ pub struct PrivateRouteConfig {
 
 impl PrivateRouteConfig {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let provider_id = |id: &str| !id.is_empty() && id.len() <= 64 &&
-            id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
-        let parameter_id = |id: &str| !id.is_empty() && id.len() <= 128 && !id.contains("://") &&
-            id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/' | b':'));
-        if !provider_id(&self.stt_provider) || !provider_id(&self.llm_provider)
-            || !provider_id(&self.tts_provider) || !parameter_id(&self.llm_model)
-            || !parameter_id(&self.tts_voice)
-        {
-            return Err("private route requires explicit bounded provider, model and voice identifiers");
+        // A provider name, even "local", is not evidence of on-device execution.
+        // No production adapters have been linked and audited. Test doubles are
+        // admitted only into the test executable, never from a settings file.
+        #[cfg(test)]
+        if self.stt_provider == "fixture-stt" && self.llm_provider == "fixture-llm"
+            && self.tts_provider == "fixture-tts"
+            && [&self.llm_model, &self.tts_voice].iter().all(|id| {
+                !id.is_empty() && id.len() <= 128 &&
+                    id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            }) {
+            return Ok(());
         }
-        Ok(())
+        Err("private speech requires verified on-device adapters")
     }
 
     pub fn label(&self) -> String {
@@ -1122,6 +1124,18 @@ mod tests {
         assert!(report.leaked_surfaces.contains(&"journal"));
         assert!(report.leaked_surfaces.contains(&"heard_tape"));
         assert!(report.leaked_surfaces.contains(&"next_turn_prompt"));
+    }
+
+    #[test]
+    fn private_voice_never_accepts_network_or_self_declared_local_providers() {
+        for id in ["mac", "localhost", "local", "gemini-live-bio", "http://host"] {
+            for stage in 0..3 {
+                let mut config = route();
+                let fields = [&mut config.stt_provider, &mut config.llm_provider, &mut config.tts_provider];
+                *fields[stage] = id.into();
+                assert!(config.validate().is_err());
+            }
+        }
     }
 
     #[test]

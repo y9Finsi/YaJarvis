@@ -51,7 +51,19 @@
     voice_reply_failed: "Последний голосовой запрос завершился сбоем.",
     voice_reply_recovered: "После сбоя снова получен голосовой ответ.",
   };
+  const deliveryLabels = {
+    not_approved: "Только в панели: эта фраза не разрешена для колонки.",
+    pending: "Ожидает проверки свободного звукового выхода.",
+    rate_limited: "Без звука: достигнут лимит уведомлений.",
+    expired: "Без звука: событие устарело.",
+    cancelled: "Воспроизведение отменено.",
+    local_output_completed: "Локальный проигрыватель завершил вывод фразы.",
+    skipped: "Без звука: колонка занята или действует пауза.",
+    interrupted: "Вывод фразы прерван.",
+    output_error: "Локальный проигрыватель не завершил вывод.",
+  };
   let line = $derived(eventLabels[snapshot?.last_event?.kind] || "");
+  let delivery = $derived(deliveryLabels[snapshot?.last_event?.audio_delivery] || "");
   async function playTest() {
     if (!canTest || testBusy || busy || !testAck || reviewedTestScope !== testScope ||
         !approvedTestPhrases.some(p => p.id === testPhrase)) return;
@@ -119,7 +131,11 @@
     {/if}
     {#if active}
       {#if !inBar}
-        <p><b>События включены.</b> {line || "Новых изменений пока нет."} {snapshot?.audible ? "Локальные голосовые уведомления включены." : "Без звука."}</p>
+        <p><b>События включены.</b> {snapshot?.audible ? "Разрешены выбранные локальные фразы." : "Только в панели, без звука."}</p>
+        <p role="status">{line || "Новых изменений пока нет."}{#if delivery} {delivery}{/if}</p>
+        {#if !compact && typeof snapshot?.local_runtime_ready === "boolean"}
+          <small>Локальный голосовой плагин: {snapshot.local_runtime_ready ? "доступен" : "недоступен"}. Это не проверка сети или внешнего сервиса.</small>
+        {/if}
       {/if}
       {#if snapshot?.expires_at_ms && !compact}<small>До {new Date(snapshot.expires_at_ms).toLocaleString("ru-RU")}</small>{/if}
       {#if snapshot?.audible && !compact && Array.isArray(snapshot.approved_phrases)}
@@ -168,7 +184,7 @@
           <label><input type="checkbox" bind:checked={publicAck} disabled={busy} /> <span>Разрешаю только выбранные фразы. Все присутствующие согласны их слышать.</span></label>
         {/if}
       {/if}
-      <button type="button" class="btn q-btn" disabled={busy || focused || !profile || (phrases.length > 0 && !publicAck)} onclick={() => toggle(true)}>Разрешить отслеживание событий</button>
+      <button type="button" class="btn q-btn" disabled={busy || focused || !profile || (phrases.length > 0 && !publicAck)} onclick={() => toggle(true)}>{phrases.length ? "Разрешить события и выбранные фразы" : "Разрешить события без звука"}</button>
       {#if focused}<small>Фокус активен. Завершите его, чтобы снова разрешить события.</small>{/if}
     {/if}
     {#if error}<p class="err" role="alert">{error}</p>{/if}

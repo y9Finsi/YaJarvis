@@ -241,8 +241,25 @@ impl Host {
         reply(&request_id, started, result)
     }
 
-    pub(crate) fn commitments_available(&self, plugin_id: &str) -> bool {
-        self.owner_brain_runtime(plugin_id, "commitments_enabled").is_some()
+    /// Settings/manifest/process metadata only. Never dispatch a private RPC
+    /// just to tell the owner whether to install, start or opt in to Brain.
+    pub(crate) fn commitments_readiness(&self, plugin_id: &str) -> &'static str {
+        let g = self.inner.lock().unwrap();
+        let Some(p) = g.plugins.get(plugin_id) else { return "not_installed" };
+        if p.manifest.api != 2 || !p.manifest.permissions.is_empty() || !p.manifest.provides.is_empty()
+            || !p.manifest.settings.iter().any(|field| field.key == "commitments_enabled" && field.kind == "bool")
+        {
+            return "incompatible";
+        }
+        if !p.rt.as_ref().is_some_and(|rt| rt.running()) {
+            return "runtime_unavailable";
+        }
+        if g.state.get(plugin_id).and_then(|state| state.settings.get("commitments_enabled"))
+            .and_then(Value::as_bool) != Some(true)
+        {
+            return "opt_in_required";
+        }
+        "ready"
     }
 
     pub(crate) async fn commitments_rpc(&self, plugin_id: &str, profile: &str, mut params: Value) -> Result<Value, String> {
@@ -261,6 +278,57 @@ impl Host {
         Ok(value)
     }
 
+    /// Metadata-only readiness. The device never connects to anything just
+    /// because its dashboard was opened. only an actual command can verify link.
+    pub(crate) fn mac_voice_capability(&self) -> Value {
+        let g = self.inner.lock().unwrap();
+        let id = "jarvis-mac";
+        let package = g.plugins.get(id);
+        let settings = g.state.get(id).map(|p| &p.settings);
+        let configured = package.is_some_and(|p| p.manifest.api == 2 && p.rt.as_ref().is_some_and(|rt|rt.running()))
+            && settings.is_some_and(|s| s.get("enabled").and_then(Value::as_bool)==Some(true)
+            && ["mac_bridge_token","owner_speaker_ids"].into_iter().all(|key|
+                s.get(key).and_then(Value::as_str).is_some_and(|v|!v.trim().is_empty())));
+        let reason = if configured {
+            "Клиент настроен. Связь ещё не подтверждена: после слова активации скажите «Мак статус»."
+        } else if package.is_some() {
+            "Клиент установлен, но выключен или не привязан к владельцу и защищённому соединению."
+        } else {
+            "Установите и настройте Jarvis Mac Client для голосовых команд Mac."
+        };
+        json!({"version":"1.0","available":false,"voice_route":true,"configured":configured,"reason":reason})
+    }
+
+    /// Private core-issued Mac request. Not reachable from model tool discovery,
+    /// generic plugin RPC, memory or the ambient decision pipeline.
+    pub(crate) async fn owner_mac_voice_request(&self, speaker_id: &str, mut params: Value) -> Result<Value, &'static str> {
+        let rt = {
+            let g = self.inner.lock().unwrap();
+            let id = "jarvis-mac";
+            let package = g.plugins.get(id).ok_or("mac_disabled_or_unconfigured")?;
+            let settings = &g.state.get(id).ok_or("mac_disabled_or_unconfigured")?.settings;
+            if package.manifest.api != 2 || !package.manifest.provides.is_empty()
+                || package.manifest.permissions.len() != 2
+                || !package.manifest.permissions.iter().all(|p| matches!(p.as_str(), "network" | "mac"))
+                || settings.get("enabled").and_then(Value::as_bool) != Some(true)
+            { return Err("mac_disabled_or_unconfigured"); }
+            if !settings.get("owner_speaker_ids").and_then(Value::as_str).is_some_and(|ids|
+                ids.split(',').map(str::trim).take(32).any(|id| id == speaker_id)) {
+                return Err("mac_owner_required");
+            }
+            package.rt.as_ref().filter(|rt| rt.running()).cloned().ok_or("mac_disabled_or_unconfigured")?
+        };
+        let body = params.as_object_mut().ok_or("invalid_mac_request")?;
+        body.insert("audience".into(),json!("owner_foreground_request"));
+        body.insert("speaker_id".into(),json!(speaker_id));
+        body.insert("speaker_confident".into(),json!(true));
+        let timeout = Duration::from_secs(3);
+        let result = tokio::time::timeout(timeout,rt.request("mac.request",params,timeout)).await
+            .map_err(|_|"mac_request_uncertain")?.map_err(|_|"mac_request_uncertain")?;
+        if serde_json::to_vec(&result).map_or(true,|v| v.len()>8192) { return Err("mac_response_invalid"); }
+        Ok(result)
+    }
+
     /// The pilot permits only a named API-2 decision process with an empty
     /// manifest permission set and an explicit enabled flag.
     pub(crate) fn local_ambient_decision_available(&self, plugin_id: &str) -> bool {
@@ -270,7 +338,10 @@ impl Host {
     fn owner_brain_runtime(&self, plugin_id: &str, enabled_key: &str) -> Option<Runtime> {
         let g = self.inner.lock().unwrap();
         let p = g.plugins.get(plugin_id)?;
-        if p.manifest.api != 2 || !p.manifest.permissions.is_empty() || !p.manifest.provides.is_empty() {
+        if p.manifest.api != 2 || !p.manifest.permissions.is_empty() || !p.manifest.provides.is_empty()
+            || (enabled_key == "commitments_enabled"
+                && !p.manifest.settings.iter().any(|field| field.key == enabled_key && field.kind == "bool"))
+        {
             return None;
         }
         let enabled = g.state.get(plugin_id).and_then(|state| state.settings.get(enabled_key))

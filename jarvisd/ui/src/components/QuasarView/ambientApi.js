@@ -1,5 +1,5 @@
 // UI-2/3 contract adapter. Use the same authenticated transport as the stock panel.
-import { api } from "#helpers/core.js";
+import { api, upload } from "#helpers/core.js";
 import { ambientConsentFields } from "./optionalCapabilities.js";
 
 export const AMBIENT_MIN_TTL_MINUTES = 1;
@@ -77,6 +77,44 @@ export async function saveVoskLanEndpoint(state, value, req = api) {
       result.capability.vosk_lan_endpoint !== endpoint || !result.ambient) {
     throw new Error("Ядро не подтвердило адрес и обновлённый статус.");
   }
+  return result;
+}
+
+export function tinyAsrSetup(state) {
+  const info=state?.capabilities?.ambient?.tinyasr;
+  return hasAmbientContract(state) && typeof info?.package === "string" && ["package_missing","selftest_required","ready"].includes(info.state) && Number.isInteger(info.bytes) && info.bytes>0 ? info : null;
+}
+export async function installTinyAsrPackage(state, file, confirmed, replace=false, req=upload){
+  const info=tinyAsrSetup(state);
+  if(!info || info.maintenance_busy || isAmbientActive(state) || confirmed!==true || !file || file.size!==info.bytes || (info.state!=="package_missing" && replace!==true)) throw new Error("Выберите точный пакет TinyASR и отдельно подтвердите установку при выключенном фоне.");
+  const result=await req("POST","/api/ambient/tinyasr/package",file,{contentType:"application/vnd.jarvis.tinyasr-v1",extraHeaders:{"X-Jarvis-Tinyasr-Package":replace===true?"replace-v1":"install-v1"}});
+  if(result?.ok!==true || result.capability?.tinyasr?.state!=="selftest_required" || result.ambient?.grant_active===true) throw new Error("Ядро не подтвердило установку без запуска фона.");
+  return result;
+}
+export async function testTinyAsrPackage(state,confirmed,req=api){
+  const info=tinyAsrSetup(state);
+  if(!info || info.state==="package_missing" || info.maintenance_busy || isAmbientActive(state) || confirmed!==true) throw new Error("Подтвердите проверку на встроенной синтетической фразе при выключенном фоне.");
+  const result=await req("POST","/api/ambient/tinyasr/selftest",{confirm_offline_test:true});
+  if(result?.ok!==true || typeof result.test?.pass!=="boolean" || result.ambient?.grant_active===true || result.test.pass!==(result.capability?.tinyasr?.state==="ready")) throw new Error("Ядро не подтвердило результат офлайн-проверки.");
+  return result;
+}
+
+export function localTtsSetup(state) {
+  const info=state?.capabilities?.ambient?.tts;
+  return hasAmbientContract(state) && typeof info?.package === "string" && ["package_missing","selftest_required","ready"].includes(info.state) && Number.isInteger(info.bytes) && info.bytes>0 ? info : null;
+}
+export async function installLocalTtsPackage(state, file, confirmed, replace=false, req=upload){
+  const info=localTtsSetup(state);
+  if(!info || info.maintenance_busy || isAmbientActive(state) || confirmed!==true || !file || file.size!==info.bytes || (info.state!=="package_missing" && replace!==true)) throw new Error("Выберите точный пакет локального голоса и отдельно подтвердите установку при выключенном фоне.");
+  const result=await req("POST","/api/ambient/tts/package",file,{contentType:"application/vnd.jarvis.ambient-tts-v1",extraHeaders:{"X-Jarvis-Ambient-Tts-Package":replace===true?"replace-v1":"install-v1"}});
+  if(result?.ok!==true || result.capability?.tts?.state!=="selftest_required" || result.ambient?.grant_active===true) throw new Error("Ядро не подтвердило установку без запуска фона.");
+  return result;
+}
+export async function testLocalTtsPackage(state,confirmed,req=api){
+  const info=localTtsSetup(state);
+  if(!info || info.state==="package_missing" || info.maintenance_busy || isAmbientActive(state) || confirmed!==true) throw new Error("Подтвердите проверку на встроенном уведомлении без воспроизведения при выключенном фоне.");
+  const result=await req("POST","/api/ambient/tts/selftest",{confirm_offline_test:true});
+  if(result?.ok!==true || typeof result.test?.pass!=="boolean" || result.ambient?.grant_active===true || result.test.pass!==(result.capability?.tts?.state==="ready")) throw new Error("Ядро не подтвердило результат офлайн-проверки.");
   return result;
 }
 
@@ -159,11 +197,13 @@ export async function enableAmbient(state, input = {}, req = api) {
   if (!fields || Object.entries(fields).some(([key, value]) => input[key] !== value)) {
     throw new Error("Профиль или маршрут согласия изменился. Подтвердите согласие заново.");
   }
-  return req(
-    "POST",
-    "/api/ambient/enable",
-    { ttl_minutes: ttl, consent_ack: true, stt_provider: stt, ...fields, ...(isSilentPilot(state) ? { silent_pilot: true } : {}) }
-  );
+  const cap = state.capabilities.ambient;
+  if (input.audible === true && (cap.audible !== true || !(Array.isArray(cap.audible_routes) ? cap.audible_routes.includes(stt) : cap.audible_route === stt) || cap.audible_tts !== "local_espeak")) {
+    throw new Error("Участие вслух требует доступного локального распознавания и голоса.");
+  }
+  const mode = input.audible === true ? { silent_pilot: false, audible_tts: cap.audible_tts }
+    : isSilentPilot(state) ? { silent_pilot: true } : {};
+  return req("POST", "/api/ambient/enable", { ttl_minutes: ttl, consent_ack: true, stt_provider: stt, ...fields, ...mode });
 }
 
 export async function stopAmbient(state, req = api) {

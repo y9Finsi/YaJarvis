@@ -92,6 +92,8 @@ pub struct Open {
     pub music: Arc<crate::music::Music>,
     pub instructions: String,
     pub foreground_profile: Option<String>,
+    pub allow_voice_claims: bool,
+    pub wake_phrase: String,
     pub voice: String,
     pub model: String,
     pub language: String,
@@ -115,17 +117,46 @@ pub struct PluginVoice {
     cancelled: AtomicBool,
     interrupted: AtomicBool,
     first_audio: AtomicBool,
-    reply_audio_seen: AtomicBool,
+    scoped_bio_cut: AtomicBool,
+    reply: Mutex<ReplyActivity>,
     input_overflow: AtomicUsize,
     output_overflow: AtomicUsize,
     // Admission follows the actual foreground session's advertised capabilities.
     // Speaker events only report a safety downgrade to the room/ambient logic.
     advertised_tools: Mutex<HashSet<String>>,
+    voice_claims: Mutex<HashSet<String>>,
     foreground_profile: Option<String>,
+    wake_phrase: String,
+    tool_calls: Mutex<HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>>,
     room_audience: Mutex<crate::ambient_policy::Audience>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
+}
+
+#[derive(Default)]
+struct ReplyActivity {
+    // Both Bio and core advance this counter once per delivered turn_end.
+    generation: u64,
+    audio_seen: bool,
+    cut: bool,
+}
+
+impl ReplyActivity {
+    fn admit_audio(&mut self) -> Option<bool> {
+        if self.cut { return None; }
+        Some(!std::mem::replace(&mut self.audio_seen, true))
+    }
+
+    fn cut(&mut self, scoped: bool) -> Option<u64> {
+        if !std::mem::take(&mut self.audio_seen) { return None; }
+        self.cut = scoped;
+        Some(self.generation)
+    }
+
+    fn turn_end(&mut self) {
+        *self = Self { generation: self.generation.wrapping_add(1), ..Self::default() };
+    }
 }
 
 fn new_id() -> String {
@@ -154,11 +185,15 @@ impl PluginVoice {
             cancelled: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             first_audio: AtomicBool::new(false),
-            reply_audio_seen: AtomicBool::new(false),
+            scoped_bio_cut: AtomicBool::new(false),
+            reply: Mutex::default(),
             input_overflow: AtomicUsize::new(0),
             output_overflow: AtomicUsize::new(0),
             advertised_tools: Mutex::default(),
+            voice_claims: Mutex::default(),
             foreground_profile: o.foreground_profile.clone(),
+            wake_phrase: o.wake_phrase.clone(),
+            tool_calls: Mutex::default(),
             room_audience: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
@@ -171,6 +206,7 @@ impl PluginVoice {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.dialog.request_close();
         self.wake.notify_one();
     }
 
@@ -213,8 +249,15 @@ impl PluginVoice {
         });
         // The built-in Bio integration keys optional persona preferences on
         // this ID. Unselected/third-party sessions must not receive it.
-        if self.plugin == "gemini-live-bio" && let Some(profile) = &self.foreground_profile {
-            args["profile"] = json!(profile);
+        if o.allow_voice_claims {
+            args["voice_claims"] = json!(true);
+        }
+        if self.confirms_barge_in_before_cloud() {
+            args["barge_in_owner"] = json!("core");
+            if let Some(profile) = &self.foreground_profile {
+                args["profile"] = json!(profile);
+                args["wake_phrase"] = json!(self.wake_phrase);
+            }
         }
         let open = n.request("realtime.open", args, OPEN_TIMEOUT);
         let res = tokio::select! {
@@ -222,6 +265,11 @@ impl PluginVoice {
             _ = self.wake.notified() => Err("разговор отменён".into()),
         };
         let res = res.map(|reply| {
+            self.scoped_bio_cut.store(self.confirms_barge_in_before_cloud()
+                && reply["barge_in_owner"].as_str() == Some("core"), Ordering::Release);
+            if o.allow_voice_claims && self.tools.host.supports_realtime_voice_claim(&self.plugin) {
+                *self.voice_claims.lock().unwrap() = declared_voice_claims(&reply["voice_claims"]);
+            }
             if let Some(rate) = reply["rate"].as_u64().filter(|r| (8000..=48000).contains(r)) {
                 self.rate.store(rate as usize, Ordering::Relaxed);
             }
@@ -320,7 +368,18 @@ pub fn on_event(plugin: &str, p: Value) {
     let text = p["value"].as_str().unwrap_or("");
     match kind {
         "speech_started" => {
-            s.reply_audio_seen.store(false, Ordering::Release);
+            let scoped = s.scoped_bio_cut.load(Ordering::Acquire);
+            let fresh_cut = s.reply.lock().unwrap().cut(scoped).is_some();
+            if scoped && !fresh_cut {
+                // Core already cut this generation, or no audio from it arrived.
+                // Do not turn the cloud acknowledgement into a second player cut.
+                return;
+            }
+            if fresh_cut {
+                s.dialog.interrupt_tools();
+            } else if s.dialog.delegations() > 0 && s.dialog.user_finalized() {
+                s.dialog.interrupt_tools();
+            }
             s.dialog.confirmed_speech(Instant::now());
             if s.first_audio.load(Ordering::Acquire) {
                 s.interrupted.store(true, Ordering::Release);
@@ -335,19 +394,32 @@ pub fn on_event(plugin: &str, p: Value) {
         }
         "bot" => s.dialog.on_bot(text),
         "audio" => {
+            let mut reply = s.reply.lock().unwrap();
+            let Some(first) = reply.admit_audio() else { return };
             s.first_audio.store(true, Ordering::Release);
-            if !s.reply_audio_seen.swap(true, Ordering::AcqRel) {
+            if first {
                 s.dialog.heard_voice();
             }
             s.audio(text);
         }
         "turn_end" => {
             s.dialog.provider_turn_complete();
-            s.reply_audio_seen.store(false, Ordering::Release);
+            s.reply.lock().unwrap().turn_end();
         }
         "heard" => s.dialog.heard_voice(),
         "model" => s.dialog.set_model(text),
-        "working" => {
+        "tool_cancel" => {
+            if let Some(id) = tool_call_id(&p["value"]) {
+                let mut calls = s.tool_calls.lock().unwrap();
+                if let Some(slot) = calls.get_mut(id) {
+                    if let Some(cancel) = slot.take() { let _ = cancel.send(()); }
+                } else if calls.len() < 1024 {
+                    calls.insert(id.to_owned(), None);
+                }
+            }
+        }
+        // Bio 0.1.4 sent a second pair of waiting events around the same RPC.
+        "working" if plugin != "gemini-live-bio" => {
             let delta = p["value"].as_i64().unwrap_or(0) as i32;
             if delta > 0 {
                 s.dialog.note_tool_call();
@@ -384,11 +456,15 @@ pub fn on_event(plugin: &str, p: Value) {
     }
 }
 
-/// `realtime.tool {id, name, arguments}`: выполнить инструмент Джарвиса. Ответ: `{result}`.
+fn tool_call_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
+}
+
+/// RPC call IDs are optional for older Realtime plugins.
 pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let s = session(plugin, &p).ok_or("Разговор уже закрыт")?;
-    let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?.to_string();
-    if !s.advertised_tools.lock().unwrap().contains(&name) || !s.tools.host.supports_realtime(plugin) {
+    let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?;
+    if !s.advertised_tools.lock().unwrap().contains(name) || !s.tools.host.supports_realtime(plugin) {
         return Err("Инструмент недоступен в этом разговоре".into());
     }
     let arguments = match &p["arguments"] {
@@ -396,16 +472,47 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         Value::Null => "{}".into(),
         other => other.to_string(),
     };
-    s.reply_audio_seen.store(false, Ordering::Release);
-    s.dialog.note_tool_call();
-    s.dialog.working(1);
-    let result = tokio::time::timeout(
-        Duration::from_secs(15),
-        s.tools.call_realtime(plugin, s.foreground_profile.as_deref(), &name, &arguments, &s.music),
-    )
-    .await
-    .unwrap_or_else(|_| Err("Инструмент не ответил вовремя".into()));
-    s.dialog.working(-1);
+    let call_id = tool_call_id(&p["call_id"]);
+    let mut cancelled_call = if let Some(id) = call_id {
+        let mut calls = s.tool_calls.lock().unwrap();
+        if calls.len() >= 1024 || calls.contains_key(id) {
+            return Err("Повторный или отменённый вызов инструмента".into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        calls.insert(id.to_owned(), Some(tx));
+        Some(rx)
+    } else {
+        None
+    };
+    if plugin == "gemini-live-bio" {
+        if name != "play_music" { s.dialog.mark_acted(); }
+    } else {
+        s.dialog.note_tool_call();
+    }
+    let mut cancelled_turn = s.dialog.watch_tools();
+    if s.dialog.stop_requested() || s.dialog.close_requested() {
+        return Err("Разговор уже закрыт".into());
+    }
+    let pending = (name != "play_music").then(|| s.dialog.pending_tool());
+    let result = tokio::select! {
+        biased;
+        _ = cancelled_turn.changed() => Err("Реплика завершена".into()),
+        _ = async {
+            match &mut cancelled_call {
+                Some(cancelled) => { let _ = cancelled.await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => Err("Вызов инструмента отменён".into()),
+        result = tokio::time::timeout(
+            Duration::from_secs(15),
+            s.tools.call_realtime(plugin, s.foreground_profile.as_deref(), name, &arguments, &s.music,
+                Some((&s.dialog, &s.wake_phrase))),
+        ) => result.unwrap_or_else(|_| Err("Инструмент не ответил вовремя".into())),
+    };
+    if let Some(id) = call_id {
+        s.tool_calls.lock().unwrap().insert(id.to_owned(), None);
+    }
+    drop(pending);
     if s.cancelled.load(Ordering::SeqCst) || s.journal.is_private() {
         return Err("Разговор уже закрыт".into());
     }
@@ -414,7 +521,32 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     Ok(json!({"result": result}))
 }
 
+fn declared_voice_claims(value: &Value) -> HashSet<String> {
+    let Some(items) = value.as_array().filter(|v| v.len() <= 192) else { return HashSet::new() };
+    items.iter().filter_map(Value::as_str).filter(|s| s.len() <= 96 && s.split_whitespace().count() <= 8)
+        .map(crate::fastcmd::norm_text).filter(|s| !s.is_empty()).collect()
+}
+
+fn matches_voice_claim(claims: &HashSet<String>, raw: &str, command: &str) -> bool {
+    if claims.is_empty() || raw.len() > 512
+        || raw.chars().any(|c| matches!(c, '«' | '»' | '"' | '“' | '”' | '„' | '‘' | '’' | '\'' | '?' | '？')) { return false; }
+    let n = crate::fastcmd::norm_text(command);
+    let n = crate::fastcmd::strip_lead(n.strip_prefix("яндекс ").unwrap_or(&n));
+    let bare = n.strip_prefix("пожалуйста ").unwrap_or(&n);
+    claims.contains(bare.strip_suffix(" пожалуйста").unwrap_or(bare))
+}
+
 impl Session for PluginVoice {
+    fn advertises_tool(&self, name: &str) -> bool {
+        self.advertised_tools.lock().unwrap().contains(name)
+    }
+
+    fn claims_own_command(&self, raw: &str, command: &str) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.tools.host.supports_realtime_voice_claim(&self.plugin)
+            && matches_voice_claim(&self.voice_claims.lock().unwrap(), raw, command)
+    }
+
     fn confirms_barge_in_before_cloud(&self) -> bool {
         self.plugin == "gemini-live-bio"
     }
@@ -423,9 +555,17 @@ impl Session for PluginVoice {
             return;
         }
         if self.first_audio.load(Ordering::Acquire) {
+            let scoped = self.scoped_bio_cut.load(Ordering::Acquire);
+            let reply = self.reply.lock().unwrap().cut(scoped);
+            if reply.is_some() || self.dialog.delegations() > 0 {
+                self.dialog.interrupt_tools();
+            }
             self.interrupted.store(true, Ordering::Release);
+            // Buffered audio can outlive the completed cloud reply. It still
+            // needs a local cut, but must never trigger a cut of a later reply.
+            if scoped && reply.is_none() { return; }
             if let Some(n) = self.provider.lock().unwrap().clone() {
-                let p = json!({"id": self.id});
+                let p = if scoped { json!({"id": self.id, "reply": reply}) } else { json!({"id": self.id}) };
                 self.rt.spawn(async move {
                     let _ = n.request("realtime.interrupt", p, Duration::from_millis(500)).await;
                 });
@@ -471,5 +611,45 @@ impl Session for PluginVoice {
     }
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         self.last_failure.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn foreground_claims_are_bounded_exact_and_preserve_meta_questions() {
+        let claims = declared_voice_claims(&json!(["настройка провайдера", "выключи юмор", "включи голос на Kore"]));
+        assert_eq!(claims.len(), 3);
+        assert!(matches_voice_claim(&claims, "Джарвис, выключи юмор!", "джарвис выключи юмор"));
+        assert!(matches_voice_claim(&claims, "Включи голос на Kore, пожалуйста", "включи голос на Kore пожалуйста"));
+        assert!(!matches_voice_claim(&claims, "Выключи юмор?", "выключи юмор"));
+        assert!(!matches_voice_claim(&claims, "«выключи юмор»", "выключи юмор"));
+        assert!(!matches_voice_claim(&claims, "включи голос на колонке", "включи голос на колонке"));
+        assert!(declared_voice_claims(&json!(vec!["synthetic command"; 193])).is_empty());
+    }
+
+    #[test]
+    fn bio_cut_drops_late_pcm_and_duplicate_acknowledgements_only_for_that_reply() {
+        let mut reply = ReplyActivity::default();
+        assert_eq!(reply.cut(true), None, "no reply before audio");
+        assert_eq!(reply.admit_audio(), Some(true));
+        assert_eq!(reply.admit_audio(), Some(false));
+        assert_eq!(reply.cut(true), Some(0), "real user cut");
+        assert_eq!(reply.admit_audio(), None, "late audio after local cut");
+        assert_eq!(reply.cut(true), None, "cloud duplicate of the same cut");
+        reply.turn_end();
+        assert_eq!(reply.cut(true), None, "completed generation has no active reply");
+        assert_eq!(reply.admit_audio(), Some(true));
+        assert_eq!(reply.cut(true), Some(1), "server can still cut the next active reply");
+    }
+
+    #[test]
+    fn non_bio_plugins_can_send_pcm_after_an_unscoped_cut() {
+        let mut reply = ReplyActivity::default();
+        assert_eq!(reply.admit_audio(), Some(true));
+        assert_eq!(reply.cut(false), Some(0));
+        assert_eq!(reply.admit_audio(), Some(true));
     }
 }

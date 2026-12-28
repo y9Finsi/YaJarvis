@@ -1595,12 +1595,41 @@ impl Host {
         }
     }
 
-    /// One designated, running weather plugin; no command broadcast or model fallback.
+    /// Legacy weather package has an approved lookup tool independent of its
+    /// fast-command toggle. A lookup error is not a forecast or a live source.
     pub async fn briefing_weather(&self) -> Option<String> {
-        let rt = self.inner.lock().unwrap().plugins.get("weather")
-            .and_then(Self::scenario_target).cloned()?;
-        rt.command("погода на сегодня").await
-            .map(|s| clip(s.trim(), 400)).filter(|s| !s.is_empty())
+        let (rt, _) = self.realtime_skill("", "weather", "get_weather")?;
+        let value = rt.call_tool_value("get_weather", json!({"day":"today"}),
+            json!({"caller":"scenario"}), Duration::from_secs(3)).await?.ok()?;
+        value.as_str().map(|s| clip(s.trim(), 400)).filter(|s| !s.is_empty())
+    }
+
+    /// Optional public, read-only source chosen from installed plugin metadata.
+    /// A declaration alone does not grant use: the owner's setting and runtime
+    /// must both be active. More than one match is intentionally ambiguous.
+    pub(crate) async fn public_briefing_source(&self, source: &str) -> Option<crate::home::scenarios::BriefingLine> {
+        if source.is_empty() || source.len() > 32 || !source.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            return None;
+        }
+        let cap = format!("briefing_source:{source}");
+        let runtime = {
+            let g = self.inner.lock().unwrap();
+            let mut matching = g.plugins.iter().filter_map(|(id, p)| {
+                let state = g.state.get(id)?;
+                (state.enabled && !state.removed && state.settings.get("briefing_public_enabled").and_then(Value::as_bool) == Some(true)
+                    && p.manifest.api == 2 && p.manifest.kind == "rust" && p.manifest.provides(&cap)
+                    && p.manifest.settings.iter().any(|s| s.key == "briefing_public_enabled" && s.kind == "bool"))
+                    .then(|| p.rt.as_ref().filter(|rt| rt.running()).cloned()).flatten()
+            });
+            let unique = matching.next()?;
+            if matching.next().is_some() { return None; }
+            unique
+        };
+        let timeout = Duration::from_secs(3);
+        let value = tokio::time::timeout(timeout, runtime.request("briefing.section", json!({
+            "source":source, "scope":"public", "max_chars":160,
+        }), timeout)).await.ok()?.ok()?;
+        crate::home::scenarios::BriefingLine::from_public_provider(value)
     }
 
     pub fn wake_training(&self) -> bool {
@@ -1660,6 +1689,13 @@ impl Host {
         self.realtime_provider(id).is_ok()
     }
 
+    pub(crate) fn supports_realtime_voice_claim(&self, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.state.get(id).is_none_or(|s| s.enabled && !s.removed)
+            && g.plugins.get(id).is_some_and(|p| p.manifest.api == 2 && p.manifest.provides("realtime")
+                && p.manifest.provides("realtime_voice_claim") && p.rt.as_ref().is_some_and(Runtime::running))
+    }
+
     /// Штатные навыки разрешаются по паре плагин/метод. Схему берём у
     /// работающего обработчика, а не у одноимённого инструмента соседнего плагина.
     pub(crate) fn realtime_skill(&self, realtime_id: &str, id: &str, name: &str) -> Option<(Runtime, Value)> {
@@ -1714,6 +1750,16 @@ impl Host {
         let installed = self.inner.lock().unwrap();
         installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_tts))
             .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+    }
+
+    /// Includes disabled providers so an explicit request cannot silently
+    /// fall back to a different source after the selected one stops.
+    pub(crate) fn music_source_names(&self) -> Vec<(String, String)> {
+        let installed = self.inner.lock().unwrap();
+        installed.plugins.values().filter(|p| {
+            p.manifest.provides("music") || p.manifest.provides("youtube")
+                || p.rt.as_ref().is_some_and(|rt| rt.supports_music(&p.manifest))
+        }).map(|p| (p.manifest.id.clone(), p.manifest.name.clone())).collect()
     }
 
     /// Запущенные музыкальные провайдеры (с `provides: ["music"]` или `["youtube"]`).
@@ -1907,11 +1953,19 @@ impl Host {
         skip_id: Option<&str>,
         speaker: Option<&crate::bio::SpeakerMatch>,
     ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
+        self.command_outcome_detail_filtered(text, speaker, |id| skip_id != Some(id)).await
+    }
+
+    pub(crate) async fn command_outcome_detail_filtered(
+        &self, text: &str, speaker: Option<&crate::bio::SpeakerMatch>,
+        available: impl Fn(&str) -> bool,
+    ) -> (CommandOutcome, Option<(String, Option<Value>)>) {
         let running: Vec<(String, Runtime)> = {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone().map(|rt| (id.clone(), rt))).flatten())
+                .filter(|(id, _)| available(id))
+                .filter_map(|(id, p)| p.rt.clone().map(|rt| (id.clone(), rt)))
                 .collect()
         };
         let mut passthrough = false;
@@ -2296,6 +2350,43 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn briefing_source_needs_enabled_unique_opted_in_plugin_and_public_typed_result() {
+        let host = Host::new(std::env::temp_dir(), Hooks::default());
+        let p = |id: &str| Manifest { id:id.into(), kind:"rust".into(), api:2,
+            provides:vec!["briefing_source:news".into()], settings:vec![Setting {
+                key:"briefing_public_enabled".into(), kind:"bool".into(), ..Default::default()
+            }], ..Default::default() };
+        let mut calls = host.add_process_fixture(p("custom-neutral-news"), vec![], json!({
+            "visibility":"public", "section":"changes", "text":"Обновлена публичная сводка."
+        }));
+        host.inner.lock().unwrap().state.insert("custom-neutral-news".into(), PluginState::default());
+        assert!(host.public_briefing_source("news").await.is_none());
+        assert!(calls.try_recv().is_err());
+        host.inner.lock().unwrap().state.get_mut("custom-neutral-news").unwrap().settings
+            .insert("briefing_public_enabled".into(), json!(true));
+        assert!(host.public_briefing_source("mac").await.is_none());
+        let line = host.public_briefing_source("news").await.unwrap();
+        let (method, args) = calls.try_recv().unwrap();
+        assert_eq!(method, "briefing.section");
+        assert_eq!(args, json!({"source":"news","scope":"public","max_chars":160}));
+        let mut report = crate::home::scenarios::BriefingReport::default();
+        line.append(&mut report);
+        assert_eq!(report.changes, ["Обновлена публичная сводка."]);
+        let mut second = host.add_process_fixture(p("second-neutral-news"), vec![], json!({
+            "visibility":"owner_only", "section":"changes", "text":"PRIVATE"
+        }));
+        let mut other = PluginState::default();
+        other.settings.insert("briefing_public_enabled".into(), json!(true));
+        host.inner.lock().unwrap().state.insert("second-neutral-news".into(), other);
+        assert!(host.public_briefing_source("news").await.is_none(), "do not guess a provider");
+        assert!(second.try_recv().is_err());
+        host.inner.lock().unwrap().state.get_mut("custom-neutral-news").unwrap().enabled = false;
+        assert!(host.public_briefing_source("news").await.is_none(), "cannot render private result");
+        assert_eq!(second.try_recv().unwrap().0, "briefing.section");
+        host.stop_all().await;
+    }
+
     #[test]
     fn empty_lua_lists_do_not_break_tool_schemas() {
         let mut schema = json!({"type":"object","required":{},"properties":{

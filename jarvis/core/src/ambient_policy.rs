@@ -773,6 +773,14 @@ impl FactStore {
             })
     }
 
+    /// Revalidate the exact public line just before and during actual speech.
+    /// This does not look at the first three records or the post-charge limit.
+    pub(crate) fn public_line_current(&self, id: &str, topic: &str, line: &str,
+        profile: &str, now: u64) -> bool {
+        self.eligible_facts(profile, PILOT_AUDIENCE, now, 0).any(|fact|
+            fact.id == id && fact.topic == topic && fact.line == line)
+    }
+
     /// Select visible metadata only. For the pilot's actual request use the
     /// contextual version below; this is also used by the policy's baseline fixtures.
     pub fn select_candidates(
@@ -1217,6 +1225,8 @@ pub(crate) struct AmbientConsentScope {
 pub struct AmbientStatusSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) consent_scope: Option<AmbientConsentScope>,
+    #[serde(default)]
+    pub audible: bool,
     pub enabled: bool,
     pub state: AmbientState,
     pub pause_reason: PauseReason,
@@ -1785,6 +1795,7 @@ impl AmbientPolicy {
         };
         AmbientStatusSnapshot {
             consent_scope: None,
+            audible: false,
             enabled: self.grant.enabled && !gate.should_disable_ambient,
             state,
             pause_reason: gate.pause_reason,
@@ -2692,6 +2703,7 @@ mod tests {
         let snap = serde_json::to_value(p.status_snapshot(NOW)).unwrap();
         let obj = snap.as_object().unwrap();
         for key in [
+            "audible",
             "enabled",
             "state",
             "pause_reason",
@@ -2703,7 +2715,8 @@ mod tests {
         ] {
             assert!(obj.contains_key(key), "missing key {key}");
         }
-        assert_eq!(obj.len(), 8);
+        assert_eq!(obj.len(), 9);
+        assert_eq!(snap["audible"], false);
         assert!(!snap.to_string().contains("врачу"));
         assert!(!snap.to_string().contains("велосипеда"));
 

@@ -138,6 +138,17 @@ export async function readJournal(signal) {
       changed = true;
     }
   }
+  if (typeof data.commitments_panel_allowed === "boolean" && data.commitments_panel_allowed !== S.commitments_panel_allowed) {
+    S.commitments_panel_allowed = data.commitments_panel_allowed;
+    changed = true;
+  }
+  const commitmentCap = data.commitments_capability;
+  if (S.capabilities?.commitments?.version === "1.0" && commitmentCap?.version === "1.0" &&
+      typeof commitmentCap.available === "boolean" &&
+      JSON.stringify(commitmentCap) !== JSON.stringify(S.capabilities.commitments)) {
+    S.capabilities = { ...S.capabilities, commitments: commitmentCap };
+    changed = true;
+  }
   if (changed) speaker.set({ ...S });
   return true;
 }

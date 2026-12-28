@@ -270,3 +270,63 @@ test("waiting for eligible context is a neutral paused state with a revocable gr
   await stopAmbient(state, recorder.fn);
   assert.deepEqual(recorder.calls, [{ method: "POST", url: "/api/ambient/stop", body: { revoke_grant: true } }]);
 });
+
+
+test("audible opt-in refuses LAN, missing voice, or stale scope, and explicitly sends local voice mode", async () => {
+  const scope = {profile:"owner",engine:"live",route_generation:9,audience_generation:3};
+  const capability = {available:true,version:"1.0",audible:true,audible_route:"local_rnnt",audible_tts:"local_espeak",
+    scope_bound_consent:true,mode:"silent_pilot",consent_scope:scope,stt_providers:[
+      {id:"local_rnnt",destination:"on-device"},{id:"vosk_lan",destination:"LAN"}]};
+  const state = {active:"owner",profiles:[{id:"owner",engine:"live"}],ambient:{consent_scope:scope},capabilities:{ambient:capability}};
+  const rec=makeRecorder();
+  const fields={expected_profile:"owner",expected_engine:"live",route_generation:9,audience_generation:3,expected_stt_destination:"on-device"};
+  const base={ttl_minutes:15,consent_ack:true,audible:true,stt_provider:"local_rnnt",...fields};
+  await assert.rejects(() => enableAmbient(state,{...base,stt_provider:"vosk_lan",expected_stt_destination:"LAN"},rec.fn));
+  await assert.rejects(() => enableAmbient({...state,capabilities:{ambient:{...capability,audible:false}}},base,rec.fn));
+  await assert.rejects(() => enableAmbient(state,{...base,audience_generation:4},rec.fn));
+  assert.equal(rec.calls.length,0);
+  await enableAmbient(state,base,rec.fn);
+  assert.deepEqual(rec.calls[0].body,{ttl_minutes:15,consent_ack:true,stt_provider:"local_rnnt",...fields,silent_pilot:false,audible_tts:"local_espeak"});
+});
+
+test("TinyASR setup requires explicit offline confirmation, exact bytes and no active ambient grant",async()=>{
+  const {tinyAsrSetup,installTinyAsrPackage,testTinyAsrPackage}=await import("./ambientApi.js");
+  const info={package:"tinyasr-v10-ru-20261227",bytes:9,state:"package_missing"};
+  const base={capabilities:{ambient:{version:"1.0",tinyasr:info}},ambient:{grant_active:false}};
+  assert.equal(tinyAsrSetup(base),info);
+  const uploadCalls=[];let upload=async(...args)=>{uploadCalls.push(args);return {ok:true,capability:{tinyasr:{state:"selftest_required"}},ambient:{grant_active:false}};};
+  await assert.rejects(()=>installTinyAsrPackage(base,{size:9},false,false,upload));
+  await assert.rejects(()=>installTinyAsrPackage(base,{size:8},true,false,upload));
+  await assert.rejects(()=>installTinyAsrPackage({...base,ambient:{grant_active:true}},{size:9},true,false,upload));
+  await installTinyAsrPackage(base,{size:9},true,false,upload);assert.equal(uploadCalls[0][3].extraHeaders["X-Jarvis-Tinyasr-Package"],"install-v1");
+  const installed={...base,capabilities:{ambient:{version:"1.0",tinyasr:{...info,state:"selftest_required"}}}};
+  await assert.rejects(()=>installTinyAsrPackage(installed,{size:9},true,false,upload));
+  const rec=makeRecorder({ok:true,test:{pass:false},capability:{tinyasr:{state:"selftest_required"}},ambient:{grant_active:false}});
+  await assert.rejects(()=>testTinyAsrPackage(installed,false,rec.fn));await assert.rejects(()=>testTinyAsrPackage(base,true,rec.fn));
+  await testTinyAsrPackage(installed,true,rec.fn);assert.deepEqual(rec.calls[0].body,{confirm_offline_test:true});
+});
+
+test("TinyASR audible route remains explicit and cannot substitute for LAN", async()=>{
+  const state={active:"p1",profiles:[{id:"p1",engine:"test"}],capabilities:{ambient:{version:"1.0",available:true,mode:"silent_pilot",scope_bound_consent:true,consent_scope:{profile:"p1",engine:"test",route_generation:1,audience_generation:2},audible:true,audible_tts:"local_espeak",audible_route:"local_rnnt",audible_routes:["local_rnnt","local_tinyasr"],stt_providers:[{id:"local_rnnt",destination:"on-device"},{id:"local_tinyasr",destination:"on-device-pinned"},{id:"vosk_lan",destination:"LAN"}]}}};
+  const rec=makeRecorder();const fields={expected_profile:"p1",expected_engine:"test",route_generation:1,audience_generation:2};
+  await enableAmbient(state,{ttl_minutes:15,consent_ack:true,audible:true,stt_provider:"local_tinyasr",...fields,expected_stt_destination:"on-device-pinned"},rec.fn);
+  assert.equal(rec.calls[0].body.stt_provider,"local_tinyasr");assert.equal(rec.calls[0].body.audible_tts,"local_espeak");
+  await assert.rejects(()=>enableAmbient(state,{ttl_minutes:15,consent_ack:true,audible:true,stt_provider:"vosk_lan",...fields,expected_stt_destination:"LAN"},rec.fn));
+});
+
+test("local TTS setup requires explicit offline confirmation, exact bytes and no active ambient grant",async()=>{
+  const {localTtsSetup,installLocalTtsPackage,testLocalTtsPackage}=await import("./ambientApi.js");
+  const info={package:"tts-v10-ru-20261227",bytes:9,state:"package_missing"};
+  const base={capabilities:{ambient:{version:"1.0",tts:info}},ambient:{grant_active:false}};
+  assert.equal(localTtsSetup(base),info);
+  const uploadCalls=[];let upload=async(...args)=>{uploadCalls.push(args);return {ok:true,capability:{tts:{state:"selftest_required"}},ambient:{grant_active:false}};};
+  await assert.rejects(()=>installLocalTtsPackage(base,{size:9},false,false,upload));
+  await assert.rejects(()=>installLocalTtsPackage(base,{size:8},true,false,upload));
+  await assert.rejects(()=>installLocalTtsPackage({...base,ambient:{grant_active:true}},{size:9},true,false,upload));
+  await installLocalTtsPackage(base,{size:9},true,false,upload);assert.equal(uploadCalls[0][3].extraHeaders["X-Jarvis-Ambient-Tts-Package"],"install-v1");
+  const installed={...base,capabilities:{ambient:{version:"1.0",tts:{...info,state:"selftest_required"}}}};
+  await assert.rejects(()=>installLocalTtsPackage(installed,{size:9},true,false,upload));
+  const rec=makeRecorder({ok:true,test:{pass:false},capability:{tts:{state:"selftest_required"}},ambient:{grant_active:false}});
+  await assert.rejects(()=>testLocalTtsPackage(installed,false,rec.fn));await assert.rejects(()=>testLocalTtsPackage(base,true,rec.fn));
+  await testLocalTtsPackage(installed,true,rec.fn);assert.deepEqual(rec.calls[0].body,{confirm_offline_test:true});
+});

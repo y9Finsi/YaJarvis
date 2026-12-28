@@ -26,6 +26,8 @@
     saveAmbientFact,
     saveVoskLanEndpoint,
     sendAmbientFeedback,
+    tinyAsrSetup, installTinyAsrPackage, testTinyAsrPackage,
+    localTtsSetup, installLocalTtsPackage, testLocalTtsPackage,
   } from "./ambientApi.js";
 
   const dayMs = 86_400_000;
@@ -36,6 +38,17 @@
   let supported = $derived(hasAmbientCapability(state));
   let ambient = $derived(state?.ambient);
   let silentPilot = $derived(isSilentPilot(state));
+  let audibleAvailable = $derived(ambientCap?.audible === true);
+  let audibleBlockers = $derived(Array.isArray(ambientCap?.audible_blockers)
+    ? ambientCap.audible_blockers.filter((reason) =>
+      ["local_tts_unavailable", "local_stt_unavailable", "local_decision_unavailable"].includes(reason))
+    : []);
+  const audibleReason = {
+    local_stt_unavailable: "Проверенный локальный распознаватель RNNT/TinyASR не доступен на этой колонке.",
+    local_tts_unavailable: "Локальный русский голос ещё не установлен или не прошёл офлайн-проверку.",
+    local_decision_unavailable: "Локальный выбор реплик в Jarvis Brain Ext выключен или недоступен.",
+  };
+  let audibleRequested = $state(false);
   let running = $derived(isAmbientActive(state));
   let focused = $derived(state?.manual_focus?.active === true);
   let sttOptions = $derived(ambientSttOptions(state));
@@ -55,6 +68,46 @@
   let selectedStt = $state("");
   let sttRoute = $derived(sttOptions.find((p) => p.id === selectedStt));
   let busy = $state(false);
+  let tiny = $derived(tinyAsrSetup(state));
+  let tinyFile = $state(null);
+  let tinyConfirm = $state(false);
+  let tinyResult = $state(null);
+  async function tinyInstall() {
+    if (busy || running || !tinyConfirm || !tinyFile) return;
+    busy=true;consentAck=false;selectedStt="";tinyResult=null;
+    try {const result=await installTinyAsrPackage(state,tinyFile,true,tiny?.state!=="package_missing");
+      if(!acceptAmbientSetupState(result)) throw new Error("Не удалось обновить состояние панели.");
+      tinyFile=null;toast("TinyASR установлен. Фон не включён; сначала офлайн-проверка.");}
+    catch(e){toast(e.message,true);}finally{tinyConfirm=false;busy=false;}
+  }
+  async function tinyTest() {
+    if (busy || running || !tinyConfirm) return;
+    busy=true;consentAck=false;selectedStt="";tinyResult=null;
+    try {const result=await testTinyAsrPackage(state,true);if(!acceptAmbientSetupState(result)) throw new Error("Не удалось обновить состояние панели.");
+      tinyResult=result.test;toast(result.test.pass?"Офлайн-проверка пройдена. Фон остаётся выключенным.":"TinyASR не прошёл пределы времени или памяти.",!result.test.pass);}
+    catch(e){toast(e.message,true);}finally{tinyConfirm=false;busy=false;}
+  }
+
+  let tts = $derived(localTtsSetup(state));
+  let ttsFile = $state(null);
+  let ttsConfirm = $state(false);
+  let ttsResult = $state(null);
+  async function ttsInstall() {
+    if (busy || running || !ttsConfirm || !ttsFile) return;
+    busy=true;consentAck=false;selectedStt="";ttsResult=null;
+    try {const result=await installLocalTtsPackage(state,ttsFile,true,tts?.state!=="package_missing");
+      if(!acceptAmbientSetupState(result)) throw new Error("Не удалось обновить состояние панели.");
+      ttsFile=null;toast("Локальный голос установлен. Фон не включён; сначала офлайн-проверка.");}
+    catch(e){toast(e.message,true);}finally{ttsConfirm=false;busy=false;}
+  }
+  async function ttsTest() {
+    if (busy || running || !ttsConfirm) return;
+    busy=true;consentAck=false;selectedStt="";ttsResult=null;
+    try {const result=await testLocalTtsPackage(state,true);if(!acceptAmbientSetupState(result)) throw new Error("Не удалось обновить состояние панели.");
+      ttsResult=result.test;toast(result.test.pass?"Офлайн-проверка пройдена. Фон остаётся выключенным.":"Локальный голос не прошёл офлайн-проверку.",!result.test.pass);}
+    catch(e){toast(e.message,true);}finally{ttsConfirm=false;busy=false;}
+  }
+
   let voskSetup = $derived(hasVoskLanSetup(state));
   let savedVoskEndpoint = $derived(state?.capabilities?.ambient?.vosk_lan_endpoint || "");
   let draftVoskEndpoint = $state(null);
@@ -86,7 +139,10 @@
   });
 
   let consentRouteFingerprint;
-  let consentScope = $derived(ambientConsentScope(state, sttRoute, savedVoskEndpoint, focused));
+  let baseConsentScope = $derived(ambientConsentScope(state, sttRoute, savedVoskEndpoint, focused));
+  let canSelectAudible = $derived(audibleAvailable && (Array.isArray(ambientCap?.audible_routes) ? ambientCap.audible_routes.includes(selectedStt) : ambientCap?.audible_route === selectedStt));
+  let consentScope = $derived(baseConsentScope && `${baseConsentScope}|${audibleRequested ? "audible" : "quiet"}`);
+  $effect(() => { if (!canSelectAudible && audibleRequested) audibleRequested = false; });
   let acknowledgedConsentScope = $state("");
   let consentFields = $derived(ambientConsentFields(state, sttRoute));
   let hasCurrentConsent = $derived(!!consentScope && consentAck && acknowledgedConsentScope === consentScope);
@@ -171,10 +227,11 @@
         ttl_minutes: ttlMinutes,
         consent_ack: hasCurrentConsent,
         stt_provider: selectedStt,
+        audible: audibleRequested,
         ...consentFields,
       });
       await reload();
-      if (isAmbientActive($speaker)) toast("Разрешение на фоновое участие выдано");
+      if (isAmbientActive($speaker)) toast($speaker.ambient?.audible ? "Разрешено временное участие вслух" : "Разрешена временная тихая проверка");
       else toast("Ядро не подтвердило включение фона", true);
     } catch (error) {
       toast(error.message, true);
@@ -251,6 +308,49 @@
     </span>
   </div>
 
+  {#if ambientContract && ambientCap.mode === "silent_pilot" && !audibleAvailable}
+    <p class="q-muted">Участие вслух сейчас недоступно. Тихая проверка никогда не озвучивает реплики.</p>
+    {#each audibleBlockers as reason (reason)}
+      <p class="q-small">{audibleReason[reason]}</p>
+    {/each}
+    <p class="q-muted">Для фоновых голосовых уведомлений используйте «События без фонового микрофона» выше.</p>
+  {/if}
+
+  {#if tiny}
+    <div class="q-panel" aria-label="Локальное распознавание TinyASR">
+      <h3>TinyASR · русский язык</h3>
+      <p class="q-small">{tiny.state === "ready" ? "Офлайн-проверка пройдена" : tiny.state === "selftest_required" ? "Пакет установлен, ожидается офлайн-проверка" : "Пакет не установлен"}. Проверка распознаёт только встроенную синтетическую фразу, без микрофона и без отправки звука или текста.</p>
+      <label class="q-field-row">Пакет TinyASR ({Math.round(tiny.bytes / 1024 / 1024)} МиБ)
+        <input type="file" accept=".tinyasr" disabled={busy || running || tiny.maintenance_busy} onchange={(e)=>{tinyFile=e.currentTarget.files?.[0] || null;tinyConfirm=false;}} />
+      </label>
+      <label class="q-check"><input type="checkbox" bind:checked={tinyConfirm} disabled={busy || running || tiny.maintenance_busy} />
+        <span>Подтверждаю {tinyFile ? (tiny.state==="package_missing" ? "установку пакета" : "замену пакета с сохранением прежней копии") : "офлайн-проверку синтетической фразы"}. Фоновый режим не включается.</span></label>
+      <div class="q-section-actions">
+        {#if tinyFile}<button type="button" class="q-btn" disabled={busy || running || tiny.maintenance_busy || !tinyConfirm || tinyFile.size!==tiny.bytes} onclick={tinyInstall}>Установить пакет</button>
+        {:else if tiny.state!=="package_missing"}<button type="button" class="q-btn" disabled={busy || running || tiny.maintenance_busy || !tinyConfirm} onclick={tinyTest}>Проверить офлайн</button>{/if}
+      </div>
+      {#if tiny.memory_headroom === false}<p class="q-small">Сейчас недостаточно свободной оперативной памяти для TinyASR.</p>{/if}
+      {#if tinyResult || tiny.metrics}<p class="q-small" role="status">Проверка: {(tinyResult || tiny.metrics).wall_ms} мс; память: {(tinyResult || tiny.metrics).rss_kib ?? "—"} КиБ.</p>{/if}
+    </div>
+  {/if}
+  {#if tts}
+    <div class="q-panel" aria-label="Локальное распознавание eSpeak NG (русский)">
+      <h3>eSpeak NG (русский) · русский язык</h3>
+      <p class="q-small">{tts.state === "ready" ? "Офлайн-проверка пройдена" : tts.state === "selftest_required" ? "Пакет установлен, ожидается офлайн-проверка" : "Пакет не установлен"}. Проверка синтезирует только встроенное уведомление в оперативную память, без воспроизведения и без микрофона.</p>
+      <label class="q-field-row">Пакет eSpeak NG (русский) ({Math.round(tts.bytes / 1024 / 1024)} МиБ)
+        <input type="file" accept=".ttsasr" disabled={busy || running || tts.maintenance_busy} onchange={(e)=>{ttsFile=e.currentTarget.files?.[0] || null;ttsConfirm=false;}} />
+      </label>
+      <label class="q-check"><input type="checkbox" bind:checked={ttsConfirm} disabled={busy || running || tts.maintenance_busy} />
+        <span>Подтверждаю {ttsFile ? (tts.state==="package_missing" ? "установку пакета" : "замену пакета с сохранением прежней копии") : "офлайн-проверку синтеза без воспроизведения"}. Фоновый режим не включается.</span></label>
+      <div class="q-section-actions">
+        {#if ttsFile}<button type="button" class="q-btn" disabled={busy || running || tts.maintenance_busy || !ttsConfirm || ttsFile.size!==tts.bytes} onclick={ttsInstall}>Установить пакет</button>
+        {:else if tts.state!=="package_missing"}<button type="button" class="q-btn" disabled={busy || running || tts.maintenance_busy || !ttsConfirm} onclick={ttsTest}>Проверить офлайн</button>{/if}
+      </div>
+      {#if tts.memory_headroom === false}<p class="q-small">Сейчас недостаточно свободной оперативной памяти для eSpeak NG (русский).</p>{/if}
+      {#if ttsResult || tts.metrics}<p class="q-small" role="status">Проверка: {(ttsResult || tts.metrics).wall_ms} мс; образцы: {(ttsResult || tts.metrics).samples ?? "—"}, частота: {(ttsResult || tts.metrics).rate ?? "—"} Гц.</p>{/if}
+    </div>
+  {/if}
+
   {#if !supported}
     <div class="q-panel">
       <p class="q-muted">
@@ -260,6 +360,9 @@
           {capabilityReason(state, "ambient", "Фоновый режим пока не подключён.")}
         {/if}
       </p>
+      {#if ambientContract && ambientCap.local_decision_ready === false}
+        <p class="q-small">Для тихой проверки также нужен локальный выбор реплик. <a href="/plugins/jarvis-brain-ext">Настройки Jarvis Brain Ext</a></p>
+      {/if}
       {#if ambientContract && ambient?.error}
         <p class="q-small q-err-text" role="alert">{ambient.error}</p>
       {/if}
@@ -281,8 +384,10 @@
     </div>
   {:else}
     <div class="q-panel">
-      {#if silentPilot}
-        <p class="q-small">Проверка без озвучки: решение на колонке, распознавание — по выбранному STT-маршруту. Реплики не звучат.</p>
+      {#if ambient?.audible}
+        <p class="q-small" role="status">Участие вслух разрешено: новая речь обрабатывается локально, без записи. При новых участниках остановите режим и подтвердите согласие заново.</p>
+      {:else if silentPilot}
+        <p class="q-small">Тихая проверка не озвучивает реплики. Участие вслух требует отдельного согласия и обеих локальных моделей.</p>
       {/if}
       {#if ambientContract && ambient?.error}
         <p class="q-small q-err-text" role="alert">{ambient.error}</p>
@@ -317,10 +422,16 @@
           <input id="q-amb-ttl" class="q-input" type="number" min={AMBIENT_MIN_TTL_MINUTES} max={AMBIENT_MAX_TTL_MINUTES}
             bind:value={ttlMinutes} disabled={busy} oninput={() => { consentAck = false; }} />
         </div>
+        {#if canSelectAudible}
+          <label class="q-check">
+            <input type="checkbox" bind:checked={audibleRequested} disabled={busy} />
+            <span>Разрешить публичные комментарии вслух локальным голосом</span>
+          </label>
+        {/if}
         <label class="q-check">
           <input type="checkbox" bind:checked={consentAck} disabled={busy || !consentFields || voskChanged || voskInvalid || !!voskSetupError}
             onchange={(event) => { acknowledgedConsentScope = event.currentTarget.checked ? consentScope : ""; }} />
-          <span>Все присутствующие уведомлены и согласны на временное распознавание новой речи выбранным STT.</span>
+          <span>Все присутствующие уведомлены и согласны на временное распознавание новой речи выбранным STT{audibleRequested ? " и комментарии вслух" : ""}.</span>
         </label>
         {#if sttRoute && !consentFields}
           <p class="q-small">Не удалось подтвердить текущий профиль и маршрут согласия. Обновите состояние панели; фон пока включить нельзя.</p>
@@ -332,19 +443,20 @@
         <div class="q-section-actions">
           <button type="button" class="q-btn primary"
             disabled={busy || voskChanged || voskInvalid || !!voskSetupError || !hasCurrentConsent || !sttRoute || !Number.isInteger(ttlMinutes) || ttlMinutes < AMBIENT_MIN_TTL_MINUTES || ttlMinutes > AMBIENT_MAX_TTL_MINUTES}
-            onclick={handleEnable}>{silentPilot ? "Начать тихую проверку" : "Включить фон"}</button>
+            onclick={handleEnable}>{audibleRequested ? "Включить участие вслух" : "Начать тихую проверку"}</button>
         </div>
       {:else}
         <p class="q-muted">Нет доступного маршрута распознавания. Фон включить нельзя.</p>
       {/if}
       {#if ambient?.limits}
         <p class="q-muted">
-          Пауза: {ambient.limits.pause_trigger_ms ?? "—"} мс · комментариев: не более {ambient.limits.max_comments_per_hour ?? "—"}/ч · окно речи: {ambient.limits.window_seconds ?? "—"} с.
+          Пауза: {ambient.limits.pause_trigger_ms ?? "—"} мс · окно речи: {ambient.limits.window_seconds ?? "—"} с.
+          {#if !silentPilot} Не более {ambient.limits.max_comments_per_hour ?? "—"} комментариев в час.{/if}
         </p>
       {/if}
     </div>
 
-    {#if !silentPilot}
+    {#if !silentPilot || ambient?.audible}
     <div class="q-panel">
       <h3 class="q-section-title">Оценить комментарий</h3>
       <p class="q-muted">Оценка и время, без текста или аудио.</p>
@@ -357,7 +469,7 @@
 
     {/if}
 
-    {#if showFacts && profileId && !silentPilot}
+    {#if showFacts && profileId}
       <div class="q-panel">
         <div class="q-section-head">
           <h3 class="q-section-title">Одобренные формулировки памяти</h3>

@@ -14,6 +14,8 @@ use std::{
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
+    fn advertises_tool(&self, _name: &str) -> bool { false }
+    fn claims_own_command(&self, _raw: &str, _command: &str) -> bool { false }
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
     /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:
@@ -81,6 +83,8 @@ struct DState {
     user_finalized: bool,
     finalized_len: usize,
     tool_called_turn: i64,
+    interrupted_tool_turn: i64,
+    turn_actions: Vec<VoiceAction>,
     /// В разговоре уже что-то выполняли: повторять вопрос другому ассистенту нельзя.
     acted: bool,
     awaiting_tool_reply: bool,
@@ -102,6 +106,24 @@ pub struct UserTurnSnapshot {
     pub has_recent_input: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceAction {
+    Scenario,
+    Mac,
+    Commitment,
+    PlayMusic,
+    Transport(&'static str),
+    Volume,
+}
+
+pub(crate) struct PendingTool<'a>(&'a Dialog);
+
+impl Drop for PendingTool<'_> {
+    fn drop(&mut self) {
+        self.0.working(-1);
+    }
+}
+
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
     journal: Arc<Journal>,
@@ -112,6 +134,7 @@ pub struct Dialog {
     followups_blocked: AtomicBool,
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
+    tool_epoch: tokio::sync::watch::Sender<u64>,
     /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
     tape: std::sync::atomic::AtomicU64,
 }
@@ -138,6 +161,7 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            tool_epoch: tokio::sync::watch::channel(0).0,
             tape: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -162,6 +186,7 @@ impl Dialog {
 
     pub fn request_close(&self) {
         self.close_requested.store(true, Ordering::SeqCst);
+        self.cancel_tool_waits();
     }
 
     pub fn close_requested(&self) -> bool {
@@ -197,6 +222,7 @@ impl Dialog {
     /// Отметить, что разговор завершается голосовой командой «стоп».
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
+        self.cancel_tool_waits();
     }
 
     /// Было ли завершение запрошено командой «стоп».
@@ -268,14 +294,45 @@ impl Dialog {
         st.user_finalized = false;
         st.finalized_len = 0;
         st.tool_called_turn = 0;
+        st.turn_actions.clear();
         st.awaiting_tool_reply = false;
         st.tool_finished_at = None;
         st.local_schedule = false;
         st.schedule_calls.clear();
     }
 
-    /// Claim a timer command before touching storage. Both paths use this lock.
+    pub(crate) fn watch_tools(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tool_epoch.subscribe()
+    }
 
+    fn cancel_tool_waits(&self) {
+        self.tool_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub(crate) fn interrupt_tools(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.interrupted_tool_turn = st.turn;
+        self.cancel_tool_waits();
+    }
+
+    pub(crate) fn claim_voice_action(&self, turn: &UserTurnSnapshot, action: VoiceAction) -> bool {
+        let mut st = self.st.lock().unwrap();
+        if turn.turn_id == 0 || st.turn != turn.turn_id || st.interrupted_tool_turn == st.turn
+            || st.turn_user.trim() != turn.text || self.stop_requested() || self.close_requested()
+            || st.reading_saved_answer || st.turn_actions.contains(&action)
+            || !st.last_input.is_some_and(|at| at.elapsed() <= Duration::from_secs(15)) {
+            return false;
+        }
+        st.turn_actions.push(action);
+        st.acted = true;
+        true
+    }
+
+    pub(crate) fn mark_acted(&self) {
+        self.st.lock().unwrap().acted = true;
+    }
+
+    /// Claim a timer command before touching storage. Both paths use this lock.
     pub fn claim_local_schedule(&self) -> bool {
         let mut st = self.st.lock().unwrap();
         // An unrelated action (e.g. show_mood) does not own the schedule.
@@ -316,6 +373,7 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            self.cancel_tool_waits();
             self.journal.update(st.turn, |t| t.live = false);
             self.journal.remember(st.turn);
         }
@@ -332,7 +390,7 @@ impl Dialog {
         // sentences. Keep the pending recipient until the local handler commits.
         if st.dictation {
             st.turn_complete = false;
-        } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
+        } else if st.turn == 0 || st.interrupted_tool_turn == st.turn || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
             self.next_turn(st);
         }
         if st.turn_user.is_empty() {
@@ -387,7 +445,7 @@ impl Dialog {
     fn finish_transcript(&self, d: &str, streamed: bool) {
         let mut st = self.st.lock().unwrap();
         let now = Instant::now();
-        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
+        let correcting = streamed && st.turn != 0 && st.interrupted_tool_turn != st.turn && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
         }
@@ -477,6 +535,11 @@ impl Dialog {
     }
 
     /// Движок начал (+1) или закончил (−1) дело, во время которого молчание нормально.
+    pub(crate) fn pending_tool(&self) -> PendingTool<'_> {
+        self.working(1);
+        PendingTool(self)
+    }
+
     pub fn working(&self, delta: i32) {
         let mut st = self.st.lock().unwrap();
         st.delegations = (st.delegations + delta).max(0);
@@ -486,7 +549,12 @@ impl Dialog {
             st.awaiting_tool_reply = true;
             st.tool_finished_at = None;
         } else if delta < 0 && st.delegations == 0 && st.awaiting_tool_reply {
-            st.tool_finished_at = Some(Instant::now());
+            if st.turn_complete {
+                st.awaiting_tool_reply = false;
+                st.tool_finished_at = None;
+            } else {
+                st.tool_finished_at = Some(Instant::now());
+            }
         }
     }
 
@@ -729,6 +797,33 @@ mod tests {
         let frame = take_mic_caught_up_with(&mut pcm, 4800, quiet_threshold(18));
         assert!(frame.iter().any(|&v| v == 1200));
         assert!(pcm.len() < 640);
+    }
+
+    #[test]
+    fn barge_in_invalidates_music_only_for_the_interrupted_turn() {
+        let d = Dialog::new(Arc::new(Journal::default()), "r", "m");
+        let text = "включи песню кино";
+        d.heard_input(std::time::Instant::now());
+        d.on_user_final(text);
+        d.interrupt_tools();
+        assert!(!d.claim_voice_action(&d.user_turn_snapshot(), VoiceAction::PlayMusic));
+        d.provider_turn_complete();
+        d.on_user_final(text);
+        assert!(d.claim_voice_action(&d.user_turn_snapshot(), VoiceAction::PlayMusic));
+    }
+
+    #[test]
+    fn cancelled_tool_does_not_hold_or_clear_other_calls() {
+        let d = Dialog::new(Arc::new(Journal::default()), "r", "m");
+        let a = d.pending_tool();
+        let b = d.pending_tool();
+        d.provider_turn_complete();
+        drop(a);
+        assert_eq!(d.delegations(), 1);
+        assert!(d.awaiting_tool_reply());
+        drop(b);
+        assert_eq!(d.delegations(), 0);
+        assert!(!d.awaiting_tool_reply());
     }
 
     #[test]

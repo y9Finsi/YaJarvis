@@ -314,28 +314,35 @@ fn provider_aliases(id_norm: &str, name_norm: &str) -> Vec<&'static str> {
 }
 
 pub fn match_source_hint(providers: &[MusicProvider], text: &str) -> Option<String> {
+    match_source_name(providers.iter().map(|p| (p.id.as_str(), p.name.as_str())), text)
+}
+
+fn match_source_name<'a>(
+    providers: impl IntoIterator<Item = (&'a str, &'a str)>, text: &str,
+) -> Option<String> {
+    let providers: Vec<_> = providers.into_iter().collect();
     let padded = format!(
         " {} ",
         normalize_source_token(text)
     );
-    if providers.iter().any(|p| p.id == "youtube")
+    if providers.iter().any(|(id, _)| *id == "youtube")
         && YOUTUBE_PHRASES
             .iter()
             .any(|phrase| padded.contains(&format!(" {phrase} ")))
     {
         return Some("youtube".into());
     }
-    for p in providers {
-        if p.id == "youtube" {
+    for (id, name) in providers {
+        if id == "youtube" {
             continue;
         }
-        let id_norm = normalize_source_token(&p.id);
-        let name_norm = normalize_source_token(&p.name);
+        let id_norm = normalize_source_token(id);
+        let name_norm = normalize_source_token(name);
         if provider_aliases(&id_norm, &name_norm)
             .into_iter()
             .any(|kw| padded.contains(&format!(" {kw} ")))
         {
-            return Some(p.id.clone());
+            return Some(id.to_owned());
         }
         for candidate in [id_norm, name_norm] {
             if candidate.len() < 2 {
@@ -343,7 +350,7 @@ pub fn match_source_hint(providers: &[MusicProvider], text: &str) -> Option<Stri
             }
             for prep in ["на", "в", "во", "через", "из", "с", "по"] {
                 if padded.contains(&format!(" {prep} {candidate} ")) {
-                    return Some(p.id.clone());
+                    return Some(id.to_owned());
                 }
             }
         }
@@ -358,6 +365,17 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
     serde_json::from_value(st.clone())
         .map(Some)
         .map_err(|e| format!("состояние музыки: {e}"))
+}
+
+fn confirms_playback(out: &Value, state: Option<&Remote>) -> bool {
+    if let Some(state) = state {
+        return state.playing && !state.paused;
+    }
+    // Older players return the track they started instead of a state envelope.
+    // A bare title or an empty success is not a playback acknowledgement.
+    let value = out.get("value").unwrap_or(&Value::Null);
+    let track = value.get("track").unwrap_or(value);
+    !track_id(track).is_empty() && !track_title(track).is_empty()
 }
 
 fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
@@ -397,6 +415,19 @@ fn provider_label_for_reply(provider: &MusicProvider, reply: &Value) -> String {
     match acc {
         Some(name) => format!("({}, {name})", provider.name),
         None => format!("({})", provider.name),
+    }
+}
+
+enum PlayOutcome {
+    Started(String),
+    Reply(String),
+}
+
+impl PlayOutcome {
+    fn into_reply(self) -> String {
+        match self {
+            Self::Started(text) | Self::Reply(text) => text,
+        }
     }
 }
 
@@ -692,7 +723,7 @@ impl Music {
         if self.transport_seq.compare_exchange(token.seq, token.seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok()
+        self.call_resolved_inner(host, target, "resume", Value::Null, false, false, false).await.is_ok()
     }
 
     pub(crate) fn playing_cover(&self) -> Option<PlayingCover> {
@@ -1279,18 +1310,22 @@ impl Music {
             "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose"
                 | "resume_saved" | "queue_play" | "pause" | "resume" | "stop" | "next" | "prev" | "related"
         );
-        self.call_resolved_inner(host, target, op, args, switch_active, mutates_transport).await
+        self.call_resolved_inner(host, target, op, args, switch_active, mutates_transport, false).await
     }
 
     async fn call_resolved_inner(
         &self,
         host: &Host,
-        target: MusicProvider,
+        mut target: MusicProvider,
         op: &str,
         args: Value,
         switch_active: bool,
         bump_seq: bool,
+        require_start_ack: bool,
     ) -> Result<Value, String> {
+        if require_start_ack && !target.ready { return Err("Музыкальный сервис недоступен".into()); }
+        let mut cancel = self.cancel.subscribe();
+        let (timeout, cancellable) = call_timeout_secs(op);
         if bump_seq {
             self.bump_transport_seq();
         }
@@ -1338,14 +1373,16 @@ impl Music {
                     )
                     .await;
                 }
-                *self.active_provider.lock().unwrap() = Some(target.id.clone());
+                *self.active_provider.lock().unwrap() = (!require_start_ack).then(|| target.id.clone());
                 self.set_remote(Remote::default());
             }
         }
+        if require_start_ack {
+            target = host.music_provider(&target.id).filter(|provider| provider.ready)
+                .ok_or("Музыкальный сервис недоступен")?;
+        }
         let swipe = matches!(op, "next" | "prev" | "related" | "queue_play");
         if swipe { crate::led::transport_event(op); }
-        let mut cancel = self.cancel.subscribe();
-        let (timeout, cancellable) = call_timeout_secs(op);
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -1361,7 +1398,11 @@ impl Music {
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
-        if let Some(st) = parse_music_response_state(&out)? {
+        let state = parse_music_response_state(&out)?;
+        if require_start_ack && (err.is_some() || !confirms_playback(&out, state.as_ref())) {
+            return Err("Плеер не подтвердил запуск".into());
+        }
+        if let Some(st) = state {
             let plays_now = self.state.lock().unwrap().active;
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
@@ -1693,6 +1734,56 @@ impl Music {
         opts: MusicPlayOpts<'_>,
         queue: bool,
     ) -> String {
+        self.play_with_scope(host, query, opts, queue, false, false).await.into_reply()
+    }
+
+    /// The public voice route never forwards account, speaker, queue or autoplay
+    /// options. Only an acknowledged start counts as success.
+    pub(crate) async fn play_public(
+        &self, host: &Host, realtime_id: &str, query: &str, source: Option<&str>,
+    ) -> Result<(), String> {
+        if !public_search_query(query) {
+            return Err("Уточни название или исполнителя".into());
+        }
+        let providers: Vec<_> = host.music_providers().into_iter()
+            .filter(|p| p.ready && p.id != realtime_id).collect();
+        let provider = match source {
+            Some(id) => providers.into_iter().find(|p| p.id == id),
+            None if !providers.is_empty() => {
+                let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+                Some(default_provider(providers, &preferred))
+            }
+            None => None,
+        }.ok_or("Музыкальный сервис недоступен")?;
+        let opts = MusicPlayOpts { source: Some(&provider.id), ..Default::default() };
+        match self.play_with_scope(host, query, opts, false, true, true).await {
+            PlayOutcome::Started(_) => Ok(()),
+            PlayOutcome::Reply(_) => Err("Плеер не подтвердил запуск".into()),
+        }
+    }
+
+    /// Existing, explicitly configured home scenarios use their usual source
+    /// and intent (including configured playlists), but never turn a proposal,
+    /// blank reply or unconfirmed player response into success.
+    pub(crate) async fn play_scenario(&self, host: &Host, query: &str) -> Result<(), String> {
+        match self.play_with_scope(host, query, MusicPlayOpts::default(), false, false, true).await {
+            PlayOutcome::Started(_) => Ok(()),
+            PlayOutcome::Reply(_) => Err("Плеер не подтвердил запуск".into()),
+        }
+    }
+
+    async fn call_play_operation(&self, host: &Host, provider: MusicProvider, op: &str,
+        args: Value, queue: bool, confirmed: bool) -> Result<Value, String> {
+        if confirmed && !queue {
+            self.call_resolved_inner(host, provider, op, args, true, true, true).await
+        } else {
+            self.call_resolved(host, provider, op, args, !queue).await
+        }
+    }
+
+    async fn play_with_scope(
+        &self, host: &Host, query: &str, opts: MusicPlayOpts<'_>, queue: bool, public_search: bool, confirmed: bool,
+    ) -> PlayOutcome {
         let providers = host.music_providers();
         let inferred_source = if opts.source.is_none() {
             match_source_hint(&providers, query)
@@ -1713,26 +1804,30 @@ impl Music {
         } else {
             parse_query_intent(&stripped).or_else(|| parse_query_intent(query))
         };
+        if public_search && (intent.is_some() || wave_query(&stripped)) {
+            return PlayOutcome::Reply("Уточни название или исполнителя".into());
+        }
         if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_options(host, effective_opts, shuffle, queue)
+                    self.play_liked_outcome(host, effective_opts, shuffle, queue, confirmed)
                         .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_options(host, effective_opts, &query, shuffle, queue)
+                    self.play_playlist_outcome(host, effective_opts, &query, shuffle, queue, confirmed)
                         .await
                 }
             };
         }
         let provider = match self.resolve_start(host, effective_source, queue) {
             Ok(p) => p,
-            Err(e) => return format!("Не получилось: {e}"),
+            Err(e) => return PlayOutcome::Reply(format!("Не получилось: {e}")),
         };
-        let autoplay = !queue && (plain_music_query(query) || (wave && provider.id == "youtube"));
+        let autoplay = !public_search && !queue && (plain_music_query(query) || (wave && provider.id == "youtube"));
         let query = if autoplay { default_query(&provider.id) } else { query };
         let propose = recommendation(query);
         let mut used_propose = propose && !queue;
+        if confirmed && used_propose { return PlayOutcome::Reply("Нужно выбрать вариант воспроизведения".into()); }
         let op = if queue {
             "enqueue"
         } else if used_propose {
@@ -1745,11 +1840,9 @@ impl Music {
             args["autoplay"] = true.into();
         }
         attach_target_args(&mut args, &effective_opts);
-        let result = self
-            .call_resolved(host, provider.clone(), op, args.clone(), !queue)
-            .await;
+        let result = self.call_play_operation(host, provider.clone(), op, args.clone(), queue, confirmed).await;
         let result = match result {
-            Err(ref err) if used_propose && provider.id != "youtube" && is_unsupported_op(err) => {
+            Err(ref err) if !confirmed && used_propose && provider.id != "youtube" && is_unsupported_op(err) => {
                 used_propose = false;
                 self.call_resolved(host, provider.clone(), "play", args, true)
                     .await
@@ -1757,19 +1850,19 @@ impl Music {
             other => other,
         };
         match result {
-            Ok(v) if queue => format!("В очереди: {}.", title(&v)),
-            Ok(Value::String(s)) if used_propose => format!(
+            Ok(v) if queue => PlayOutcome::Reply(format!("В очереди: {}.", title(&v))),
+            Ok(Value::String(s)) if used_propose => PlayOutcome::Reply(format!(
                 "{s} Ролик ещё не включён. Дождись ответа человека и передай его в music_control."
-            ),
+            )),
             Ok(v) => {
                 let label = provider_label_for_reply(&provider, &v);
-                if v["wave"] == true || query.to_lowercase().contains("моя волна") || query.to_lowercase().contains("мою волну") {
+                PlayOutcome::Started(if v["wave"] == true || query.to_lowercase().contains("моя волна") || query.to_lowercase().contains("мою волну") {
                     format!("Включил Мою волну {label}: {}.", title(&v))
                 } else {
                     format!("Включил {label}: {}.", title(&v))
-                }
+                })
             }
-            Err(e) => format!("Не получилось: {e}"),
+            Err(e) => PlayOutcome::Reply(format!("Не получилось: {e}")),
         }
     }
 
@@ -1803,29 +1896,33 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
+        self.play_liked_outcome(host, opts, shuffle, queue, false).await.into_reply()
+    }
+
+    async fn play_liked_outcome(&self, host: &Host, opts: MusicPlayOpts<'_>, shuffle: bool, queue: bool, confirmed: bool) -> PlayOutcome {
         let provider = match self.resolve_start(host, opts.source, queue) {
             Ok(p) => p,
-            Err(e) => return format!("Не получилось: {e}"),
+            Err(e) => return PlayOutcome::Reply(format!("Не получилось: {e}")),
         };
         let mut args = json!({"shuffle": shuffle, "queue": queue});
         attach_target_args(&mut args, &opts);
         match self
-            .call_resolved(host, provider.clone(), "play_liked", args, !queue)
+            .call_play_operation(host, provider.clone(), "play_liked", args, queue, confirmed)
             .await
         {
             Ok(v) => {
                 let track = v.get("track").unwrap_or(&v);
                 if queue {
-                    format!("Добавил понравившиеся в очередь: {}.", title(track))
+                    PlayOutcome::Reply(format!("Добавил понравившиеся в очередь: {}.", title(track)))
                 } else {
-                    format!(
+                    PlayOutcome::Started(format!(
                         "Включил понравившиеся {}: {}.",
                         provider_label_for_reply(&provider, &v),
                         title(track)
-                    )
+                    ))
                 }
             }
-            Err(e) => format!("Не получилось: {e}"),
+            Err(e) => PlayOutcome::Reply(format!("Не получилось: {e}")),
         }
     }
 
@@ -1869,14 +1966,18 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
+        self.play_playlist_outcome(host, opts, query, shuffle, queue, false).await.into_reply()
+    }
+
+    async fn play_playlist_outcome(&self, host: &Host, opts: MusicPlayOpts<'_>, query: &str, shuffle: bool, queue: bool, confirmed: bool) -> PlayOutcome {
         let provider = match self.resolve_start(host, opts.source, queue) {
             Ok(p) => p,
-            Err(e) => return format!("Не получилось: {e}"),
+            Err(e) => return PlayOutcome::Reply(format!("Не получилось: {e}")),
         };
         let mut args = json!({"query": query, "shuffle": shuffle, "queue": queue});
         attach_target_args(&mut args, &opts);
         match self
-            .call_resolved(host, provider.clone(), "play_playlist", args, !queue)
+            .call_play_operation(host, provider.clone(), "play_playlist", args, queue, confirmed)
             .await
         {
             Ok(v) => {
@@ -1892,7 +1993,7 @@ impl Music {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if queue {
+                let reply = if queue {
                     if pl.is_empty() {
                         format!("Добавил плейлист в очередь: {}.", title(track))
                     } else {
@@ -1908,9 +2009,10 @@ impl Music {
                     format!("Включил плейлист «{pl}» ({name}): {}.", title(track))
                 } else {
                     format!("Включил плейлист «{pl}»: {}.", title(track))
-                }
+                };
+                if queue { PlayOutcome::Reply(reply) } else { PlayOutcome::Started(reply) }
             }
-            Err(e) => format!("Не получилось: {e}"),
+            Err(e) => PlayOutcome::Reply(format!("Не получилось: {e}")),
         }
     }
 
@@ -1935,39 +2037,65 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        self.control_outcome(host, text, true).await.map(|outcome| match outcome {
+            Ok(reply) => reply,
+            Err((reply, _)) => reply,
+        })
+    }
+
+    /// The scenario worker needs a real receipt, not the voice layer's text or
+    /// an empty reply when no player handled the command.
+    pub(crate) async fn control_scenario(&self, host: &Host, text: &str) -> Result<(), String> {
         if deferred_stop(text) {
-            return Some(DEFERRED_STOP_REPLY.into());
+            return Err(DEFERRED_STOP_REPLY.into());
+        }
+        self.control_outcome(host, text, false).await
+            .ok_or("Музыкальную команду не обработал ни один плеер.")?
+            .map(|_| ())
+            // Avoid putting provider or phone details into the shared scenario log.
+            .map_err(|(_, message)| message.into())
+    }
+
+    // Keep distinct user-facing voice text and bounded scenario diagnostics.
+    async fn control_outcome(&self, host: &Host, text: &str, allow_proposal: bool) -> Option<Result<String, (String, &'static str)>> {
+        if deferred_stop(text) {
+            return Some(Ok(DEFERRED_STOP_REPLY.into()));
         }
         let command = command(text);
         let normalized = fastcmd::norm_text(text);
         let phone_only = [" по блютуз", " по блютусу", " по блютузу", " по bluetooth", " на телефоне", " с телефона"]
             .into_iter().find_map(|s| normalized.strip_suffix(s));
+        let phone_outcome = |result: Result<&str, String>| result.map(str::to_owned)
+            .map_err(|e| (e, "Плеер Bluetooth не выполнил команду."));
+        let player_error = |e| (format!("Не получилось: {e}"), "Плеер не выполнил музыкальную команду.");
         if let Some((op, _, _)) = phone_only.and_then(self::command) {
             return Some(match self.phone_command(op).await {
-                Some(Ok(s)) => s.into(),
-                Some(Err(e)) => e,
-                None => "Нет активного плеера телефона по Bluetooth.".into(),
+                Some(result) => phone_outcome(result),
+                None => {
+                    let message = "Нет активного плеера телефона по Bluetooth.";
+                    Err((message.into(), message))
+                }
             });
         }
         if let Some((op, _, _)) = &command
             && match_source_hint(&host.music_providers(), text).is_none()
             && let Some(result) = self.phone_command(op).await {
-            return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+            return Some(phone_outcome(result));
         }
         if self.use_alice() && let Some((op, args, answer)) = &command {
-            if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
+            if *op == "status" { return Some(Ok(self.alice.lock().unwrap().description())); }
             return Some(match self.alice_control(op, args).await {
-                Ok(()) if *op == "related" => "Переключаю трек.".into(),
-                Ok(()) => (*answer).into(),
-                Err(e) => format!("Не получилось: {e}"),
+                Ok(()) if *op == "related" => Ok("Переключаю трек.".into()),
+                Ok(()) => Ok((*answer).into()),
+                Err(e) => Err(player_error(e)),
             });
         }
-        if self.state().proposal {
+        if allow_proposal && self.state().proposal {
             match self.call(host, "respond", json!({"text":text})).await {
                 Ok(v) if v["ok"].as_bool() == Some(true) => {
-                    return Some(v["answer"].as_str().unwrap_or("").into());
+                    return Some(Ok(v["answer"].as_str().unwrap_or("").into()));
                 }
-                Err(e) => return Some(format!("Не получилось: {e}")),
+                Err(e) => return Some(Err(player_error(e))),
                 _ => {}
             }
         }
@@ -1976,18 +2104,16 @@ impl Music {
         }
         let (op, args, answer) = command?;
         if op == "status" {
-            return Some(self.state().status);
+            return Some(Ok(self.state().status));
         }
         Some(match self.call(host, op, args).await {
             Err(ref e) if op == "dislike" && is_unsupported_op(e) => {
-                match self.call(host, "like", json!({"liked": false})).await {
-                    Ok(_) => "Убрал лайк.".into(),
-                    Err(err) => format!("Не получилось: {err}"),
-                }
+                self.call(host, "like", json!({"liked": false})).await
+                    .map(|_| "Убрал лайк.".into()).map_err(player_error)
             }
-            Err(e) => format!("Не получилось: {e}"),
-            Ok(v) if op == "related" => format_related_reply(v, false, answer),
-            Ok(_) => answer.into(),
+            Err(e) => Err(player_error(e)),
+            Ok(v) if op == "related" => Ok(format_related_reply(v, false, answer)),
+            Ok(_) => Ok(answer.into()),
         })
     }
 }
@@ -2216,6 +2342,257 @@ fn classify_target(target: &str, shuffle: bool) -> Option<PlayIntent> {
     None
 }
 
+pub(crate) fn public_search_query(query: &str) -> bool {
+    let normalized = fastcmd::norm_text(query);
+    !normalized.is_empty() && query.chars().count() <= 200
+        && !query.chars().any(char::is_control)
+        && !query.contains("://")
+        && !normalized.split_whitespace().any(|w| matches!(w, "лайки" | "избранное" | "плейлист" | "историю"))
+        && parse_query_intent(query).is_none() && !wave_query(query) && !recommendation(query)
+        && !is_generic_media_name(&normalized)
+}
+
+fn is_generic_media_name(text: &str) -> bool {
+    matches!(text, "песня" | "песню" | "трек" | "альбом" | "группу" | "исполнителя" | "видео" | "ролик" | "подкаст")
+}
+
+pub(crate) fn voice_search_command<'a>(raw: &'a str, canonical: &'a str, wake_phrase: &str) -> &'a str {
+    if voice_search_target(raw).is_some() || fastcmd::volume_then_request(raw).is_some() {
+        return raw;
+    }
+    // The local parser canonicalizes a custom wake phrase by normalizing the
+    // entire string. Keep the original title (e.g. AC/DC) after the same name.
+    let wake = fastcmd::norm_text(wake_phrase);
+    let expected = fastcmd::norm_text(canonical);
+    if !wake.is_empty() {
+        for (index, _) in raw.match_indices(char::is_whitespace) {
+            let prefix = fastcmd::norm_text(&raw[..index]);
+            let prefix = ["эй ", "слушай ", "так ", "ну "].iter()
+                .find_map(|lead| prefix.strip_prefix(lead)).unwrap_or(&prefix);
+            let tail = raw[index..].trim_start();
+            if prefix == wake && fastcmd::norm_text(tail) == expected {
+                return tail;
+            }
+        }
+    }
+    canonical
+}
+
+/// Detect a direct request without guessing the title of a bare command.
+pub(crate) fn voice_search_target(text: &str) -> Option<&str> {
+    let text = text.trim().trim_end_matches(['.', '!', '?', '…']);
+    let (mut word, mut target) = text.split_once(char::is_whitespace)?;
+    while matches!(fastcmd::norm_text(word).as_str(), "алиса" | "джарвис" | "jarvis" | "эй" | "слушай" | "так" | "ну" | "пожалуйста") {
+        (word, target) = target.trim_start().split_once(char::is_whitespace)?;
+    }
+    let verb = fastcmd::norm_text(word);
+    if !matches!(verb.as_str(), "включи" | "поставь" | "запусти" | "проиграй" | "вруби") {
+        return None;
+    }
+    let target = target.trim();
+    let target = target.rsplit_once(char::is_whitespace)
+        .and_then(|(rest, last)| (fastcmd::norm_text(last) == "пожалуйста").then_some(rest.trim_end()))
+        .unwrap_or(target);
+    let normalized = fastcmd::norm_text(target);
+    if normalized.is_empty() || fastcmd::clarification(text).is_some()
+        || normalized.split_whitespace().any(|word| matches!(word,
+        "не" | "нет" | "отмена" | "стоп" | "вместо" | "таймер" | "будильник" |
+        "плейлист" | "лайки" | "историю" | "избранное" | "пароль" | "код" | "мои" | "мою"))
+        || command(text).is_some() || !fastcmd::allows_music_target(&normalized) {
+        return None;
+    }
+    Some(target)
+}
+
+fn exact_voice_sources(providers: &[(String, String)], phrase: &str) -> Vec<String> {
+    let norm = normalize_source_token(phrase);
+    let Some((preposition, name)) = norm.split_once(' ') else { return vec![]; };
+    if !matches!(preposition, "на" | "в" | "во" | "из" | "через" | "с" | "по") {
+        return vec![];
+    }
+    let mut matched = Vec::new();
+    if name == "youtu be" || YOUTUBE_PHRASES.contains(&name) {
+        matched.push("youtube".into());
+    }
+    for (id, label) in providers.iter().filter(|(id, _)| id != "youtube") {
+        let id_norm = normalize_source_token(id);
+        let label_norm = normalize_source_token(label);
+        if [id_norm.as_str(), label_norm.as_str()].contains(&name)
+            || provider_aliases(&id_norm, &label_norm).iter().any(|alias| *alias == norm || *alias == name) {
+            matched.push(id.clone());
+        }
+    }
+    matched
+}
+
+/// Separate an exact provider phrase at a title boundary. Scanning for a
+/// substring would turn "Дорога на Луну на YouTube" into "Дорога".
+fn voice_source_and_title<'a>(providers: &[(String, String)], target: &'a str) -> Result<(Option<String>, &'a str), ()> {
+    let mut source = None;
+    let mut title = target;
+    let mut accept = |matches: Vec<String>| match matches.as_slice() {
+        [] => Ok(false),
+        [id] if source.as_ref().is_none_or(|current| current == id) => {
+            source = Some(id.clone());
+            Ok(true)
+        }
+        _ => Err(()),
+    };
+    if !accept(exact_voice_sources(providers, title))? {
+        for (index, _) in target.match_indices(char::is_whitespace) {
+            if accept(exact_voice_sources(providers, target[index..].trim_start()))? {
+                title = target[..index].trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                if matches!(fastcmd::norm_text(title).split_whitespace().next_back(), Some("или" | "и")) {
+                    return Err(());
+                }
+                break;
+            }
+        }
+        for (index, _) in title.match_indices(char::is_whitespace).collect::<Vec<_>>().into_iter().rev() {
+            if accept(exact_voice_sources(providers, &title[..index]))? {
+                title = title[index..].trim_start();
+                break;
+            }
+        }
+    } else {
+        title = "";
+    }
+    // "через Spotify" has been removed. "через час" or an unknown service
+    // is never treated as consent to play immediately on the default player.
+    if fastcmd::norm_text(title).split_whitespace().any(|word| word == "через") {
+        return Err(());
+    }
+    Ok((source, title))
+}
+
+pub(crate) fn voice_search_source(providers: &[(String, String)], target: &str) -> Result<Option<String>, ()> {
+    voice_source_and_title(providers, target).map(|(source, _)| source)
+}
+
+/// A bare executor name needs model interpretation. The local fallback handles
+/// explicit music wording or an explicit source and preserves title spelling.
+pub(crate) fn explicit_voice_search(providers: &[(String, String)], text: &str) -> Option<(String, Option<String>)> {
+    let target = voice_search_target(text)?;
+    if wants_keep_talking(text) { return None; }
+    let (source, mut query) = voice_source_and_title(providers, target).ok()?;
+    let first = query.split_whitespace().next()?;
+    if matches!(fastcmd::norm_text(first).as_str(),
+        "песню" | "трек" | "музыку" | "альбом" | "группу" | "исполнителя" | "подкаст" | "видео" | "ролик")
+        && let Some((_, rest)) = query.split_once(char::is_whitespace) {
+        query = rest.trim();
+    } else if source.is_none() && !plain_music_query(text) {
+        return None;
+    }
+    public_search_query(query).then(|| (query.to_owned(), source))
+}
+
+#[test]
+fn explicit_voice_search_preserves_spelling_and_keeps_bare_requests_for_live() {
+    for name in ["Дайте танк", "Daddy Tank", "Би-2", "AC/DC", "50 Cent"] {
+        assert_eq!(explicit_voice_search(&[], &format!("Алиса, включи {name} на YouTube")),
+            Some((name.into(), Some("youtube".into()))));
+        assert_eq!(explicit_voice_search(&[], &format!("включи песню {name}")), Some((name.into(), None)));
+        assert!(explicit_voice_search(&[], &format!("включи {name}")).is_none());
+    }
+    for text in ["включи свет", "включи мои лайки", "включи на YouTube трек", "не включай песню Кино",
+        "включи песню Кино через час", "включи плейлист мой на YouTube", "включи следующий трек"] {
+        assert!(explicit_voice_search(&[], text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn explicit_voice_source_separates_only_provider_boundaries() {
+    let providers = vec![("spotify".into(), "Spotify".into())];
+    for (text, title, source) in [
+        ("включи песню Дорога на Луну на YouTube, пожалуйста", "Дорога на Луну", "youtube"),
+        ("включи на YouTube песню AC/DC", "AC/DC", "youtube"),
+        ("включи песню Би-2 через Spotify", "Би-2", "spotify"),
+        ("включи через Spotify 50 Cent", "50 Cent", "spotify"),
+    ] {
+        assert_eq!(explicit_voice_search(&providers, text), Some((title.into(), Some(source.into()))), "{text}");
+    }
+    for text in ["включи на YouTube песню Кино через Spotify", "включи Кино на Spotify или на YouTube",
+        "включи песню Кино на YouTube через час", "включи на YouTube песню Кино через час"] {
+        assert!(explicit_voice_search(&providers, text).is_none(), "{text}");
+        assert!(voice_search_source(&providers, voice_search_target(text).unwrap()).is_err(), "{text}");
+    }
+    let raw = "Ну, Синяя Звезда, включи песню AC/DC на YouTube";
+    let command = fastcmd::command_for_phrase(raw, "Синяя звезда");
+    assert_eq!(explicit_voice_search(&providers, voice_search_command(raw, &command, "Синяя звезда")),
+        Some(("AC/DC".into(), Some("youtube".into()))));
+}
+
+#[test]
+fn strict_playback_ack_requires_active_output_or_a_complete_legacy_track() {
+    let confirmed = |out: Value| confirms_playback(&out, parse_music_response_state(&out).unwrap().as_ref());
+    assert!(confirmed(json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}})));
+    assert!(confirmed(json!({"state":{"playing":true}})));
+    assert!(!confirmed(json!({"value":{"title":"Only search metadata"}})));
+    assert!(!confirmed(json!({"value":{"id":"only-metadata"}})));
+    assert!(!confirmed(json!({"state":{"playing":false,"paused":true},"value":{"id":"fixture-2","title":"Track"}})));
+    assert!(!confirmed(json!({"state":{"playing":true,"paused":true}})));
+}
+
+#[tokio::test]
+async fn scenario_music_reports_acknowledged_playback_for_all_legacy_intents() {
+    use crate::plugins::Manifest;
+    let queries = [("Fixture Song", "play"), ("плейлист Fixture", "play_playlist"), ("мои лайки", "play_liked")];
+    for (query, expected_op) in queries {
+        for (reply, acknowledged) in [
+            (json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}}), true),
+            (json!({"state":{"playing":true}}), true),
+            (json!({"value":null}), false),
+            (json!({"error":"fixture unavailable","state":{"playing":true}}), false),
+            (json!({"state":{"active":true,"playing":false,"paused":true}}), false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("jarvis-scenario-music-{}", crate::settings::rand_hex(6)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+            let mut wire = host.add_process_fixture(Manifest {
+                id: "fixture-music".into(), kind: "rust".into(), api: 2, provides: vec!["music".into()], ..Default::default()
+            }, vec![], reply);
+            let music = Music::default();
+            assert_eq!(music.play_scenario(&host, query).await.is_ok(), acknowledged, "{query}");
+            let (method, args) = wire.recv().await.unwrap();
+            assert_eq!(method, "music");
+            assert_eq!(args["op"], expected_op);
+            assert!(wire.try_recv().is_err());
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[tokio::test]
+async fn scenario_music_control_rejects_missing_player_and_provider_error() {
+    use crate::plugins::Manifest;
+    let dir = std::env::temp_dir().join(format!("jarvis-scenario-control-{}", crate::settings::rand_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+    let music = Music::default();
+    assert!(music.control_scenario(&host, "выключи музыку").await.is_err());
+    assert!(music.control_scenario(&host, "выключи музыку через час").await.is_err());
+    assert!(music.control_scenario(&host, "пауза на телефоне").await.is_err());
+
+    for (reply, accepted) in [
+        (json!({"error":"fixture rejected"}), false),
+        (json!({"state":{"active":false,"playing":false}}), true),
+    ] {
+        let mut wire = host.add_process_fixture(Manifest {
+            id: "fixture-control".into(), kind: "rust".into(), api: 2, provides: vec!["music".into()], ..Default::default()
+        }, vec![], reply);
+        *music.active_provider.lock().unwrap() = Some("fixture-control".into());
+        music.set_remote(Remote { active: true, playing: true, ..Default::default() });
+        assert_eq!(music.control_scenario(&host, "выключи музыку").await.is_ok(), accepted);
+        let (method, args) = wire.recv().await.unwrap();
+        assert_eq!(method, "music");
+        assert_eq!(args["op"], "stop");
+        assert!(wire.try_recv().is_err());
+        host.stop_all().await;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 pub fn parse_play_intent(text: &str) -> Option<PlayIntent> {
     if wants_keep_talking(text) {
         return None;
@@ -2278,7 +2655,7 @@ fn title(v: &Value) -> &str {
         .unwrap_or("трек")
 }
 
-fn recommendation(text: &str) -> bool {
+pub(crate) fn recommendation(text: &str) -> bool {
     let t = fastcmd::strip_lead(&fastcmd::norm_text(text));
     if [
         "рекомендац",

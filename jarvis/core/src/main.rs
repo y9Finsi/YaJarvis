@@ -10,7 +10,9 @@ mod ambient_policy;
 mod manual_focus;
 mod ambient_pilot;
 mod ambient_vosk;
+mod ambient_tinyasr;
 mod ambient_speech;
+mod mac_voice;
 mod phrasespot;
 mod launchpatch;
 mod audio;
@@ -850,6 +852,8 @@ async fn run(f: Flags, store: settings::Store) {
         let e_np = Arc::downgrade(&engine);
         let e_br = Arc::downgrade(&engine);
         let e_say_out = Arc::downgrade(&engine);
+        let e_cue = Arc::downgrade(&engine);
+        let e_alarm_check = Arc::downgrade(&engine);
         let e_after = Arc::downgrade(&engine);
         let e_origin = Arc::downgrade(&engine);
         let e_gate = Arc::downgrade(&engine);
@@ -914,11 +918,13 @@ async fn run(f: Flags, store: settings::Store) {
                                 format!("Пропущенных объявлений и напоминаний: {n}.")
                             });
                         }
-                        "news" => report.failed_sources.push("новости".into()),
-                        "mac" => report.failed_sources.push("статус Mac".into()),
                         _ => {
-                            if !report.failed_sources.iter().any(|s| s == "неизвестный источник") {
-                                report.failed_sources.push("неизвестный источник".into());
+                            if let Some(line) = e.rt.block_on(e.host.public_briefing_source(&source)) {
+                                line.append(&mut report);
+                            } else {
+                                // Unknown names stay neutral, and providers that are not configured are not invented.
+                                let label = match source.as_str() { "news" => "новости", "mac" => "статус Mac", _ => "источник расширения" };
+                                if !report.failed_sources.iter().any(|s| s == label) { report.failed_sources.push(label.into()); }
                             }
                         }
                     }
@@ -931,6 +937,21 @@ async fn run(f: Flags, store: settings::Store) {
                     return Err("Озвучка пропущена: сейчас тихий режим или занят звук.".into());
                 }
                 e.say_scenario_checked(&text)
+            }),
+            cue: Arc::new(move |volume| {
+                let e = e_cue.upgrade().ok_or("движок недоступен")?;
+                if e.mic.is_muted() || !e.scenario_output_allowed() {
+                    return Err("Сигнал пропущен: сейчас тихий режим или занят звук.".into());
+                }
+                e.play_scenario_sound("notification", volume)
+            }),
+            alarm_check: Arc::new(move || {
+                let e = e_alarm_check.upgrade().ok_or("движок недоступен")?;
+                if e.mic.is_muted() || !e.scenario_output_allowed() {
+                    return Err("Проверка будильника пропущена: сейчас тихий режим или занят звук.".into());
+                }
+                let text = home::scenarios::night_alarm_reply(&e.store.now(), &e.timers.list());
+                e.say_scenario_checked(text)
             }),
             may_play_after_briefing: Arc::new(move || e_after.upgrade().is_some_and(|e| e.scenario_output_allowed())),
             briefing_origin: Arc::new(move || {
@@ -978,15 +999,21 @@ async fn run(f: Flags, store: settings::Store) {
                 }),
                 music: Arc::new(move |q| {
                     let (m, h) = (m1.clone(), h1.clone());
-                    Box::pin(async move { m.play_with_source(&h, &q, None, false).await })
+                    Box::pin(async move { m.play_scenario(&h, &q).await })
                 }),
                 music_ctl: Arc::new(move |c| {
                     let (m, h) = (m2.clone(), h2.clone());
-                    Box::pin(async move { m.control(&h, &c).await.unwrap_or_default() })
+                    Box::pin(async move { m.control_scenario(&h, &c).await })
                 }),
                 command: Arc::new(move |text| {
                     let t = cmd_tools.clone();
-                    Box::pin(async move { t.fast_smart_home(&text).await.map(|r| r.answer).unwrap_or_else(|| "команда не распознана".into()) })
+                    Box::pin(async move {
+                        match t.fast_smart_home(&text).await {
+                            Some(reply) if reply.ok => Ok(()),
+                            Some(reply) => Err(reply.answer),
+                            None => Err("Команда не распознана.".into()),
+                        }
+                    })
                 }),
                 plugin: Arc::new(move |id, text| {
                     let (h, m) = (plugin_host.clone(), plugin_music.clone());
@@ -1008,11 +1035,7 @@ async fn run(f: Flags, store: settings::Store) {
                             .map(|_| ())
                     })
                 }),
-                volume: Arc::new(|level| {
-                    if let Err(e) = crate::speakervol::set_alice_volume(level) {
-                        log::warn!("сценарий: громкость {level}: {e}");
-                    }
-                }),
+                volume: Arc::new(crate::speakervol::set_alice_volume),
                 room: Arc::new(move || st_room.with(|s| s.speaker_room.trim().to_string())),
             },
             store.with(|s| s.standalone_no_alice),

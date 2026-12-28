@@ -29,7 +29,7 @@ jobs:
           version: 0.15.2
       - run: sh build.sh
         env:
-          VERSION: 0.11.7
+          VERSION: 0.11.8
           REPO: ${{ github.repository }}
           STATION_ARCHES: ${{ matrix.arch }}
           STATION_CORE_ONLY: ${{ startsWith(github.ref_name, 'preview-build/core-') && '1' || '0' }}

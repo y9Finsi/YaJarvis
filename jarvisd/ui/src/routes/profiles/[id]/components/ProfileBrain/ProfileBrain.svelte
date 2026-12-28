@@ -3,8 +3,8 @@
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
-  import { spareAssistants, usesOpenAiModel } from "../profileDraft.js";
-  import { brainOptions, modelKind } from "./options.js";
+  import { pluginModels, spareAssistants, usesOpenAiModel } from "../profileDraft.js";
+  import { brainOptions, geminiTextModels, modelKind } from "./options.js";
   import { GEMINI_BIO, liveModelFor, modelValue, speechRecognitionRoute, classicSttEdited } from "../profileProviders.js";
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
@@ -40,6 +40,13 @@
   let geminiPoolById = $derived(
     Object.fromEntries((S.gemini_pool?.models || []).map((m) => [m.id, m]))
   );
+  // Плагины-провайдеры, которые отдают панели свой список моделей (select-настройка model/stt_model).
+  let textPlugins = $derived(S.text_plugins || []);
+  let sttPlugins = $derived(S.stt_plugins || []);
+  let llmPlugin = $derived(pluginModels(textPlugins, profile.llm_engine));
+  let sttPlugin = $derived(pluginModels(sttPlugins, profile.stt_engine));
+  let llmModelValue = $derived(llmPlugin && llmPlugin.models.includes(modelValue(draft.customLlm, profile.llm_engine)) ? modelValue(draft.customLlm, profile.llm_engine) : "");
+  let sttModelValue = $derived(sttPlugin && sttPlugin.models.includes(modelValue(draft.stt, profile.stt_engine)) ? modelValue(draft.stt, profile.stt_engine) : "");
 
   $effect(() => {
     if (!usesGemini || geminiAgentsLoaded) return;
@@ -80,13 +87,18 @@
 
   export function getValues() {
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
-    const stt = modelValue(draft.stt, profile.stt_engine).trim();
+    // Выбор из списка плагина: значение не из списка (старое от другого провайдера) заменяем на
+    // пустое — плагин возьмёт модель из своих настроек.
+    const rawCustomLlm = modelValue(draft.customLlm, profile.llm_engine).trim();
+    const customLlm = llmPlugin && !llmPlugin.models.includes(rawCustomLlm) ? "" : rawCustomLlm;
+    let stt = modelValue(draft.stt, profile.stt_engine).trim();
+    if (sttKind === "custom" && sttPlugin && !sttPlugin.models.includes(stt)) stt = "";
     return {
       backend: draft.backend, stt,
       sttEdited: classicSttEdited(original.stt_engine, initialStt, profile.stt_engine, stt),
-      tts: modelValue(draft.tts, profile.tts_engine).trim(), customLlm: modelValue(draft.customLlm, profile.llm_engine).trim(),
+      tts: modelValue(draft.tts, profile.tts_engine).trim(), customLlm,
       live: liveModelFor(profile.engine, original, draft, geminiModels),
-      geminiModels,
+      geminiModels, geminiText: draft.geminiText,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
   }
@@ -177,7 +189,18 @@
           {@render options(providers.stt)}
         </select>
       </div>
-      {@render stageModel("stt", "Модель STT", profile.stt_engine, sttKind, models.stt[sttKind])}
+      {#if sttPlugin}
+        <div class="f" id="p-stt-model-plugin-box">
+          <label for="p-stt-model-plugin">Модель STT</label>
+          <select id="p-stt-model-plugin" value={sttModelValue} onchange={(e) => { draft.stt[profile.stt_engine] = e.currentTarget.value; onchange(); }}>
+            <option value="">По умолчанию плагина{sttPlugin.default ? ` (${sttPlugin.default})` : ""}</option>
+            {#each sttPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
+          </select>
+          <small class="meta">Список моделей — из настроек плагина «{sttPlugin.name}» в «Подключениях».</small>
+        </div>
+      {:else}
+        {@render stageModel("stt", "Модель STT", profile.stt_engine, sttKind, models.stt[sttKind])}
+      {/if}
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
@@ -185,12 +208,28 @@
         </select>
       </div>
       {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
-        <div class="f" id="p-llm-custom-box">
-          <label for="p-llm-model-custom">Модель (необязательно)</label>
-          <input id="p-llm-model-custom" type="text" maxlength="160" value={modelValue(draft.customLlm, profile.llm_engine)}
-            oninput={(event) => { draft.customLlm[profile.llm_engine] = event.currentTarget.value; onchange(); }}
-            placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
-        </div>
+        {#if llmPlugin}
+          <div class="f" id="p-llm-custom-box">
+            <label for="p-llm-model-select">Модель</label>
+            <select id="p-llm-model-select" value={llmModelValue} onchange={(e) => { draft.customLlm[profile.llm_engine] = e.currentTarget.value; onchange(); }}>
+              <option value="">По умолчанию плагина{llmPlugin.default ? ` (${llmPlugin.default})` : ""}</option>
+              {#each llmPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
+            </select>
+            <small class="meta">Список моделей — из настроек плагина «{llmPlugin.name}» в «Подключениях».</small>
+          </div>
+        {:else}
+          <div class="f" id="p-llm-custom-box">
+            <label for="p-llm-model-custom">Модель (необязательно)</label>
+            <input id="p-llm-model-custom" type="text" maxlength="160" list={profile.llm_engine === "gemini" ? "gemini-text-models" : undefined} value={modelValue(draft.customLlm, profile.llm_engine)}
+              oninput={(event) => { draft.customLlm[profile.llm_engine] = event.currentTarget.value; onchange(); }}
+              placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
+            {#if profile.llm_engine === "gemini"}
+              <datalist id="gemini-text-models">
+                {#each geminiTextModels.slice(1) as [id, label] (id)}<option value={id}>{label}</option>{/each}
+              </datalist>
+            {/if}
+          </div>
+        {/if}
       {/if}
       {#if profile.llm_engine === "local"}
         <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
@@ -251,6 +290,15 @@
           {/each}
         </div>
       </div>
+      {#if !profile.llm_plugin}
+        <div class="f">
+          <label for="p-gemini-text">Текстовая модель</label>
+          <select id="p-gemini-text" bind:value={draft.geminiText} onchange={onchange}>
+            {@render options(models.geminiText)}
+          </select>
+          <small class="meta">Переписка, поиск и поручения. Если модель перегружена или отвечает долго, ответит запасная.</small>
+        </div>
+      {/if}
     {/if}
 
     {#if engineReady && usesGemini}

@@ -1088,6 +1088,8 @@ fn feed_listening_voice(mic: &Mic, session: &Arc<dyn Session>, pcm: &[i16], boos
             mic.record_voice_boost(key, boost_db, pcm, pcm);
         }
         session.feed(pcm);
+    }
+}
 
 /// Во сколько раз детектор перебивания слышит громче, чем микрофон.
 fn detector_boost(db: i64, mic_gain: Option<f32>) -> f64 {

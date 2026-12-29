@@ -78,7 +78,6 @@
   let items = $derived.by(() => {
     const { query, source, category, sort } = filters;
     const status = selectedStatus;
-    const words = norm(query).split(/\s+/).filter(Boolean);
     const list = (catalog?.plugins || []).filter((plugin) => {
       const x = plugin.x;
       if (source === "official" && !x.official) return false;
@@ -99,8 +98,8 @@
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
   // Функции — второй шаг после категории: только те, что в ней есть, и только если есть из чего выбирать.
-  let shownTypes = $derived(category ? types.filter(([id]) => id === type || (catalog?.plugins || []).some((plugin) =>
-    (plugin.x.category || "other") === category && typesOf(plugin.x).includes(id))) : []);
+  let shownTypes = $derived(filters.category ? types.filter(([id]) => id === type || (catalog?.plugins || []).some((plugin) =>
+    (plugin.x.category || "other") === filters.category && typesOf(plugin.x).includes(id))) : []);
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
   let updateTotal = $derived(catalog?.updates?.length || (catalog?.plugins || []).filter((p) => p.hasUpdate).length);
   let updateNames = $derived((catalog?.updates || []).map((u) => u.name).filter(Boolean).join(", "));
@@ -307,43 +306,6 @@
   </div>
 </section>
 {/if}
-
-{#if catalog?.officialError || catalog?.communityError}
-  <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
-{/if}
-
-<section class="sec cat-sec">
-  <div class="sec-h"><h2>{source === "installed" ? "Установленные" : "Плагины"}</h2><p>{items.length ? `Показано: ${items.length}` : "Пусто"}</p></div>
-  <div class="sec-b cat-list">
-    {#each items as plugin (plugin.key)}
-      {@const x = plugin.x}
-      <div class="cat-row">
-        <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
-        <div class="cat-t">
-          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
-          <small>{plugin.about || "Без описания"}</small>
-          <small class="cat-meta">{[typeNames(x), x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
-        </div>
-        {#if x.inst && plugin.hasUpdate}
-          <div class="cat-actions">
-            <button class="btn primary" type="button" disabled={!!busy} onclick={() => run("upd:" + x.inst.id, () => updateConnectionPlugin(x.inst.id))}>
-              {busy === "upd:" + x.inst.id ? "Обновляю…" : "Обновить"}
-            </button>
-            <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
-          </div>
-        {:else if x.inst}
-          <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
-        {:else}
-          <button class="btn cat-install" type="button" disabled={!!busy} onclick={() => run(plugin.key, () => installConnectionPlugin(x))}>
-            {busy === plugin.key ? "Ставлю…" : "Установить"}
-          </button>
-        {/if}
-      </div>
-    {:else}
-      <p class="muted">{loading ? "Загружаю каталог…" : query || category || type || source !== "all" ? "Ничего не найдено." : "Каталог пуст."}</p>
-    {/each}
-  </div>
-</section>
 
 <style>
   .cat-context {flex-wrap:wrap}

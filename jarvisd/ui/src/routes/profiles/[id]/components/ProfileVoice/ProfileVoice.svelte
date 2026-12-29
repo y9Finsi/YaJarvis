@@ -121,6 +121,7 @@
   let geminiTts = $derived(classic && ttsProvider === "gemini");
   let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai" && !geminiTts);
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
+  let configuredModel;
   let provider = $derived(S.realtime_plugins?.find(item => item.id === engine));
   let model = $derived(provider?.catalogue?.models.find(item => item.id === profile.live_model));
   let availableVoices = $derived(provider?.catalogue?.voices[model?.voices]?.items || []);

@@ -2311,7 +2311,7 @@ impl Engine {
                 let mut playback_input = voice_input::PlaybackInputGate::default();
                 let mut input_session: Option<std::sync::Weak<dyn Session>> = None;
                 let mut own_voice = voice_input::OwnVoice::default();
-                let mut barge_gain_until = None;
+                let mut barge_gain_until: Option<Instant> = None;
                 let mut withheld = voice_input::Withheld::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();

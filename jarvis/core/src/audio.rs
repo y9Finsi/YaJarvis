@@ -23,7 +23,7 @@ use crate::voice_telemetry::{Advice, ConsentScope, Key as VoiceKey, Levels, Prob
 
 /// Время приёма до постановки в очередь. Медленный подписчик может
 /// получить кадр уже после смены режима микрофона.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Frame {
     pub received_at: Instant,
     pcm: Arc<[i16]>,

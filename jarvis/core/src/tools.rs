@@ -521,7 +521,7 @@ impl Tools {
             "set_speaker_volume" => true,
             "get_battery_status" => crate::hardware::has_battery(),
             "end_conversation" => self.has_voice_session(),
-            "set_lamp" => crate::led::lamp_available(),
+            "set_lamp" => !crate::led::lamps().is_empty(),
             "show_mood" => self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available(),
             "schedule" => self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice),
             _ => false,
@@ -808,7 +808,7 @@ impl Tools {
                 return Err("Недопустимый диапазон".into());
             }
             let dice = runtime.ok_or("Инструмент недоступен")?;
-            let number = dice.call_tool(name, &json!({"min":min,"max":max}).to_string()).await
+            let number = dice.call_tool(name, &json!({"min":min,"max":max}).to_string(), None, None).await
                 .and_then(|reply| reply.trim().parse::<i64>().ok())
                 .filter(|n| (min..=max).contains(n));
             return number.map(|n| n.to_string()).ok_or_else(|| "Плагин не вернул число".into());

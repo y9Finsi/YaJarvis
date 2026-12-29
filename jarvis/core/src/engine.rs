@@ -2873,7 +2873,7 @@ impl Engine {
                                     let guarded_stats = CaptureStats { echo_active: echo, ..proc_stats };
                                     double_talk.observe_playback(&clean, human, guarded_stats)
                                 } else {
-                                    let gate = own_voice.gate(e.store.mic_boost_db(), e.player.volume(), e.player.muted());
+                                    let gate = own_voice.gate(own_scale(), false, human);
                                     double_talk.observe_over(&clean, gate, human, proc_stats)
                                 };
                                 let weak_cancellation = !proc_stats.converged || !proc_stats.erle_db.is_finite() || proc_stats.erle_db < 10.0;
@@ -7354,13 +7354,18 @@ impl Engine {
                 plugin_started: false,
                 prompt_access: None,
                 journal: Arc::new(Journal::default()),
+                music: self.music.clone(),
                 instructions: instructions.into(),
+                foreground_profile: None,
+                allow_voice_claims: false,
+                wake_phrase: String::new(),
                 voice: p.voice.clone(),
                 model: p.live_model.clone(),
                 options: self.host.profile_options(p),
                 web_search: false,
                 language: self.host.profile_language(p, &s.language),
                 speaker: None,
+                private_mode: self.is_private_mode(),
             })
         } else if p.is_classic() {
             crate::classic_voice::Classic::open_with(

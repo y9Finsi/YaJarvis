@@ -374,7 +374,7 @@ pub(crate) async fn voice(e: &Engine, raw: &str, command: &str) -> Option<VoiceR
         VoiceIntent::Propose(body) => {
             let (now, timezone) = e.store.with(|s| (s.now(), s.timezone.clone()));
             let args = format!("напомни {body}");
-            let Some(timers::TimerCmd::SetReminder { fire_at, label }) = timers::parse_voice_command(&args, &now) else {
+            let Some(timers::TimerCmd::SetReminder { fire_at, label, .. }) = timers::parse_voice_command(&args, &now) else {
                 return reply("Назови задачу и срок. Например: надо закончить презентацию завтра в восемнадцать часов.", true);
             };
             if label.is_empty() || label.chars().count() > 200 {

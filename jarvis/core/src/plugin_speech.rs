@@ -63,7 +63,7 @@ impl Engine {
         let owner = params["owner"].as_str().unwrap_or_default();
         self.say_ready_text(
             params["text"].as_str().unwrap_or_default(), Duration::from_secs(30),
-            params["profile"].as_str(), SayCache::Reply, None, params["id"].as_str().map(|id| (owner, id)),
+            params["profile"].as_str(), SayCache::Reply, None, params["id"].as_str().map(|id| (owner, id)), false,
         )?;
         Ok(true)
     }

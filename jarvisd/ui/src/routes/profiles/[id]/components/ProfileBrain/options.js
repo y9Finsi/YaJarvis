@@ -78,11 +78,11 @@ export function availableEngines(state = S, current = "") {
     if (item.id === "classic" ? classicEnabled() : voiceEnabled(item.id)) return [item];
     return item.id === current ? [{ ...item, name: `${item.name} (выключен)`, unavailable: true }] : [];
   });
-  // Realtime-провайдер остаётся виден в сохранённом профиле, даже если его выключили.
-  const plugins = (state?.realtime_plugins || []).map(({ id, name, running }) => ({
+  // Realtime-провайдеры из плагинов (#137): выключенный остаётся в списке, чтобы профиль его не потерял.
+  const plugins = (state?.realtime_plugins || []).map(({ id, name, running, catalogue }) => ({
     id,
     name: running ? `${name} — Realtime-плагин` : `${name} — Realtime-плагин (выключен)`,
-    description: "Модель, ключи и общие параметры задаются в карточке плагина.",
+    description: catalogue ? "Ключ и регион задаются в подключении, параметры разговора сохраняются у ассистента." : "Модель, ключи и общие параметры задаются в карточке плагина.",
     unavailable: !running,
   }));
   const items = [...builtin, ...plugins];
@@ -96,6 +96,13 @@ function optionsWithCurrent(options, current, label = current) {
   const items = new Map(options);
   if (current && !items.has(current)) items.set(current, label);
   return [...items];
+}
+
+export function liveDelegateOptions(profile, plugins = []) {
+  if (profile.engine !== "chatgpt" || profile.chatgpt_dot) return [];
+  const current = profile.live_delegate_plugin;
+  return optionsWithCurrent([["", "Штатная модель ChatGPT"], ...plugins.map(({ id, name }) => [id, name])],
+    current, `${current} (недоступен)`);
 }
 
 function providerOptions(builtins, plugins = [], current, { prefix = [], suffix = [] } = {}) {

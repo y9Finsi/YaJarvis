@@ -43,8 +43,12 @@
 
   onMount(() => {
     const untrackDraft = trackDraft(() => !!draft.trim());
+    // Виджет сжали или растянули: последнее сообщение остаётся на виду.
+    const size = new ResizeObserver(() => { if (stickToBottom) followFeed(); });
+    size.observe(feed);
     return () => {
       untrackDraft();
+      size.disconnect();
       controller.abort();
       clearTimeout(pollTimer);
     };

@@ -46,6 +46,9 @@ export async function reload(signal) {
   speaker.set(state);
 }
 
+/** Ядро колонки обновилось, а вкладка открыта со старым. Перезагружает её App, когда нет несохранённых правок. */
+export let coreUpdated = false;
+
 // PUT Vosk setup returns the new capability and redacted status together.
 // Publish them immediately; a stale GET begun before changing the destination
 // must never restore the old route or present stale informed-consent text.
@@ -93,11 +96,7 @@ export async function readJournal(signal) {
   // An older poll must not replace newly confirmed stop/status or a new login's state.
   if (revision !== stateRevision || request < journalApplied) return true;
   journalApplied = request;
-  if (data.version && S.version && data.version !== S.version) {
-    location.reload();
-    return false;
-  }
-
+  coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
   journalHasMore = !!data.has_more;
   let changed = false;
@@ -324,5 +323,5 @@ export function readSidebar(state) {
       detail: parts.join(" · "), active: p.id === state.active,
     };
   });
-  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available) };
+  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu };
 }

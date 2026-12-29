@@ -15,6 +15,7 @@
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { uiView } from "#components/QuasarView/viewMode.js";
+  import { matchesPlugin } from "#helpers/pluginSearch.js";
   import { pluginInventory, plIcon, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
   import PinButton from "#components/Shell/PinButton.svelte";
   import PluginName from "./PluginName.svelte";
@@ -24,11 +25,20 @@
     ["info", "Погода и справки"], ["productivity", "Дела и заметки"], ["dev", "Кодинг и IT"],
     ["fun", "Игры и развлечения"], ["system", "Колонка и система"], ["other", "Другое"],
   ];
+  // Что плагин добавляет; список тот же, что в jarvis/core/src/plugins/types.rs.
+  const types = [
+    ["voice", "Разговор голосом"], ["llm", "Нейросеть"], ["tts", "Озвучка ответов"], ["stt", "Распознавание речи"],
+    ["music", "Источник музыки"], ["home", "Управление техникой"], ["tools", "Новые команды"], ["widget", "Виджет на главной"],
+    ["network", "VPN и сеть"], ["wake", "Слово активации"], ["other", "Другое"],
+  ];
+  const typesOf = (x) => x.types || x.inst?.types || ["other"];
+  const typeNames = (x) => types.filter(([id]) => id !== "other" && typesOf(x).includes(id)).map(([, name]) => name).join(", ");
   const statuses = [["all", "Все"], ["installed", "Установленные"], ["available", "Доступные"], ["updates", "Обновления"]];
   const sources = [["all", "Все источники"], ["official", "Официальные"], ["community", "От сообщества"]];
   const sorts = [["popular", "Сначала популярные"], ["installed", "Сначала установленные"], ["fresh", "Сначала обновлённые"], ["name", "По названию"]];
 
   let { catalog } = $props();
+  let type = $state("");
   let extensionSection = $derived(selectedSection(page.url, EXTENSION_SECTIONS));
   let filters = $derived($uiView === "quasar" ? (quasarFiltersBySection[extensionSection] || quasarFiltersBySection.installed) : stockFilters);
   let selectedStatus = $derived($uiView === "quasar" ? catalogFilter(extensionSection, filters.status) : filters.status);
@@ -65,7 +75,6 @@
     if ($uiView === "quasar" && extensionSection === "catalog") filters.status = "available";
   }
 
-  const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
   let items = $derived.by(() => {
     const { query, source, category, sort } = filters;
     const status = selectedStatus;
@@ -78,8 +87,8 @@
       if (status === "available" && x.inst) return false;
       if (status === "updates" && !plugin.hasUpdate) return false;
       if (category && (x.category || "other") !== category) return false;
-      const text = norm([plugin.name, plugin.about, x.author, x.id].join(" "));
-      return words.every((word) => text.includes(word));
+      if (type && !typesOf(x).includes(type)) return false;
+      return matchesPlugin(plugin, query);
     });
     const by = {
       popular: (a, b) => (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
@@ -89,6 +98,9 @@
     }[sort];
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
+  // Функции — второй шаг после категории: только те, что в ней есть, и только если есть из чего выбирать.
+  let shownTypes = $derived(category ? types.filter(([id]) => id === type || (catalog?.plugins || []).some((plugin) =>
+    (plugin.x.category || "other") === category && typesOf(plugin.x).includes(id))) : []);
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
   let updateTotal = $derived(catalog?.updates?.length || (catalog?.plugins || []).filter((p) => p.hasUpdate).length);
   let updateNames = $derived((catalog?.updates || []).map((u) => u.name).filter(Boolean).join(", "));
@@ -296,6 +308,43 @@
 </section>
 {/if}
 
+{#if catalog?.officialError || catalog?.communityError}
+  <p class="note bad" role="status">Каталог обновился не полностью: {catalog.officialError || catalog.communityError}</p>
+{/if}
+
+<section class="sec cat-sec">
+  <div class="sec-h"><h2>{source === "installed" ? "Установленные" : "Плагины"}</h2><p>{items.length ? `Показано: ${items.length}` : "Пусто"}</p></div>
+  <div class="sec-b cat-list">
+    {#each items as plugin (plugin.key)}
+      {@const x = plugin.x}
+      <div class="cat-row">
+        <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
+        <div class="cat-t">
+          <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
+          <small>{plugin.about || "Без описания"}</small>
+          <small class="cat-meta">{[typeNames(x), x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
+        </div>
+        {#if x.inst && plugin.hasUpdate}
+          <div class="cat-actions">
+            <button class="btn primary" type="button" disabled={!!busy} onclick={() => run("upd:" + x.inst.id, () => updateConnectionPlugin(x.inst.id))}>
+              {busy === "upd:" + x.inst.id ? "Обновляю…" : "Обновить"}
+            </button>
+            <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
+          </div>
+        {:else if x.inst}
+          <a class="btn" href={"/plugins/" + encodeURIComponent(x.inst.id)}>Открыть</a>
+        {:else}
+          <button class="btn cat-install" type="button" disabled={!!busy} onclick={() => run(plugin.key, () => installConnectionPlugin(x))}>
+            {busy === plugin.key ? "Ставлю…" : "Установить"}
+          </button>
+        {/if}
+      </div>
+    {:else}
+      <p class="muted">{loading ? "Загружаю каталог…" : query || category || type || source !== "all" ? "Ничего не найдено." : "Каталог пуст."}</p>
+    {/each}
+  </div>
+</section>
+
 <style>
   .cat-context {flex-wrap:wrap}
   .cat-tools-q {display:grid;gap:8px;min-width:0}
@@ -321,7 +370,7 @@
   .cat-search:focus-within {border-color:var(--acc)}
   .cat-search :global(.ic) {width:15px;height:15px;flex:none}
   .cat-search input {width:100%;min-width:0;padding:0;border:0;background:transparent;box-shadow:none;font-size:13.5px}
-  .cat-tools select {width:auto;min-width:0;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
+  .cat-tools select {padding:0 32px 0 12px;text-align:left;text-align-last:left;width:auto;min-width:0;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
   .cat-sources {margin:0;width:fit-content;max-width:100%;flex-wrap:wrap;border-radius:var(--pref-r,8px)}
   .cat-sources button {height:calc(var(--pref-h,34px) - 6px);min-height:0;padding:0 12px;border-radius:calc(var(--pref-r,8px) - 2px);font-size:13px}
   .cat-read-error {display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;margin-bottom:16px;color:var(--q-bad,#ff8c90)}
@@ -329,11 +378,11 @@
   .cat-status[data-status=ok] {color:var(--q-ok,#69d69b)}
   .cat-status[data-status=warn] {color:var(--q-warn,#efba61)}
   .cat-status[data-status=bad] {color:var(--q-bad,#ff8c90)}
-  .cat-sources small {margin-left:6px;color:var(--fg3)}
+  .cat-sources small {margin-left:6px;color:var(--fg2)}
   .cat-row {display:grid;grid-template-columns:36px minmax(0,1fr) auto;align-items:center;gap:14px;padding:13px 0;border-top:1px solid var(--soft-line);border-radius:0;box-shadow:none}
   .cat-row:first-child {border-top:0}
   .cat-ic {display:grid;place-items:center;width:36px;height:36px;border-radius:10px;background:var(--raise);color:var(--fg2)}
-  .cat-ic.installed {color:#ff9044;background:rgb(255 144 68 / .13)}
+  .cat-ic.installed {color:var(--acc-ink);background:var(--acc-soft)}
   .cat-ic :global(.ic) {width:18px;height:18px}
   .cat-t {display:grid;gap:2px;min-width:0}
   .cat-t b {font-size:14px;font-weight:620;display:flex;align-items:center;gap:8px;flex-wrap:wrap}

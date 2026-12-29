@@ -54,6 +54,10 @@ pub async fn get(State(app): State<App>) -> Response {
     scoped_reply(&app, &scope)
 }
 
+pub async fn context_preview(State(app): State<App>) -> Response {
+    reply(StatusCode::OK, app.engine.preview_context().await)
+}
+
 pub async fn put(State(app): State<App>, b: Bytes) -> Response {
     #[derive(Deserialize)]
     struct Req {
@@ -61,6 +65,7 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
         base_profile: Option<String>,
         summary: Option<String>,
         expected_profile: Option<String>,
+        family: Option<String>,
     }
     let (Some(scope), Some(req)) = (scoped_mem(&app), body::<Req>(&b)) else { return bad("пустой запрос") };
     if let Err(response) = require_profile(scope.profile.as_deref(), req.expected_profile.as_deref()) { return response; }
@@ -80,6 +85,12 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
             return bad(e);
         }
         log::info!("память: конспект изменён в панели");
+    }
+    if let Some(f) = req.family {
+        if let Err(e) = m.set_family(&f) {
+            return bad(e);
+        }
+        log::info!("память: семейный слой изменён в панели");
     }
     scoped_reply(&app, &scope)
 }

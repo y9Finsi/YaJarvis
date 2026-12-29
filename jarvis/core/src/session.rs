@@ -1458,6 +1458,3 @@ fn fragments_are_local_to_the_reporting_session() {
     assert!(rows[0].fragments);
     assert!(!rows[1].fragments);
 }
-    }
-
-    #[test]

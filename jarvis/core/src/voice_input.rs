@@ -1317,6 +1317,3 @@ mod tests {
         assert!(elapsed <= 120, "took {elapsed}ms");
     }
 }
-    }
-
-    #[test]
